@@ -471,7 +471,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    let driving = crate::vehicle::driving();
     let held = |vk: u8| match vk {
+        0x20 if driving => false,
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
         _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched(vk) || physical & (1 << vk) != 0),
@@ -479,15 +481,15 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
     let moving = axes[2..6].iter().any(|a| *a != 0.0);
-    let sprint_wanted = ui == UiMode::None && moving && b.sprint.iter().copied().any(held);
+    let sprint_wanted = !driving && ui == UiMode::None && moving && b.sprint.iter().copied().any(held);
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
     Some(PadState {
         buttons: b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
-            | sprint_buttons,
-        left_trigger: axes[0].max(ui_pad.left_trigger),
-        right_trigger: axes[1].max(ui_pad.right_trigger),
+            | sprint_buttons | if driving && key_held(keys, 0x20) { super::A } else { 0 },
+        left_trigger: axes[0].max(ui_pad.left_trigger).max(if driving { axes[4] } else { 0.0 }),
+        right_trigger: axes[1].max(ui_pad.right_trigger).max(if driving { axes[5] } else { 0.0 }),
         left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+        left_y: if driving { 0.0 } else { axes[5] - axes[4] },
         // The look keys over the mouse while one is held.
         right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
         right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
@@ -498,14 +500,14 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
 /// Whether `vk` is held in `keys`. The poll reports Shift, Ctrl and Alt by
 /// side only (`0xA0`..=`0xA5`, as devices do), so their generic keys
 /// (`0x10`..=`0x12`, the names Shift, Ctrl and Alt) are either side's.
-fn key_held(keys: &[KeyState], vk: u8) -> bool {
+pub(super) fn key_held(keys: &[KeyState], vk: u8) -> bool {
     let sides = match vk {
         0x10 => [0xA0, 0xA1],
         0x11 => [0xA2, 0xA3],
         0x12 => [0xA4, 0xA5],
         _ => [vk, vk],
     };
-    keys.iter().any(|k| sides.contains(&k.virtual_key))
+    keys.iter().any(|k| k.virtual_key == vk || sides.contains(&k.virtual_key))
 }
 
 /// A sprint click starts this long after the player starts moving (the

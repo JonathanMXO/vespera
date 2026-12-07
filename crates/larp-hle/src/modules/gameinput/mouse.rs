@@ -107,10 +107,12 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
     })
 }
 
+const KESTREL_CONTROLS: &str = include_str!("../../../../../docs/kestrel/controls.ini");
+
 fn load_config() -> &'static Binds {
     static CONFIG: OnceLock<Binds> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let mut custom: HashMap<String, String> = HashMap::new();
+        let mut custom = binds::parse_ini(KESTREL_CONTROLS);
         if let Ok(exe) = std::env::current_exe() {
             // `LARP_CONTROLS_INI` (the path the gamingwithhomie launcher templates set) first.
             let candidates = [
@@ -169,8 +171,6 @@ fn load_config() -> &'static Binds {
 /// The keys and mouse buttons `controls.ini` (or the defaults) bind to each pad
 /// control, first choice first: what the key-cap prompts show
 /// (`larp_game::prompts::use_bound_keys`, after gamingwithhomie/larp's `bound_keys`).
-/// The right stick's directions are the mouse and are left out, so their prompts
-/// keep the stick's picture.
 pub(super) fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(load_config())
 }
@@ -202,6 +202,10 @@ fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, b.keys_of(Out::LeftStick(Dir::Down))),
         (C::LeftStickLeft, b.keys_of(Out::LeftStick(Dir::Left))),
         (C::LeftStickRight, b.keys_of(Out::LeftStick(Dir::Right))),
+        (C::RightStickUp, b.keys_of(Out::RightStick(Dir::Up))),
+        (C::RightStickDown, b.keys_of(Out::RightStick(Dir::Down))),
+        (C::RightStickLeft, b.keys_of(Out::RightStick(Dir::Left))),
+        (C::RightStickRight, b.keys_of(Out::RightStick(Dir::Right))),
     ]);
     all
 }
@@ -403,8 +407,9 @@ fn alt_held() -> bool {
 
 /// The pad as the keyboard and mouse press it, when `LARP_CONTROLS=mnk` or the
 /// mouse is captured (`fallback`).
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
-    static STATE: std::sync::Mutex<binds::State> = std::sync::Mutex::new(binds::State::new());
+pub(super) fn mnk_pad(keys: &[KeyState], driving: bool) -> PadState {
+    static DRIVING: OnceLock<Binds> = OnceLock::new();
+    static STATE: std::sync::Mutex<(bool, binds::State)> = std::sync::Mutex::new((false, binds::State::new()));
     let cfg = load_config();
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
@@ -414,10 +419,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     let held = |vk: u8| match mouse_bit(vk) {
         Some(bit) => mb & bit != 0,
-        None => keys.iter().any(|k| k.virtual_key == vk),
+        None => super::mnk::key_held(keys, vk),
     };
     let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
-    let pressed = STATE.lock().unwrap_or_else(|e| e.into_inner()).step(cfg, held, notch, std::time::Instant::now());
+    let cfg = if driving { DRIVING.get_or_init(|| cfg.driving()) } else { cfg };
+    let pressed = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 != driving {
+            *state = (driving, binds::State::new());
+        }
+        state.1.step(cfg, held, notch, std::time::Instant::now())
+    };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -454,6 +466,27 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kestrel_profile_drives_and_keeps_scripted_inputs() {
+        use larp_core::pad::PadControl as C;
+        let foot = Binds::from_ini(&binds::parse_ini(KESTREL_CONTROLS));
+        let driver = foot.driving();
+        let poll = |cfg: &Binds, keys: &[u8]| binds::State::new().step(cfg, |vk| keys.contains(&vk), |_| false, std::time::Instant::now());
+        assert_eq!(poll(&foot, b"WD ").left, [1.0, 1.0]);
+        assert_eq!(poll(&foot, b" ").buttons, X);
+        let pedals = poll(&driver, b"WSA ");
+        assert_eq!(pedals.left, [-1.0, 0.0]);
+        assert_eq!((pedals.right_trigger, pedals.left_trigger, pedals.buttons), (1.0, 1.0, A));
+        assert_eq!(poll(&driver, &[1, 2, b'D']).left, [1.0, 0.0]);
+        assert_eq!(poll(&driver, &[1, 2]).left_trigger, 1.0);
+        assert_eq!(poll(&foot, b"IJ").right, [-1.0, 1.0]);
+        assert_eq!(poll(&driver, b"KL").right, [1.0, -1.0]);
+        for k in [0x0d, 0x10] {
+            assert_eq!(poll(&foot, &[k]).buttons, A);
+        }
+        assert_eq!(bound_keys_of(&foot).into_iter().find(|(c, _)| *c == C::A).unwrap().1[0], 0x0d);
+    }
 
     #[test]
     fn prompts_show_the_bound_keys() {

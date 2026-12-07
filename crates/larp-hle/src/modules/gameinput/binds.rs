@@ -308,6 +308,21 @@ impl Binds {
         Binds { list, long: Duration::from_millis(long) }
     }
 
+    /// Use the configured movement keys as pedals and reserve Space for the handbrake.
+    pub(super) fn driving(&self) -> Self {
+        let mut driving = self.clone();
+        for bind in &mut driving.list {
+            bind.keys.retain(|&k| k != 0x20);
+            bind.out = match bind.out {
+                Out::LeftStick(Dir::Up) => RightTrigger,
+                Out::LeftStick(Dir::Down) => LeftTrigger,
+                other => other,
+            };
+        }
+        driving.list.push(Bind { keys: vec![0x20], mode: Held, out: P(A) });
+        driving
+    }
+
     /// The keys bound to `out`, in the actions' order.
     pub(super) fn keys_of(&self, out: Out) -> Vec<u8> {
         let mut keys = Vec::new();

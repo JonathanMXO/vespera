@@ -96,6 +96,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex == BUILD {
+        crate::vehicle::configure_driving(base);
+    }
     let Some(aim) = crate::modules::gameinput::aim_settings().or_else(crate::modules::gameinput::direct_aim) else {
         return;
     };
@@ -437,6 +440,10 @@ pub fn menu_or_paused() -> Option<&'static str> {
     if base == 0 {
         return None;
     }
+    menu_or_paused_at(base)
+}
+
+pub(crate) fn menu_or_paused_at(base: usize) -> Option<&'static str> {
     if map_active() {
         return Some("map");
     }
