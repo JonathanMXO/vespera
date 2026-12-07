@@ -173,6 +173,19 @@
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
+//! **Heaps given back** (`crate::texheap::release_on`: by default on a card
+//! of 6.5 GiB or less, `LARP_TEXHEAP_RELEASE`). Free space held past the
+//! reserve lowers no use: on a card of 6 GB, as a Series S, the rule above
+//! held the heaps' free space at what the use was past the target with the
+//! reserve (1.2 GB at sea, 0.7 GB indoors) while the use stayed where it
+//! was, and the kept textures dropped for it pinned no fewer heaps, since
+//! the least recently kept are spread over every heap. So past the target
+//! the heaps that kept textures alone hold are given back first
+//! ([`Store::give_back_heaps`]: all their kept textures dropped, so the
+//! allocator releases the heap with the last of them), as many as the use
+//! is past the target and no more than four a frame; then free space is
+//! held at the reserve only. A heap a shown texture holds is never chosen.
+//!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
 //! whole in the front end), from its place to its release. Its bytes come
@@ -1582,6 +1595,9 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Where its memory lies while it is kept, with the heaps given back
+    /// (`crate::texheap::release_on`): the heap that goes back with it.
+    piece: Option<crate::texheap::Piece>,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1651,7 +1667,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, piece: None, hashes });
         true
     }
 
@@ -1670,6 +1686,7 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        s.piece = if crate::texheap::release_on() { s.hosted.made().and_then(crate::texheap::piece_of) } else { None };
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1709,6 +1726,19 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        // With the heaps given back (module comment, "The limit"): past the
+        // target, the heaps that kept textures alone hold go back first; free
+        // space is then held at the reserve and no more, since what is free
+        // in a heap that a shown texture holds does not lower the use.
+        let asked = if crate::texheap::release_on() {
+            let over = f.used.saturating_sub(f.target());
+            if over > 0 {
+                self.give_back_heaps(frame, over);
+            }
+            asked.min(f.reserve())
+        } else {
+            asked
+        };
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -1726,15 +1756,152 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, &name) = self.kept.first_key_value()?;
+        self.drop_kept(since, name, frame, true)
+    }
+
+    /// Past the target by `over` bytes, with the heaps given back
+    /// (`crate::texheap::release_on`): the kept textures that alone hold a
+    /// heap of the host textures' are dropped, all of that heap's, so that
+    /// the heap goes back to the system when they have gone. The heaps that
+    /// keep the least of the cache for what they give back go first, until
+    /// what they give back covers `over` or [`GIVE_BACK_MOST`] went at this
+    /// look: a shown texture is never dropped, and no heap a shown texture
+    /// holds is chosen. Their bytes do not count as free space of the heaps
+    /// that stay.
+    fn give_back_heaps(&mut self, frame: u64, over: u64) {
+        let mut by_unit: HashMap<u64, (u64, u64)> = HashMap::new();
+        for name in self.kept.values() {
+            if let Some(p) = self.by_name.get(name).and_then(|s| s.piece) {
+                by_unit.entry(p.unit).or_insert((0, p.size)).0 += p.bytes;
+            }
+        }
+        if by_unit.is_empty() {
+            return;
+        }
+        let units: Vec<u64> = by_unit.keys().copied().collect();
+        let mut live = vec![0; units.len()];
+        crate::texheap::live(&units, &mut live);
+        let candidates = units
+            .iter()
+            .zip(&live)
+            .map(|(&unit, &live)| {
+                let (kept, size) = by_unit[&unit];
+                Unit { unit, live, kept, size }
+            })
+            .collect();
+        let chosen = units_to_give_back(candidates, over, GIVE_BACK_MOST);
+        if chosen.is_empty() {
+            return;
+        }
+        let names: Vec<(u64, Name)> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| {
+                self.by_name.get(name).and_then(|s| s.piece).is_some_and(|p| chosen.iter().any(|c| c.0 == p.unit))
+            })
+            .map(|(&since, &name)| (since, name))
+            .collect();
+        for (since, name) in names {
+            self.drop_kept(since, name, frame, false);
+        }
+        crate::cardmem::add(crate::cardmem::HEAPS_GIVEN_BACK, chosen.len() as u64);
+        crate::cardmem::add(crate::cardmem::HEAPS_GIVEN_BACK_BYTES, chosen.iter().map(|c| c.1).sum());
+    }
+
+    /// The kept texture of `name`, kept at `since`, leaves the store
+    /// (counted): its bytes. With `as_free` they count as free space of the
+    /// heaps until it can have gone.
+    fn drop_kept(&mut self, since: u64, name: Name, frame: u64, as_free: bool) -> Option<u64> {
+        self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        if as_free {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// The most heaps [`Store::give_back_heaps`] gives back at one look (once a
+/// frame): a heap's release is the host's work on the thread that lets its
+/// last texture go, and what goes back at once the next textures may have
+/// to make again.
+const GIVE_BACK_MOST: usize = 4;
+
+/// A heap of the host textures' as [`Store::give_back_heaps`] weighs it:
+/// its bytes taken, of those the kept textures', and what goes back with it.
+#[derive(Debug, Clone, Copy)]
+struct Unit {
+    unit: u64,
+    live: u64,
+    kept: u64,
+    size: u64,
+}
+
+/// The heaps to give back for `need` bytes, at most `most`, as (unit, what
+/// goes back): only those whose bytes taken are all kept textures', the
+/// least kept for what goes back first.
+fn units_to_give_back(mut units: Vec<Unit>, need: u64, most: usize) -> Vec<(u64, u64)> {
+    units.retain(|u| u.live > 0 && u.kept >= u.live);
+    units.sort_by(|a, b| {
+        (u128::from(a.kept) * u128::from(b.size))
+            .cmp(&(u128::from(b.kept) * u128::from(a.size)))
+            .then(a.unit.cmp(&b.unit))
+    });
+    let mut chosen = Vec::new();
+    let mut back = 0u64;
+    for u in units {
+        if back >= need || chosen.len() >= most {
+            break;
+        }
+        back = back.saturating_add(u.size);
+        chosen.push((u.unit, u.size));
+    }
+    chosen
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    use super::{Unit, units_to_give_back};
+
+    const MB: u64 = 1 << 20;
+
+    fn unit(unit: u64, live: u64, kept: u64, size: u64) -> Unit {
+        Unit { unit, live: live * MB, kept: kept * MB, size: size * MB }
+    }
+
+    #[test]
+    fn only_heaps_that_kept_textures_alone_hold_are_given_back() {
+        let units = vec![
+            unit(1, 20, 12, 32), // a shown texture holds it
+            unit(2, 8, 8, 32),
+            unit(3, 0, 0, 32), // gone already
+        ];
+        assert_eq!(units_to_give_back(units, 1 << 40, 8), vec![(2, 32 * MB)]);
+    }
+
+    #[test]
+    fn the_least_kept_for_what_goes_back_first_until_the_need_is_met() {
+        let units = vec![unit(1, 30, 30, 32), unit(2, 2, 2, 32), unit(3, 40, 40, 40), unit(4, 10, 10, 32)];
+        assert_eq!(units_to_give_back(units.clone(), 40 * MB, 8), vec![(2, 32 * MB), (4, 32 * MB)]);
+        assert_eq!(units_to_give_back(units.clone(), 1, 8), vec![(2, 32 * MB)]);
+        // A texture's own heap gives back what it keeps: last.
+        assert_eq!(
+            units_to_give_back(units.clone(), 1 << 40, 8),
+            vec![(2, 32 * MB), (4, 32 * MB), (1, 32 * MB), (3, 40 * MB)]
+        );
+    }
+
+    #[test]
+    fn no_more_than_the_most_at_one_look_and_nothing_without_need() {
+        let units: Vec<Unit> = (1..=10).map(|i| unit(i, 1, 1, 32)).collect();
+        assert_eq!(units_to_give_back(units.clone(), 1 << 40, 4).len(), 4);
+        assert!(units_to_give_back(units, 0, 4).is_empty());
     }
 }
 

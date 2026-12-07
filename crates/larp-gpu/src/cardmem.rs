@@ -294,7 +294,12 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Heaps of the streamed textures' given back past the target, the kept
+/// textures alone holding them dropped (`crate::mips` `Store::give_back_heaps`),
+/// and their bytes.
+pub(crate) const HEAPS_GIVEN_BACK: usize = 9;
+pub(crate) const HEAPS_GIVEN_BACK_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -326,9 +331,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture{}",
+            mb(crate::texheap::block()),
+            mb(all.saturating_sub(pooled)),
+            if crate::texheap::release_on() {
+                format!(
+                    "; since the last line {} heaps given back as kept textures alone held them ({} MB)",
+                    c[HEAPS_GIVEN_BACK],
+                    mb(c[HEAPS_GIVEN_BACK_BYTES])
+                )
+            } else {
+                String::new()
+            }
         )
     });
     format!(
