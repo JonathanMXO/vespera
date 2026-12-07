@@ -20,8 +20,10 @@
     - **XCL** (`ivall` y colaboradores) — referencia de comportamiento.
     - Todas las librerías de terceros (SDL3, Agility SDK, DLSS/Streamline/FSR descargadas por el usuario desde repositorios oficiales).
 
-## Calidad antes de Release
+## Calidad y UX antes de Release
 - [ ] Validar en perfil 6 GB VRAM / 16 GB RAM sin desbordar VRAM (`< 4.7 GB` sostenidos).
-- [ ] Validar jugabilidad 100% completable con teclado y ratón (incluyendo escena del cajero y minijuegos de stick).
+- [ ] Validar jugabilidad 100% completable con teclado y ratón (incluyendo escena del cajero, botes/carros y minijuegos de stick).
+- [ ] Pulir prompts PC en pantallas de menú/IIS (que el botón `A` muestre `Enter` en lugar de `Shift`).
 - [ ] Validar sincronización de audio estable sin desfases.
+- [ ] **Launcher nativo ligero "Fire & Exit" (solo fase de release):** evaluar un pequeño lanzador nativo (sin Electron/WebView2, render por software) para elegir carpeta de GAME TITLE, unidad de caché portable, perfil Series S/X, chequeo automático de GPU dedicada + `nv-profile`, y **cerrarse al lanzar `kestrel.exe`** (0 MB RAM / 0 MB VRAM durante juego).
 - [ ] Generar build `--release` limpia, checksums SHA-256 y paquete portable sin datos ni archivos de GAME TITLE.
