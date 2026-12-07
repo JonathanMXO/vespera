@@ -3887,3 +3887,32 @@ mod tests {
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
 }
+
+/// The view heap's layout is part of the replacement shaders' DXIL: their
+/// `view_heap_layout.hlsli` is compiled with the heap's size alone
+/// (`apps/larp` `build.rs`, `-DLARP_VIEW_HEAP_SIZE`) and takes the title's
+/// end, the heap view's slot and the null slot from it with these counts.
+/// [`SINGLES`] or [`STAGED`] changed here, every shipped `.dxil` (and its
+/// `heap-2097152` variant) reads other slots: a heap view off by the change,
+/// constant views of the wrong bytes. So they stay, and so does the title's
+/// end at 606,782 on a capped (NVIDIA) heap: the title writes slots up to
+/// 331,559 (290 diagnostics runs), and a write past the end is warned at the
+/// slot ("a title slot past its end").
+#[cfg(test)]
+mod layout_tests {
+    use super::{PORTABLE_VIEWS, SINGLES, STAGED, UNCAPPED_VIEWS, title_end};
+
+    #[test]
+    fn the_layout_the_replacement_shaders_were_built_with_is_kept() {
+        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
+        // The heap view's slot, after the title's end (`heap_view_slot`).
+        assert_eq!(title_end(PORTABLE_VIEWS) + 1, 606_783);
+        assert_eq!(title_end(UNCAPPED_VIEWS), 1_703_934);
+    }
+
+    #[test]
+    fn the_title_keeps_room_past_the_slots_it_writes() {
+        assert!(title_end(PORTABLE_VIEWS) > 331_559);
+    }
+}
