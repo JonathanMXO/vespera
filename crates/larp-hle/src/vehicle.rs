@@ -361,36 +361,35 @@ fn in_play(base: usize) -> bool {
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
+    // SAFETY: BASE is zero or the mapped 1.0.2.1 image.
+    let seat = if base != 0 && in_play(base) {
+        unsafe { player_seat(base) }
     } else {
-        // SAFETY: the 1.0.2.1 image's local player, then its entity state,
-        // each pointer checked before it is read through.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                Seat::None
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
-                    }
-                    Some(_) => Seat::Passenger,
-                }
-            }
-        }
+        Seat::None
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, "vehicle controls: seat changed");
     }
     seat
+}
+
+/// # Safety
+/// `base` is the live 1.0.2.1 image.
+unsafe fn player_seat(base: usize) -> Seat {
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return Seat::None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        match vehicle_ped_is_in(base, player, handle) {
+            None => Seat::None,
+            Some(veh) if !is_driver_of(base, veh, player) => Seat::Passenger,
+            Some(veh) if is_aircraft(veh) => Seat::AircraftPilot,
+            Some(_) => Seat::Driver,
+        }
+    }
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -775,6 +774,71 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    #[test]
+    fn local_seat_follows_the_driver_slot_and_occupied_ped_reference() {
+        let registry = GLOBAL_COMP_REGISTRY + 2 * GLOBAL_COMP_REG_STRIDE;
+        let mut image = vec![0u8; registry + GLOBAL_COMP_REG_STRIDE];
+        let base = image.as_ptr() as usize;
+        let mut peds = vec![0u8; 2 * 0x100];
+        let ped_ref = 0x0046_0000u32;
+        let player = peds.as_ptr() as u64;
+        peds[0x30] = ENTITY_TYPE_PED;
+        peds[0x130] = ENTITY_TYPE_PED;
+        write_u32(&mut peds, 0x9c, ped_ref);
+        write_u64(&mut image, LOCAL_PLAYER, player);
+        let occupied = 1u32 << 31;
+        let flags = [occupied | ped_ref; 2];
+        let mut pool = vec![0u8; 0x38];
+        write_u64(&mut pool, 0, player);
+        write_u32(&mut pool, 8, 0x100);
+        write_u64(&mut pool, 0x28, flags.as_ptr() as u64);
+        write_u32(&mut pool, 0x30, occupied);
+        write_u64(&mut image, PED_POOL, pool.as_ptr() as u64);
+
+        #[repr(align(16))]
+        struct Vehicle([u8; 0xa0]);
+        let mut vehicle = Vehicle([0; 0xa0]);
+        let mut model = vec![0u8; 0x1e0];
+        model[0x99] = MODEL_TYPE_VEHICLE;
+        vehicle.0[0x30] = ENTITY_TYPE_VEHICLE;
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+        write_u32(&mut vehicle.0, 0x9c, 0x0004_0000);
+        let mut link = vec![0u8; 0x900];
+        write_u64(&mut link, 0x898, vehicle.0.as_ptr() as u64);
+        let stride = PED_COMP_VEHICLE + 1;
+        let mut map = vec![0xffffu16; stride];
+        map[PED_COMP_VEHICLE] = 0;
+        let mut pools = vec![0u64; stride * 2];
+        pools[2 * PED_COMP_VEHICLE] = link.as_ptr() as u64;
+        pools[2 * PED_COMP_VEHICLE + 1] = link.len() as u64;
+        write_u32(&mut image, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut image, PED_COMP_MAP, map.as_ptr() as u64);
+        write_u64(&mut image, PED_COMP_POOLS, pools.as_ptr() as u64);
+
+        let mut seats = vec![0u8; 0xc4];
+        seats[0x40] = 1; // The driver occupies slot 1 of this layout.
+        let driver_ref = 0x40 + 0x44 + 4;
+        write_u32(&mut seats, driver_ref, ped_ref);
+        let seat_map = [0u16];
+        let seat_pool = [seats.as_ptr() as u64, seats.len() as u64];
+        write_u32(&mut image, registry + 0x14, 1);
+        write_u64(&mut image, registry + 0x20, seat_map.as_ptr() as u64);
+        write_u64(&mut image, registry + 0x30, seat_pool.as_ptr() as u64);
+
+        // SAFETY: all tables and pointees above outlive these reads.
+        unsafe {
+            assert_eq!(player_seat(base), Seat::None);
+            write_u32(&mut link, 0x10, PED_IN_VEHICLE_BIT);
+            assert_eq!(player_seat(base), Seat::Driver);
+            write_u32(&mut model, VEH_MODEL_TYPE_OFF as usize, 1);
+            assert_eq!(player_seat(base), Seat::AircraftPilot);
+            write_u32(&mut seats, driver_ref, ped_ref | 1);
+            assert_eq!(player_seat(base), Seat::Passenger);
+            write_u32(&mut seats, driver_ref, INVALID_HANDLE_IDX);
+            assert_eq!(player_seat(base), Seat::Passenger);
         }
     }
 

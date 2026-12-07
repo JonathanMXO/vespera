@@ -45,7 +45,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
+- **Keyboard driving**: set `keyboard_driving = 1` in `controls.ini`; if the entry is absent, `LARP_KEYBOARD_DRIVING=1` enables it. At the wheel of a car, boat or bike, `W` / `S` are gas / brake and `Shift` / `Ctrl` lean. By default left click sends RB during normal driving with the radial wheel closed. The trigger keys also work at the wheel. In cinematic driving, the usual mouse triggers remain available.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `controls.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
@@ -60,6 +60,14 @@ Mouse movement normally feeds the right stick as a *speed* (it springs back to t
 `left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. Circling the mouse turns the stick round its rim. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `LARP_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
+
+The [Kestrel keyboard/mouse profile](kestrel/controls.ini) goes next to
+`options.ini`. It enables W/S throttle and brake for the driver of a car
+or boat. X/Z operate the same triggers during seat transitions. D steers
+right, R sends pad B, F sends pad Y, G is the handbrake, and Space sends
+pad X even at the wheel. Hold U or O and move the mouse to position the
+right or left stick through a scripted interaction. Release to recenter.
+
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
