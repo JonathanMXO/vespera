@@ -11,8 +11,6 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
-#[cfg(test)]
-mod read_tests;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -507,10 +505,6 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// Table entries of views with no resource, oldest first
-    /// ([`Views::entry`]). A placed view that no longer fits in a record
-    /// becomes one of these, and nothing else ever frees it.
-    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -521,7 +515,6 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -547,6 +540,27 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+
+/// Views of placed memory that are table entries all the same, since the
+/// start: their address at or above 1 TiB, their shape with no number.
+static PLACED_IN_TABLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The minute (`crate::memline`'s count, low 8 bits, plus one) each shape
+/// was last numbered for a view, 0 never: the minute line's shapes in use.
+static SHAPE_MINUTE: [std::sync::atomic::AtomicU8; SHAPES] = [const { std::sync::atomic::AtomicU8::new(0) }; SHAPES];
+static MINUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Shapes numbered for a view since the minute before last and in all;
+/// starts the next minute.
+pub(crate) fn shapes_in_use() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = MINUTE.load(Relaxed);
+    let before = if now == 1 { u8::MAX } else { now - 1 };
+    let used = SHAPE_MINUTE.iter().filter(|m| matches!(m.load(Relaxed), m if m == now || m == before)).count();
+    MINUTE.store(if now == u8::MAX { 1 } else { now + 1 }, Relaxed);
+    let all = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shapes;
+    [used as u64, all as u64]
+}
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -602,7 +616,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -639,9 +653,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Some(Some((s, n))) if *s == shape => Some(*n),
         _ => None,
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         had(0);
+        stamp(n);
         return known;
     }
     let n = match shape_indexed(&shape, h) {
@@ -662,7 +677,17 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
         kept[at] = Some((shape, n));
     });
+    stamp(n);
     Some(n)
+}
+
+/// Notes shape `n` used this minute (one relaxed store where it changes).
+fn stamp(n: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (now, at) = (MINUTE.load(Relaxed), &SHAPE_MINUTE[n as usize]);
+    if at.load(Relaxed) != now {
+        at.store(now, Relaxed);
+    }
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -710,65 +735,49 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// Zeroes struct padding and unused union tail words in a placed view
-/// description so uninitialized stack bytes from the title do not create
-/// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    let used = if unordered {
-        match desc[1] {
-            1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
-            2 => 3,  // Texture1D
-            3 => 5,  // Texture1DArray
-            4 => 4,  // Texture2D
-            5 => 6,  // Texture2DArray
-            8 => 5,  // Texture3D
-            _ => 10, // Unknown dimension: keep all 10 view words
-        }
-    } else {
-        match desc[1] {
-            1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
-            2 => 7,  // Texture1D
-            3 => 9,  // Texture1DArray
-            4 => 8,  // Texture2D
-            5 => 10, // Texture2DArray
-            6 => 4,  // Texture2DMS
-            7 => 6,  // Texture2DMSArray
-            8 => 7,  // Texture3D
-            9 => 7,  // TextureCube
-            10 => 9, // TextureCubeArray
-            11 => 6, // RaytracingAccelerationStructure
-            _ => 10, // Unknown dimension: keep all 10 view words
-        }
-    };
-    out[..used].copy_from_slice(&desc[..used]);
-    if !unordered {
-        // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
-        out[3] = 0;
+/// A view of placed memory with its descriptions' padding cleared: the
+/// title fills them on its stack and leaves the padding as it found it, so
+/// views of one shape differed there and every one was a new shape
+/// (N12-memfix3-long: 4,000 new shapes a second from the first minute,
+/// linear, never repeating; the shapes full at 11 minutes and every view of
+/// placed memory a table entry from then on, 13.9 million in 30 minutes).
+/// The resource description's words 1 and 13 (after `Dimension`, and at the
+/// end; `crate::resource::placed_desc_key`); a shader view's word 3 (before
+/// its union, which a 64-bit member aligns to 16 bytes); a buffer view's
+/// word 9 (its union's end). The host reads none of them.
+/// `LARP_PLACED_PADDING=0`: kept as the title wrote them.
+pub(crate) fn canonical_placed(unordered: bool, resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    const BUFFER: u32 = 1;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_PADDING").is_none_or(|v| v != "0")) {
+        return (resource, desc);
     }
-    out[10] = desc[10];
-    out[11] = desc[11];
-    // Words 12..16 are console-only trailing fields never read by the host layer.
-    out
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
+    }
+    (crate::resource::placed_desc_key(&resource), desc)
 }
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
+    let (resource, desc) = canonical_placed(unordered, *resource, *desc);
+    let (resource, desc) = (&resource, &desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape`; `None` for an address at or above 1 TiB.
+fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
+    (address >> PLACED_ADDRESS_BITS == 0).then(|| kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address))
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle
@@ -793,26 +802,6 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
-/// How many table entries of views without a resource are kept
-/// ([`Views::ownerless`]). Once the shapes of placed views are full (the
-/// title makes far more of them than it has kinds of textures when their
-/// padding is left as the stack held it: 4,194,304 after half an hour),
-/// every placed view it writes becomes such an entry, some 15,000 a second.
-/// Kept for the run they took 16.7 GB after 70 minutes and the frame time
-/// doubled, which is the slowdown and the stuttering sound after long play.
-/// A descriptor names the view it was written with for a frame or a few, so
-/// the oldest of a million are long out of use. `LARP_OWNERLESS_VIEWS=<n>`
-/// keeps `n` (0: all, as before).
-fn ownerless_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 20)
-    })
-}
-
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -826,6 +815,11 @@ impl Views {
             return None;
         }
         let at = self.shapes;
+        // A few new shapes in full, twice (the words that keep making new
+        // ones show where shapes differ).
+        if matches!(at, 50_000..50_004 | 1_000_000..1_000_004) {
+            tracing::info!("placed views: shape {at} new: unordered {} resource {:08x?} view {:08x?}", shape.0, shape.1, shape.2);
+        }
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
@@ -836,45 +830,6 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
-    }
-
-    /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
-    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
-            }
-        }
-        words
-    }
-
-    /// Frees entry `i` if it still holds the view it had at `generation`
-    /// (it may have been freed and made again for another view since).
-    /// A slot still naming that generation reads as no view. The host
-    /// descriptor stays until the title writes the slot again: these are
-    /// the oldest of a million, and a placed view is rewritten within a
-    /// frame, so telling the heap pass to remake them would null a slot
-    /// the title has not replaced yet.
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
-        };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
-    }
-
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -917,17 +872,36 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 return mip_words(shape, address);
             }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            match shape_number(shape).map(|shape| placed_words(shape, address)) {
+                Some(Some(words)) => {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return words;
+                }
+                missed => {
+                    PLACED_IN_TABLE[usize::from(missed.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// For the minute line (`crate::memline`), every build: the table's
+/// entries and their room, views of placed memory that became entries all
+/// the same since the start (address at or above 1 TiB, shape none), shapes
+/// numbered.
+pub(crate) fn table_figures() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        views.list.len() as u64,
+        views.list.capacity() as u64,
+        PLACED_IN_TABLE[0].load(Relaxed),
+        PLACED_IN_TABLE[1].load(Relaxed),
+        views.shapes as u64,
+    ]
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1238,13 +1212,8 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
-    #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
-    #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1265,14 +1234,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
-        if spins_left > 0 {
-            spins_left -= 1;
-            spin_loop();
-        } else {
-            sleep(std::time::Duration::from_millis(1));
-        }
+        std::hint::spin_loop();
     }
 }
 
@@ -1547,14 +1509,13 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let (resource, desc) = canonical_placed(false, resource, desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1637,8 +1598,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(true, &desc);
+        let (resource, desc) = canonical_placed(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1655,19 +1615,6 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
-    // With the padding normalized ([`normalize_placed_desc`]) a view of a
-    // texture placed where one of the same shape was gets the record that
-    // view had, so the slot would be taken for unchanged and keep the old
-    // texture's copy, which the old texture's release then makes null (black
-    // squares until something makes the slot again, seen at load-in). The
-    // title's create always makes the slot, as every create did when the
-    // padding made each record new.
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.remake(index, handle, host::By::Write);
-        return;
-    }
     mirror(handle, host::By::Write);
 }
 
@@ -1861,71 +1808,64 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod tests {
-    use super::{normalize_placed_desc, shape_of};
+mod placed_tests {
+    use super::*;
+
+    fn placed(address: u64, size: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[3] = size;
+        let mut desc = [0u32; 16];
+        desc[0] = 42;
+        desc[1] = 1;
+        desc[5] = size / 4;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, resource, desc)
+    }
 
     #[test]
-    fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
-        let mut a = [0xDEAD_BEEF; 16];
-        a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
-        a[1] = 3; // D3D12_SRV_DIMENSION_TEXTURE1DARRAY
-        a[2] = 0x1688; // Shader4ComponentMapping
-        a[3] = 0xCAFE_BABE; // alignment padding (must be zeroed)
-        a[4] = 0; // MostDetailedMip
-        a[5] = 4; // MipLevels
-        a[6] = 1; // FirstArraySlice
-        a[7] = 2; // ArraySize
-        a[8] = 2.0f32.to_bits(); // ResourceMinLODClamp (must survive)
-        a[9] = 0xBAAD_F00D; // union tail padding (must be zeroed)
-        a[10] = 0x1111_2222; // placed address lo
-        a[11] = 0x0000_0001; // placed address hi
-        // a[12..16] stay 0xDEAD_BEEF (console trailing fields, must be zeroed)
+    fn a_view_of_placed_memory_is_named_whole() {
+        let view = placed(0x1234_5000, 4096);
+        let [i, generation] = words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, PLACED);
+        assert_eq!(view_at(i, generation), Some(view));
+        assert_eq!(placed_address(i, generation), Some(0x1234_5000));
+    }
 
-        let norm_a = normalize_placed_desc(false, &a);
-        assert_eq!(norm_a[3], 0, "SRV alignment padding word 3 must be zeroed");
-        assert_eq!(
-            norm_a[8],
-            2.0f32.to_bits(),
-            "Texture1DArray SRV ResourceMinLODClamp (word 8) must be preserved"
-        );
-        assert_eq!(norm_a[9], 0, "SRV union tail word 9 must be zeroed");
-        assert_eq!(norm_a[10], a[10]);
-        assert_eq!(norm_a[11], a[11]);
-        assert_eq!(&norm_a[12..], &[0, 0, 0, 0], "console trailing words 12..16 must be zeroed");
+    #[test]
+    fn views_differing_only_in_padding_share_a_shape_and_a_view() {
+        let mut a = placed(0x2345_0000, 4096);
+        let mut b = a.clone();
+        if let (View::Placed(_, ra, da), View::Placed(_, rb, db)) = (&mut a, &mut b) {
+            (ra[1], ra[13], da[3], da[9]) = (0xdead_beef, 0x1234, 0x5555, 0x7777);
+            (rb[1], rb[13], db[3], db[9]) = (0x0bad_f00d, 0x9876, 0xaaaa, 0x3333);
+        }
+        let canon = |v: &View| match v {
+            View::Placed(u, r, d) => {
+                let (r, d) = canonical_placed(*u, *r, *d);
+                View::Placed(*u, r, d)
+            }
+            _ => unreachable!(),
+        };
+        let (ca, cb) = (canon(&a), canon(&b));
+        assert_eq!(ca, cb);
+        let View::Placed(u, r, d) = &a else { unreachable!() };
+        let View::Placed(_, r2, d2) = &b else { unreachable!() };
+        assert_eq!(shape_of(*u, r, d), shape_of(*u, r2, d2));
+        // The host's fields stay: format, dimension, elements, address.
+        let View::Placed(_, rc, dc) = &ca else { unreachable!() };
+        assert_eq!((rc[0], rc[3], dc[0], dc[1], dc[5], dc[10]), (1, 4096, 42, 1, 1024, 0x2345_0000));
+        let [i, generation] = words_for(ca.clone());
+        assert_eq!(view_at(i, generation), Some(ca));
+    }
 
-        let mut b = a;
-        b[8] = 3.0f32.to_bits();
-        let resource = [0u32; 14];
-        assert_ne!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &b).0,
-            "Texture1DArray SRVs with different ResourceMinLODClamp must produce distinct Shape keys"
-        );
-
-        let mut a_dirty = a;
-        a_dirty[3] = 0x1234_5678;
-        a_dirty[9] = 0x8765_4321;
-        a_dirty[12] = 0xAAAA_BBBB;
-        assert_eq!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &a_dirty).0,
-            "identical Texture1DArray SRVs with different padding/tail garbage must produce the same Shape key"
-        );
-
-        // UAV Texture1DArray uses 5 words (0..5); words 5..10 remain zeroed.
-        let mut uav = [0xDEAD_BEEF; 16];
-        uav[0] = 28;
-        uav[1] = 3; // D3D12_UAV_DIMENSION_TEXTURE1DARRAY
-        uav[2] = 0; // MipSlice
-        uav[3] = 1; // FirstArraySlice
-        uav[4] = 2; // ArraySize
-        uav[10] = 0x3333_4444;
-        uav[11] = 0x0000_0002;
-        let norm_uav = normalize_placed_desc(true, &uav);
-        assert_eq!(&norm_uav[..5], &uav[..5]);
-        assert_eq!(&norm_uav[5..10], &[0; 5]);
-        assert_eq!(norm_uav[10], uav[10]);
-        assert_eq!(norm_uav[11], uav[11]);
-        assert_eq!(&norm_uav[12..], &[0; 4]);
+    #[test]
+    fn a_mip_record_keeps_its_shape_and_handle() {
+        let shape = shape_of(false, &[1; 14], &[3; 16]).0;
+        let n = shape_number(shape).unwrap();
+        let handle = crate::mips::HANDLE | 5;
+        let [i, generation] = mip_words(n, handle);
+        assert_eq!(generation >> KIND_SHIFT, MIP);
+        assert_eq!(placed_of(i, generation).map(|v| matches!(v, View::Placed(..))), Some(true));
     }
 }

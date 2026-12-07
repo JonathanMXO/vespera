@@ -259,8 +259,10 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        for chunk in split(&lists[..first], split_most()) {
+            let (taken, order) = crate::list::detach(chunk);
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -306,6 +308,31 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+}
+
+/// `LARP_SUBMIT_SPLIT=N` (off: 0): a title submission's lists that run at
+/// once go to the card N title lists at a time, each part a submission of
+/// its own, so the card starts on the first part while the next is
+/// prepared.
+fn split_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("LARP_SUBMIT_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if most > 0 {
+            tracing::info!(most, "queues: title submissions sent in parts of at most this many lists (LARP_SUBMIT_SPLIT)");
+        }
+        most
+    })
+}
+
+/// `lists` in parts of at most `most` (0: whole). Whole if a list is in it
+/// twice: `crate::list::detach` takes a list's host side once per call.
+fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
+    let twice = || lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l));
+    if most == 0 || lists.len() <= most || twice() {
+        return lists.chunks(lists.len().max(1));
+    }
+    lists.chunks(most)
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -687,6 +714,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    crate::cardzones::title_called();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -1004,6 +1032,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::cardzones::title_called();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1151,22 +1180,6 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
-/// Suspend (0xb8 in newer queues): the title calls it on its way to being
-/// suspended (window closed, `larp_hle::modules::lifecycle`), at
-/// title+0x24900a5. It got `E_NOTIMPL` from the missing slot, logged as a
-/// warning on every exit. The submissions sent to the card are settled so
-/// the queue is idle, as a suspended one is; arguments are not read.
-extern "system" fn suspend(_: This) -> HRESULT {
-    crate::host::settle_for_suspend();
-    S_OK
-}
-
-/// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
-/// the queue takes work again at once.
-extern "system" fn resume(_: This) -> HRESULT {
-    S_OK
-}
-
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1177,7 +1190,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 16] = [
+const METHODS: [(usize, *const ()); 14] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1188,8 +1201,6 @@ const METHODS: [(usize, *const ()); 16] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
-    (21, suspend as *const ()),              // 0xa8 (newer 0xb8)
-    (22, resume as *const ()),               // 0xb0 (newer 0xc0)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
@@ -1225,6 +1236,27 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod split_tests {
+    use super::split;
+
+    fn sizes(lists: &[u32], most: usize) -> Vec<usize> {
+        split(lists, most).map(<[u32]>::len).collect()
+    }
+
+    #[test]
+    fn parts_of_at_most_most() {
+        assert_eq!(sizes(&[1, 2, 3, 4, 5], 2), [2, 2, 1]);
+        assert_eq!(sizes(&[1, 2, 3, 4, 5], 0), [5]);
+        assert_eq!(sizes(&[1, 2, 3], 8), [3]);
+    }
+
+    #[test]
+    fn a_list_in_it_twice_keeps_it_whole() {
+        assert_eq!(sizes(&[1, 2, 3, 1], 2), [4]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1284,15 +1316,5 @@ mod tests {
     #[test]
     fn no_plane_gives_the_first() {
         assert_eq!(base_plane(&[]), 0);
-    }
-
-    /// Suspend and resume answer where the title calls them in newer
-    /// queues (0xb8, 0xc0), and are a success.
-    #[test]
-    fn suspend_and_resume_are_in_the_newer_table() {
-        let newer = queue_table(true);
-        assert_eq!(newer[0xb8 / 8], suspend as *const ());
-        assert_eq!(newer[0xc0 / 8], resume as *const ());
-        assert_eq!(resume(std::ptr::null_mut()), S_OK);
     }
 }

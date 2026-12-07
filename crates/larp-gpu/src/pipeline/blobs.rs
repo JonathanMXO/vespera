@@ -77,6 +77,13 @@ pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
     pub(crate) pix: bool,
+    /// The D3D12 runtime's SDK version (`ID3D12DeviceConfiguration`): a
+    /// blob made under one runtime is refused by another with
+    /// D3D12_ERROR_DRIVER_VERSION_MISMATCH (measured: Agility 620 and the
+    /// SM 6.10 preview 722 of `LARP_RT_POSITION_FETCH=1` refuse each
+    /// other's), so runs with and without that switch replaced each
+    /// other's entries in one folder and compiled anew at every switch.
+    pub(crate) sdk: u32,
 }
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
@@ -106,7 +113,7 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk)))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -129,9 +136,6 @@ impl Store {
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
-    if !blobs_on() {
-        return None;
-    }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
         let scope = match native {
@@ -142,9 +146,11 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
+        let adopt = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
         let store = Store::new(dir, scope);
         if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            let adopted = adopt && adopt_legacy(dir, entries);
+            tracing::info!(folder = %entries.display(), adopted_legacy_blobs = adopted, "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -152,27 +158,13 @@ fn store() -> Option<&'static Store> {
     }))
 }
 
-/// Whether compiled pipelines are kept on disk and loaded from there
-/// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
-/// without a blob and none is kept, while the lists of the title's
-/// creations are still read and written. Under Wine with Mesa RADV on
-/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
-/// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
-        if !on {
-            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
-        }
-        on
-    })
-}
-
-/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
-/// other value keeps them.
-fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+/// The first native scope opened takes over the unscoped `blobs` folder
+/// of earlier builds (renamed, nothing copied), so the update costs no
+/// cold start: an entry of another runtime or driver in it is refused by
+/// the host once and replaced, as it was there. Whether it did.
+fn adopt_legacy(root: &Path, entries: &Path) -> bool {
+    let legacy = root.join("blobs");
+    !entries.exists() && legacy.is_dir() && std::fs::rename(&legacy, entries).is_ok()
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -394,9 +386,6 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -417,35 +406,6 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
-}
-
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
-    }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
-}
-
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -532,10 +492,6 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
-    in_play_from_blob: Timed,
-    in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
     /// pipeline kept alive holds on the host's side is about its blob.
     blob_bytes: [AtomicU64; 3],
@@ -555,29 +511,8 @@ static COUNTS: Counts = Counts {
     read: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
-    in_play_from_blob: Timed::new(),
-    in_play_compiled: Timed::new(),
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
-
-/// In-play creations of one kind (with a blob or compiled without one), with
-/// the time in the driver's creation call.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct InPlay {
-    pub(crate) n: u64,
-    pub(crate) total_ms: f64,
-    pub(crate) longest_ms: f64,
-}
-
-/// In-play creations from their blob and compiled without one ([`in_play`]).
-pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
-    let one = |timed: &Timed| InPlay {
-        n: timed.n(),
-        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
-        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
-    };
-    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
-}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -619,9 +554,7 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
-                    COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -666,9 +599,7 @@ fn pipeline_in<T>(
         let _call = call("make", name);
         create(None)?
     };
-    let driver = created.elapsed();
-    COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -736,11 +667,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
-/// The entries given to the writer and not written yet.
-pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
-}
-
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,7 +688,10 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
+            // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
+            crate::cpus::bulk_pool("pipeline blob writer", 1);
             for job in jobs {
+                crate::cpus::bulk_thread("pipeline blob writer");
                 match job {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
@@ -843,6 +772,21 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// The folder this host's entries are in (`None` before the host device,
+/// or without one: kept in memory only).
+pub(crate) fn folder() -> Option<PathBuf> {
+    store()?.entries.clone()
+}
+
+/// Waits until the writer's queue is written, however long (`larp
+/// precompile`), and says the counts.
+pub(crate) fn flush() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say("the end of a precompile");
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
@@ -873,7 +817,8 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    // At info: what a start loaded and compiled is what a test run is judged by.
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,

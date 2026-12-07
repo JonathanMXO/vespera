@@ -1,28 +1,9 @@
-//! Experimental minimap placement and scale, applied before HUD composition.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+//! Minimap placement and scale on a native ultrawide output, applied before
+//! HUD composition (gamingwithhomie/larp 1558f093c by Kassadd, GPL-3.0-or-later).
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static EDGES: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static LIVE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
-
-pub fn enable_live(stage: (u32, u32)) {
-    set_active_virtual_size(stage);
-    LIVE.store(true, Ordering::Release);
-}
-
-pub fn live() -> bool {
-    LIVE.load(Ordering::Acquire)
-}
-
-pub fn set_active_virtual_size(stage: (u32, u32)) {
-    ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
-}
-
-pub fn active_virtual_size() -> Option<(u32, u32)> {
-    let value = ACTIVE_STAGE.load(Ordering::Acquire);
-    (value != 0).then_some((value as u32, (value >> 32) as u32))
-}
 
 pub fn ask_placement(value: f64) {
     EDGES.store(value == 1.0, Ordering::Relaxed);
@@ -33,23 +14,11 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
-/// once for the run. Every reader of the switch asks here, so all agree.
-pub fn virtual_hud() -> bool {
-    static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| {
-        let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
-        virtual_hud_said(value.as_deref())
-    })
-}
-
-fn virtual_hud_said(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
-}
-
+/// On a native ultrawide output (`larp_core::NATIVE_OUTPUT`) with the radar
+/// at the screen's edge or not at 100%. (Upstream's experimental virtual HUD,
+/// `LARP_EXPERIMENTAL_VIRTUAL_HUD`, is not ported.)
 pub(crate) fn active() -> bool {
-    !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+    larp_core::NATIVE_OUTPUT.get().is_some()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
@@ -74,20 +43,6 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
     Some((base_width.round() as u32, base_height.round() as u32))
 }
 
-/// Whether the screen-edge layout was selected for this run.
-pub fn selected_edges() -> bool {
-    EDGES.load(Ordering::Relaxed)
-}
-
-/// Read the choices fixed for this run before title initialization.
-pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
-    virtual_size(
-        output,
-        EDGES.load(Ordering::Relaxed),
-        f32::from_bits(SCALE.load(Ordering::Relaxed)),
-    )
-}
-
 pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
@@ -109,22 +64,9 @@ pub(crate) fn viewport(
     })
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
-
-    /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
-    #[test]
-    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
-        for on in ["1", "1 ", " 1", "1\r\n"] {
-            assert!(virtual_hud_said(Some(on)), "{on:?} turns it on");
-        }
-        for off in ["0", "", " ", "10", "on"] {
-            assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
-        }
-        assert!(!virtual_hud_said(None));
-    }
+    use super::virtual_size;
 
     #[test]
     fn virtual_dimensions_preserve_layout_across_aspects_and_scales() {

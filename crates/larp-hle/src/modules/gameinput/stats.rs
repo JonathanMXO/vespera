@@ -27,12 +27,12 @@ const CAP: usize = 1 << 14;
 /// by the title (a device the title does not read must not push out
 /// another's).
 const UNREAD: usize = 128;
-/// States kept per pad device for matching another pad's (`trails`).
+/// States kept per host slot for matching another slot's (`trails`).
 const KEPT: usize = 128;
-/// How far back another pad's state is matched (microseconds).
+/// How far back another slot's state is matched (microseconds).
 const TRAIL_WINDOW_US: u64 = 10_000_000;
-/// Pad devices: host slots and the keyboard's stand-in.
-const PAD_DEVICES: usize = PADS + 1;
+/// Pad devices of the title's: the one (`super::PAD`).
+const PAD_DEVICES: usize = 1;
 
 /// Values (microseconds or counts) since the last report.
 #[derive(Default)]
@@ -174,14 +174,18 @@ struct Stats {
     pickup_to_first: Samples,
     pickup_to_second: Samples,
     /// Pad readings made per pad device, and those no longer followed
-    /// because `UNREAD` newer ones of the device were not read yet; each one's recent active states
-    /// (a button held or a stick or trigger past a quarter) and when; for
-    /// each ordered pair, how long after one pad had a state the other
-    /// reached the same: two devices of one controller, one late.
+    /// because `UNREAD` newer ones of the device were not read yet.
     made: [u64; PAD_DEVICES],
     dropped: [u64; PAD_DEVICES],
-    recent: [VecDeque<(PadState, u64)>; PAD_DEVICES],
-    trails: [[Samples; PAD_DEVICES]; PAD_DEVICES],
+    /// Per host slot: its state at the last poll; its recent active states
+    /// (a button held or a stick or trigger past a quarter) and when; and
+    /// for each ordered pair of slots, how long after one had a state the
+    /// other reached the same: one controller the host lists twice, one
+    /// copy late. Joined into the title's pad, the late copy holds a
+    /// button or a stick that much longer.
+    last: [Option<PadState>; PADS],
+    recent: [VecDeque<(PadState, u64)>; PADS],
+    trails: [[Samples; PADS]; PADS],
     last_poll_start: u64,
     last_frame: u64,
 }
@@ -350,8 +354,42 @@ fn same(a: &PadState, b: &PadState) -> bool {
     a.buttons == b.buttons && axes(a).iter().zip(axes(b)).all(|(x, y)| (x - y).abs() < 0.03)
 }
 
+/// The poll thread read the host's pads: a slot's state that changed and
+/// is active is matched against the other slots' recent ones (`trails`).
+pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
+    if !collecting() {
+        return;
+    }
+    let mut s = stats();
+    let s = &mut *s;
+    for (slot, pad) in pads.iter().enumerate() {
+        if s.last[slot] == *pad {
+            continue;
+        }
+        s.last[slot] = *pad;
+        let Some(state) = pad.as_ref().filter(|p| active(p)) else {
+            continue;
+        };
+        for other in (0..PADS).filter(|&o| o != slot) {
+            let found = s.recent[other]
+                .iter()
+                .rev()
+                .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
+                .find(|(p, _)| same(p, state));
+            if let Some((_, then)) = found {
+                s.trails[slot][other].add(at.saturating_sub(*then));
+            }
+        }
+        let recent = &mut s.recent[slot];
+        if recent.len() == KEPT {
+            recent.pop_front();
+        }
+        recent.push_back((*state, at));
+    }
+}
+
 /// The poll thread made a gamepad reading: the pad's state changed.
-pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
+pub(super) fn changed(device: usize, sequence: u64, at: u64) {
     if !collecting() {
         return;
     }
@@ -360,27 +398,7 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
     }
     let frame = frame();
     let mut s = stats();
-    {
-        s.made[device] += 1;
-        if active(state) {
-            let s = &mut *s;
-            for other in (0..PAD_DEVICES).filter(|&o| o != device) {
-                let found = s.recent[other]
-                    .iter()
-                    .rev()
-                    .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
-                    .find(|(p, _)| same(p, state));
-                if let Some((_, then)) = found {
-                    s.trails[device][other].add(at.saturating_sub(*then));
-                }
-            }
-            let recent = &mut s.recent[device];
-            if recent.len() == KEPT {
-                recent.pop_front();
-            }
-            recent.push_back((*state, at));
-        }
-    }
+    s.made[device] += 1;
     let mut unread = s.followed.iter().filter(|c| c.device == device && c.picked.is_none());
     if unread.clone().count() >= UNREAD
         && let Some(oldest) = unread.next().map(|c| c.sequence)
@@ -496,18 +514,18 @@ pub(super) fn report() {
         for (early, t) in row.iter_mut().enumerate() {
             let n = t.count;
             if n != 0 {
-                trails.push(format!("device {late} after device {early} {} ms ({n})", t.ms()));
+                trails.push(format!("host slot {late} after host slot {early} {} ms ({n})", t.ms()));
             }
         }
     }
     let empty_calls = s.get_state_empty.count;
-    tracing::debug!(
+    let line = format!(
         "input over {frames} frames: reading calls{devices}{}; GetCurrentTimestamp {}; gamepad readings \
          handed out: age {} ms, readings behind the newest {}, since the poll thread last read the host {} ms \
          (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \
          the host lock {} ms, keyboard query {} ms, XInputGetState {} ms on a pad, {} on an empty slot on a thread of its own ({} calls); \
          rumble: {:.2} calls/frame, XInputSetState {} ms on the rumble thread, the call itself {} ms; pad changes by device: \
-         {}; the same active state reached by another pad later: {}; from a change: to the title's first read {} ms ({} frames \
+         {}; the same active state reached by another host slot later: {}; from a change: to the title's first read {} ms ({} frames \
          begun), to the next present {} ms ({} frames begun), the first read to the first present after it {} ms, \
          to the second {} ms",
         if devices.is_empty() { ": none" } else { "" },
@@ -533,6 +551,13 @@ pub(super) fn report() {
         s.pickup_to_first.ms(),
         s.pickup_to_second.ms(),
     );
+    // With the card's time summed, beside it in a release build: the
+    // pad-to-present times say what the frame's depth costs in latency.
+    if larp_gpu::cardzones::times() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -693,7 +718,8 @@ mod tests {
             failed(Some(0), false);
             failed(Some(0), true);
             timestamp();
-            changed(0, 900, 100, &active_pad);
+            changed(0, 900, 100);
+            host_pads(&std::array::from_fn(|i| (i == 0).then_some(active_pad)), 100);
             pad_reading(0, 900, 50, 900, true);
             presented();
             report();
@@ -733,7 +759,8 @@ mod tests {
             failed(Some(0), false);
             timestamp();
             let change_at = now().saturating_sub(1_000);
-            changed(0, 1, change_at, &active_pad);
+            changed(0, 1, change_at);
+            host_pads(&std::array::from_fn(|i| (i == 0).then_some(active_pad)), change_at);
             pad_reading(0, 1, change_at, 1, true);
             presented();
             presented();

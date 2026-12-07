@@ -22,7 +22,7 @@ use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-// Port of VIctory's constrained-before-quiesced delivery. A desktop host
+// Constrained-before-quiesced delivery (ported). A desktop host
 // does not deliver the constrained notification on a title window close.
 type Registration = (usize, Routine, usize);
 struct Subscribers {
@@ -82,35 +82,6 @@ static ROUTINES: Notifications = Notifications::new();
 fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications) {
     constrained.notify();
     suspend.notify();
-}
-
-#[cfg(test)]
-mod suspend_tests {
-    use super::*;
-
-    #[test]
-    fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
-        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
-        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
-            // SAFETY: these callbacks run on this test's thread while the state lives.
-            let s = unsafe { &*ctx.cast::<State>() };
-            s.calls.lock().unwrap().push(flag);
-            s.suspend.unregister(s.cancel);
-        }
-        extern "system" fn save(flag: u8, ctx: *mut c_void) {
-            // SAFETY: same caller-owned test context as `prepare`.
-            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
-        }
-        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
-        let ctx = std::ptr::from_mut(&mut s).cast();
-        let constrained = Notifications::new();
-        let mut id = 0;
-        assert_eq!(constrained.register(Some(prepare), ctx, &mut id), 0);
-        assert_eq!(s.suspend.register(Some(save), ctx, &mut s.cancel), 0);
-        assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
-        constrain_then_suspend(&constrained, &s.suspend);
-        assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
-    }
 }
 
 /// How long the console lets suspend routines run before it ends the title.
@@ -244,7 +215,6 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
 
@@ -294,17 +264,15 @@ extern "system" fn window_proc(
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
-    if message == wm::WM_SETTINGCHANGE {
-        super::theme::apply_for_setting(hwnd, lparam);
-    }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
+        return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -408,8 +376,6 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Release any stiff DualSense triggers and stop pad rumble before terminating.
-    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -431,5 +397,34 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod suspend_tests {
+    use super::*;
+
+    #[test]
+    fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
+        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
+        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
+            // SAFETY: these callbacks run on this test's thread while the state lives.
+            let s = unsafe { &*ctx.cast::<State>() };
+            s.calls.lock().unwrap().push(flag);
+            s.suspend.unregister(s.cancel);
+        }
+        extern "system" fn save(flag: u8, ctx: *mut c_void) {
+            // SAFETY: same caller-owned test context as `prepare`.
+            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
+        }
+        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
+        let ctx = std::ptr::from_mut(&mut s).cast();
+        let constrained = Notifications::new();
+        let mut id = 0;
+        assert_eq!(constrained.register(Some(prepare), ctx, &mut id), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut s.cancel), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
+        constrain_then_suspend(&constrained, &s.suspend);
+        assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
     }
 }

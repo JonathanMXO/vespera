@@ -66,8 +66,9 @@ fn rename_main_module(_name: &str) -> Option<()> {
 
 /// Keeps the main module under `LARP_HOST_NAME` until dropped (see `apply`).
 pub struct Guard {
+    /// Puts the real name back when dropped.
     #[cfg(windows)]
-    renamed: Option<imp::Renamed>,
+    _renamed: Option<imp::Renamed>,
     name: Option<String>,
 }
 
@@ -81,14 +82,14 @@ impl Guard {
 /// Shows the main module as `LARP_HOST_NAME` when that is set and usable.
 ///
 /// Call this before anything that can load a mod: a library loaded early (the
-/// NVIDIA API, queried by `run::menu_choices` and `advisor::check`, for one)
-/// can pull in a `winmm.dll` proxy beside `larp.exe` as its own dependency,
-/// and the proxy reads the host's name once, when it loads.
+/// NVIDIA API in `advisor::check`, for one) can pull in a `winmm.dll` proxy
+/// beside `larp.exe` as its own dependency, and the proxy reads the host's
+/// name once, when it loads.
 pub fn apply() -> Guard {
     let Some(name) = configured() else {
         return Guard {
             #[cfg(windows)]
-            renamed: None,
+            _renamed: None,
             name: None,
         };
     };
@@ -101,7 +102,7 @@ pub fn apply() -> Guard {
     Guard {
         name: renamed.is_some().then_some(name),
         #[cfg(windows)]
-        renamed,
+        _renamed: renamed,
     }
 }
 
@@ -153,7 +154,7 @@ mod imp {
             };
             // SAFETY: the two have the signatures above.
             let (lock, unlock): (LockFn, UnlockFn) =
-                unsafe { (std::mem::transmute(lock), std::mem::transmute(unlock)) };
+                unsafe { (std::mem::transmute::<unsafe extern "system" fn() -> isize, LockFn>(lock), std::mem::transmute::<unsafe extern "system" fn() -> isize, UnlockFn>(unlock)) };
             let mut cookie = 0usize;
             // SAFETY: flags 0 (wait, return status), no state out.
             let status = unsafe { lock(0, std::ptr::null_mut(), &mut cookie) };

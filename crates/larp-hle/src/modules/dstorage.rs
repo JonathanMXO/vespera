@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
 mod stats;
 mod store;
 
@@ -503,14 +504,16 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        // `LARP_DSTORAGE_WORKERS` wins; else the pool's size from `cpus` (`LARP_THREADS_AUTO`),
+        // capped by installed RAM ([`memory_cap`]).
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .unwrap_or_else(|| {
+                dstorage_workers_for(total_ram_gib(), larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage))
+            });
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -520,6 +523,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        larp_gpu::cpus::bulk_pool("dstorage", started); // `LARP_BULK_CORES`
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -561,6 +565,8 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    // `LARP_BULK_CORES`: off a hybrid PC's fast cores (`after_warm`: at the first job after the warm).
+    larp_gpu::cpus::bulk_thread("dstorage");
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -568,6 +574,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        larp_gpu::cpus::bulk_thread("dstorage");
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -589,7 +596,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        lanes = scheduler.lock();
+        lanes = stats::locked(|| scheduler.lock());
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
@@ -1105,28 +1112,79 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // (`LARP_DSTORAGE_SAME`) The destination holds it already: done; else
+    // noted once written.
+    let same = same::key(request, file_id(request));
+    if let Some(key) = &same
+        && same::holds(request, into, key)
+    {
+        return Ok(Served::Same);
+    }
+    let served = compressed(request, into, bc, size, tables)?;
+    if let Some(key) = same {
+        same::wrote(request, into, key);
+    }
+    Ok(served)
+}
+
+/// [`execute`] for a compressed request that runs: from the store, or
+/// decoded.
+fn compressed(
+    request: &Request,
+    into: Option<&Destination>,
+    bc: u8,
+    size: usize,
+    tables: Option<&'static Tables>,
+) -> Result<Served, HRESULT> {
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(found_in), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Into a transient buffer, our own memory,
+        // the record is read straight in (a bad one is decoded over). A title
+        // address keeps the copy: the kernel's read does not fault into the
+        // guards (see the plain reads in `execute`).
+        if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| found_in.fetch_into(loc, out).ok_or(INVALID_DATA))
+            });
+            if read.is_ok() {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = unpacked_source(request, bc)
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                    .ok();
+                found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
+    decoded(request, into, bc, size, tables, wanted)
+}
+
+/// Inflates and/or unpacks a compressed request into its destination,
+/// handing the result to the store when it wants it.
+fn decoded(
+    request: &Request,
+    into: Option<&Destination>,
+    bc: u8,
+    size: usize,
+    tables: Option<&'static Tables>,
+    wanted: Option<store::Wanted<'_>>,
+) -> Result<Served, HRESULT> {
+    let options = request.options;
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
@@ -1257,8 +1315,10 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables larp ships with.
+/// The tables larp ships with; logs once which lanes decode
+/// (`LARP_BCPACK_SCALAR=1` forces the scalar ones).
 fn load_bcpack_tables() -> Result<Tables, String> {
+    tracing::info!("dstorage: BCPack lanes {}", bcpack::lanes_in_use());
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
@@ -1351,9 +1411,7 @@ fn into_destination(
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-/// Spare slots follow, as on the factory: a method a newer interface adds
-/// logs its offset instead of jumping into whatever lies past the table.
-static QUEUE_VTABLE: Methods<16> = Methods([
+static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1366,10 +1424,6 @@ static QUEUE_VTABLE: Methods<16> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
-    missing::<12> as *const (),
-    missing::<13> as *const (),
-    missing::<14> as *const (),
-    missing::<15> as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1383,19 +1437,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
-
-    /// The queue's table has spare slots past the 2020 ones, each its own
-    /// logging stub, so a newer method never jumps past the table.
-    #[test]
-    fn the_queue_table_has_room_after_its_last_method() {
-        let table = &QUEUE_VTABLE.0;
-        assert!(table.len() >= 16, "{} slots", table.len());
-        let spares = &table[12..];
-        assert!(spares.iter().all(|f| !f.is_null()));
-        for (i, f) in spares.iter().enumerate() {
-            assert!(!spares[..i].contains(f), "spare slot {} repeats", 12 + i);
-        }
-    }
 
     #[test]
     fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {

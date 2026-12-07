@@ -16,7 +16,6 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true

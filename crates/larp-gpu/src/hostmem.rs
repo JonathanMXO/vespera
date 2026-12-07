@@ -83,7 +83,9 @@ pub(crate) enum Pool {
     Bind,
     /// Frame generation's own textures (`crate::dlssfg`).
     FrameGen,
-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
+    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`),
+    /// the picture pass's copy of the composite (`crate::postfx`) and ray
+    /// reconstruction's decoded guides (`crate::rrdecode`).
     Sharpen,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
@@ -120,22 +122,21 @@ const N: usize = POOLS.len();
 impl Pool {
     /// Its name in the log line and on the panel (20 characters at most).
     pub(crate) fn name(self) -> &'static str {
-        let (key, fallback) = match self {
-            Pool::Streamed => ("pool.streamed", "streamed textures"),
-            Pool::Textures => ("pool.textures", "texture objects"),
-            Pool::Copies => ("pool.copies", "title memory copies"),
-            Pool::FedHeap => ("pool.fed_heap", "fed graphics heap"),
-            Pool::Geometry => ("pool.geometry", "geometry pieces"),
-            Pool::RayTracing => ("pool.ray_tracing", "ray tracing"),
-            Pool::Bind => ("pool.bind", "bind scratch, tables"),
-            Pool::FrameGen => ("pool.frame_gen", "frame generation"),
-            Pool::Sharpen => ("pool.sharpen", "sharpening"),
-            Pool::Upload => ("pool.upload", "upload, staging"),
-            Pool::ReadBack => ("pool.read_back", "read-backs"),
-            Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
-            Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
-        };
-        larp_core::i18n::lookup(key).unwrap_or(fallback)
+        match self {
+            Pool::Streamed => "streamed textures",
+            Pool::Textures => "texture objects",
+            Pool::Copies => "title memory copies",
+            Pool::FedHeap => "fed graphics heap",
+            Pool::Geometry => "geometry pieces",
+            Pool::RayTracing => "ray tracing",
+            Pool::Bind => "bind scratch, tables",
+            Pool::FrameGen => "frame generation",
+            Pool::Sharpen => "sharpening",
+            Pool::Upload => "upload, staging",
+            Pool::ReadBack => "read-backs",
+            Pool::Diagnostics => "diagnostics",
+            Pool::AliasPool => "alias pool, shared",
+        }
     }
 }
 
