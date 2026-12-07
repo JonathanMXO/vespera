@@ -1,0 +1,27 @@
+﻿# Pendientes para Release / Lanzamiento Público
+
+## Portabilidad y Rutas (CRÍTICO)
+- [ ] **No hardcodear unidad `D:\` ni rutas locales de compilación/caché.** Usar `D:\GAME_TITLE_DEV` es **exclusivamente** la configuración de trabajo de esta PC por espacio disponible en SSD.
+- [ ] En el release / scripts de lanzamiento y compilación:
+  - Detectar automáticamente rutas relativas al ejecutable (`$PSScriptRoot`) o permitir elegir la carpeta de caché/datos al usuario (`configure.cmd` / variables de entorno).
+  - Documentar requisitos de disco y ofrecer opción voluntaria para mover la caché a otra unidad si el usuario lo desea.
+
+## Renombrado e Identidad Propia
+- [ ] Aplicar el nombre definitivo elegido para nuestra compilación en:
+  - Nombre de paquete/binario, título de ventana y menú `F10`.
+  - Documentación (`README.md`, `CREDITS.md` / `LICENSE`).
+  - Mantener compatibilidad opcional o migración limpia de `settings.ini`, `controls.ini`, `saves\` y `storage\`.
+- [ ] **Créditos y licencia (`GPL-3.0-or-later`):**
+  - Mantener `LICENSE` (GPL-3.0-or-later) íntegro.
+  - Acreditar explícitamente en `README.md` y `CREDITS.md` a:
+    - **VIctory** (Marvisak y colaboradores) — base original del runtime.
+    - **larp** original (`CNF` / commit `1c2a608`) y **larp Community Enhanced Fork** (`gamingwithhomie/larp`, hasta `v1.1.11` y sus colaboradores).
+    - **Darner** (`TrustNo1` y colaboradores) — soporte KBM, DualSense, HDR10, audio y `nv-profile`.
+    - **XCL** (`ivall` y colaboradores) — referencia de comportamiento.
+    - Todas las librerías de terceros (SDL3, Agility SDK, DLSS/Streamline/FSR descargadas por el usuario desde repositorios oficiales).
+
+## Calidad antes de Release
+- [ ] Validar en perfil 6 GB VRAM / 16 GB RAM sin desbordar VRAM (`< 4.7 GB` sostenidos).
+- [ ] Validar jugabilidad 100% completable con teclado y ratón (incluyendo escena del cajero y minijuegos de stick).
+- [ ] Validar sincronización de audio estable sin desfases.
+- [ ] Generar build `--release` limpia, checksums SHA-256 y paquete portable sin datos ni archivos de GAME TITLE.

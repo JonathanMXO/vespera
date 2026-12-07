@@ -1,0 +1,9 @@
+﻿# Registro de Benchmarks y Pruebas A/B — GAME TITLE
+
+Hardware de referencia: **Ryzen 5 7535HS (6C/12T) · RTX 4050 Laptop 6 GB (Driver 616.92, budget útil 5,152 MB) · 16 GB RAM · 1080p**.
+
+| Run | Build / Commit | Perfil & Flags clave | Escena / Carga | FPS (med) | 1% low / Longest | CPU `preparing` | VRAM (usada / target / lim) | `heaps' free` | Observaciones visuales y audio |
+|---|---|---|---|---:|---:|---:|---:|---:|---|
+| **Test #1** | `LARP CODE` stock (`67a25de`) | `series-s`, `1080p`, `stream_budget=1500`, DLSS Perf (`960x544`), FG 2x Streamline activado en F10 | Varias (exterior / pasillo / club / sala) | `20–38` | `1–12 fps` / `3999 ms` | `4.2–8.2 ms` | `4.8–5.5 / 4.7 / 5.0 GB` | `517–1001 MB` | Sin crashes. Escenas incompletas (mesas/paredes faltantes, vasos flotando, NPCs low-poly) por `stream_budget=1500`. Streamline FG 2x desbordó `5648 / 5152 MB` (`result=39`). |
+| **Test #2** | `LARP CODE` stock (`67a25de`) | `series-s`, `1080p`, `stream_budget=2600`, `texture_detail=-1`, DLSS Balanced (`1120x624`), NIS `0.3`, FG `off`, Reflex `on`, RT Series S `default` | Oficina / Avión / Exterior / Cajero (`5k–6.8k draws`) | `10–35` (cajero `16–23`) | `2–13 fps` / `813 ms` | `10.8–14.9 ms` (cajero) | **`5.6–5.8 / 4.7 / 5.0 GB`** | `810–950 MB` | Geometría y muebles completos. Sin crashes. Aún crea **swapchain 4K** (`3840x2160`) oculta. Desborde de VRAM → GPU cae a `62%` (`10–14 fps`), texturas tardías al inicio de cinemáticas y desfases de audio. Bug KBM: en escena cajero *"Usa R para apuntar"* no responde con teclado/ratón. |
+| **Test #3** | *(Pendiente: nuestra build base `v1.1.11`)* | `series-s`, `1080p`, `#1071` activo, `LARP_KEPT_MIPS_MB=160`, `LARP_AUDIO_LOCK=1`, `drawn-pipelines.txt` | Mismas escenas (oficina / avión / cajero) | — | — | — | — | — | Primer baseline sobre nuestra compilación propia derivada de `larp-main`. |
