@@ -1150,6 +1150,7 @@ fn store() -> &'static Mutex<LiveStore> {
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
+            keyboard_driving,
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
             "mouse & keyboard config ready"
@@ -1793,14 +1794,14 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`larp_game::prompts::use_bound_keys`). Right-stick directions and the
+/// right-stick click have separate bindings.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
-    bound_keys_of(&cfg)
+    bound_keys_of(&cfg, KEYBOARD_DRIVING.load(Ordering::Relaxed))
 }
 
-fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+fn bound_keys_of(cfg: &Bindings, keyboard_driving: bool) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
     const VK_LBUTTON: u8 = 0x01;
@@ -1832,6 +1833,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
@@ -1841,6 +1844,17 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             first
         } else {
             then(first, &[vk])
+        }
+    };
+    // The icon movie is built once. Prefer the binding that also works
+    // at the wheel, where the default mouse buttons change roles.
+    let trigger_keys = |vk: u8, mouse: u8| {
+        if is_mouse_vk(vk) {
+            vec![vk]
+        } else if keyboard_driving {
+            then(one(vk), &[mouse])
+        } else {
+            then(vec![mouse], &[vk])
         }
     };
     vec![
@@ -1858,13 +1872,16 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, trigger_keys(cfg.left_trigger_vk, VK_RBUTTON)),
+        (C::RightTrigger, trigger_keys(cfg.right_trigger_vk, VK_LBUTTON)),
         (C::LeftStickUp, one(cfg.move_up)),
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
         (C::LeftStickRight, one(cfg.move_right)),
+        (C::RightStickUp, vec![b'I']),
+        (C::RightStickDown, vec![b'K']),
+        (C::RightStickLeft, vec![b'J']),
+        (C::RightStickRight, vec![b'L']),
     ]
 }
 
@@ -2479,9 +2496,12 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on(cfg.move_down));
         *right_trigger = (*right_trigger).max(on(cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        let trigger = |vk| if bound_vk_held(keys, mb, vk) { 1.0_f32 } else { 0.0 };
+        *left_trigger = trigger(cfg.left_trigger_vk).max(on(cfg.move_down));
+        *right_trigger = trigger(cfg.right_trigger_vk).max(on(cfg.move_up));
+        if !radial_wheel_active && mb & MB_LEFT != 0
+            && cfg.left_trigger_vk != 0x01 && cfg.right_trigger_vk != 0x01
+        {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -3118,7 +3138,7 @@ mod tests {
     #[test]
     fn prompts_get_the_keys_that_drive_each_control() {
         use larp_core::pad::PadControl as C;
-        let bound = bound_keys_of(&default_bindings());
+        let bound = bound_keys_of(&default_bindings(), false);
         // Issue #62: the prompts named the stand-in pad's keys (Y, X, C, F, ...)
         // while mouse & keyboard reads these.
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
@@ -3131,8 +3151,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        for (control, key) in [(C::RightStickUp, b'I'), (C::RightStickDown, b'K'),
+            (C::RightStickLeft, b'J'), (C::RightStickRight, b'L')] {
+            assert_eq!(keys_of(&bound, control), vec![key]);
+        }
     }
 
     #[test]
@@ -3141,7 +3163,7 @@ mod tests {
         let mut cfg = default_bindings();
         cfg.buttons.push((b'F', Y));
         cfg.right_trigger_vk = 0x01;
-        let bound = bound_keys_of(&cfg);
+        let bound = bound_keys_of(&cfg, false);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
@@ -3225,6 +3247,52 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn driving_honours_mouse_trigger_bindings_and_their_key_caps() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("lt = Mouse4\nrt = Mouse1"));
+        for driving in [false, true] {
+            let bound = bound_keys_of(&cfg, driving);
+            assert_eq!(keys_of(&bound, C::LeftTrigger), [0x05]);
+            assert_eq!(keys_of(&bound, C::RightTrigger), [0x01]);
+            assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        }
+        for (mb, expected) in [(MB_X1, (1., 0.)), (MB_LEFT, (0., 1.)), (MB_RIGHT, (0., 0.))] {
+            let mut buttons = eval_buttons(&cfg, &[], mb, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0., 0., 0.);
+            apply_driving_overrides(&cfg, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((lt, rt), expected);
+            assert_eq!(buttons, 0);
+        }
+    }
+
+    #[test]
+    fn kestrel_vehicle_bindings_match_their_key_caps() {
+        use larp_core::pad::PadControl as C;
+        let ini = parse_ini_text(include_str!("../../../../../docs/kestrel/controls.ini"));
+        assert_eq!(ini["keyboard_driving"], "1");
+        let cfg = build_bindings(&ini);
+        let bound = bound_keys_of(&cfg, true);
+        for (control, vk, bit) in [(C::B, b'R', B), (C::Y, b'F', Y), (C::X, 0x20, X), (C::A, 0x0D, A)] {
+            assert_eq!(keys_of(&bound, control)[0], vk);
+            for driving in [false, true] {
+                assert_eq!(eval_buttons(&cfg, &[ks(vk)], 0, driving, false, true), bit);
+            }
+        }
+        assert_eq!(keys_of(&bound, C::LeftStickRight)[0], b'D');
+        assert_eq!(keys_of(&bound, C::LeftTrigger)[0], b'Z');
+        assert_eq!(keys_of(&bound, C::RightTrigger)[0], b'X');
+        for (vk, expected) in [(b'W', (0., 1.)), (b'S', (1., 0.)), (b'X', (0., 1.)), (b'Z', (1., 0.))] {
+            let (mut lt, mut rt, mut ly) = (0., 0., 0.);
+            let mut buttons = 0;
+            apply_driving_overrides(&cfg, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((lt, rt), expected);
+            assert_eq!(ly, 0.);
+        }
+        assert_eq!(cfg.right_drag_vks, [b'U']);
+        assert_eq!(cfg.left_drag_vks, [b'O']);
     }
 
     #[test]
@@ -3517,7 +3585,7 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
         assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
         use larp_core::pad::PadControl as C;
-        let bound = bound_keys_of(&b);
+        let bound = bound_keys_of(&b, false);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
