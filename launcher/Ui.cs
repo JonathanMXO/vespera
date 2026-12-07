@@ -13,12 +13,11 @@ using System.Windows.Forms;
 
 namespace Larp
 {
-    // launcher.ini (%LOCALAPPDATA%\larp-launcher; LARP_LAUNCHER_DIR puts it elsewhere, for tests): key=value lines; in a value a line break is written as \n, a backslash as two.
+    // launcher.ini (package root; LARP_LAUNCHER_DIR puts it elsewhere, for tests): key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp-launcher");
-        public static readonly string LogDir = Path.Combine(Dir, "logs");
+        public static string Dir { get { return Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR") ?? Settings.Root(Application.ExecutablePath); } }
+        public static string LogDir { get { return Path.Combine(Dir, "logs"); } }
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         // The keys this launcher set since it last read or wrote the file, and the file's time then. When another
         // program wrote the file meanwhile (another copy of the launcher),
@@ -919,7 +918,7 @@ namespace Larp
         bool filling;
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
-        public const int LabelWidth = 124, RowPitch = 32;
+        public const int LabelWidth = 224, RowPitch = 32;
         readonly Action changed;
 
         // `changed`: after a row's new value is in the store. Every window's panel writes the game's

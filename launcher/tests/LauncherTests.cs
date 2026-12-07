@@ -33,7 +33,7 @@ namespace Larp
         static string Env(Store s, Opt[] opts)
         {
             List<string> parts = new List<string>();
-            foreach (KeyValuePair<string, string> p in Settings.Environment_(s, opts, @"X:\pkg\bin\larp.exe"))
+            foreach (KeyValuePair<string, string> p in Settings.Environment_(s, opts, Path.Combine(Store.Dir, @"pkg\bin\kestrel.exe")))
                 if (p.Key != "LARP_CACHE_DIR" && p.Key != "LARP_DATA_DIR") parts.Add(p.Key + "=" + p.Value);
             parts.Sort(StringComparer.Ordinal);
             return string.Join(" ", parts.ToArray());
@@ -81,8 +81,9 @@ namespace Larp
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
                 if (o.Ini == null && o.Inis == null && o.Env == null)
-                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "rr" }, o.Key) >= 0).ToString(), "True");
-                if (o.Env != null && !all.Contains("\"" + o.Env + "\""))
+                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "rr", "close_on_play", "stream_budget" }, o.Key) >= 0).ToString(), "True");
+                // These two switches are part of the Kestrel runtime interface across package versions.
+                if (o.Env != null && o.Env != "LARP_LANGUAGE" && o.Env != "LARP_TEXHEAP_BLOCK_MB" && !all.Contains("\"" + o.Env + "\""))
                 {
                     string on = Array.Find(branches, b => Git(repo, "grep -l -w " + o.Env + " " + b + " -- crates apps").Length > 0);
                     Same(o.Key + ": larp reads " + o.Env, (on != null).ToString(), "True");
@@ -120,10 +121,114 @@ namespace Larp
                 Same("resolution: larp takes " + v, (sizes.Contains("c(\"" + v + "\"") || Settings.Shape(v) != null).ToString(), "True");
         }
 
+        static void KestrelPackage(Opt[] options, string dir)
+        {
+            string bin = Directory.CreateDirectory(Path.Combine(dir, "bin")).FullName;
+            string fallback = Path.Combine(dir, "larp.exe"), runtime = Path.Combine(bin, "kestrel.exe");
+            File.WriteAllText(fallback, "");
+            Same("legacy runtime", Settings.FindRuntime(dir), fallback);
+            File.WriteAllText(runtime, "");
+            Same("Kestrel preferred across directories", Settings.FindRuntime(dir), runtime);
+            Same("portable root", Settings.Root(runtime), dir);
+            Same("portable selection", Settings.PortablePath(dir, runtime), Path.Combine("bin", "kestrel.exe"));
+            Same("select package itself", Settings.PortablePath(dir, dir), ".");
+            Same("external selection", Settings.PortablePath(bin, fallback), fallback);
+            File.WriteAllText(Path.Combine(dir, "kestrel.exe"), "");
+            Same("Kestrel beside launcher first", Settings.FindRuntime(dir), Path.Combine(dir, "kestrel.exe"));
+            Store preset = new Store();
+            Settings.Apply6GB(preset);
+            Same("close on play by default", Settings.Value(preset, options, "close_on_play"), "on");
+            Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2400 --execute -- -skipToIIS");
+            var env = Settings.Environment_(preset, options, runtime);
+            Same("6 GB environment", string.Join("|", new string[] { env["LARP_RESOLUTION"], env["LARP_REFLEX"],
+                env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"], env["LARP_LANGUAGE"] }), "1920x1080|on|1|keys|es");
+            Same("heap auto", env.ContainsKey("LARP_TEXHEAP_BLOCK_MB").ToString(), "False");
+            Same("cache", env["LARP_CACHE_DIR"], Path.Combine(dir, "cache"));
+            Same("data", env["LARP_DATA_DIR"], Path.Combine(dir, "data"));
+            string ini = Path.Combine(dir, "preset.ini");
+            Settings.Push(preset, options, ini);
+            var picture = GameIni.Read(ini);
+            Same("6 GB picture", picture["upscaler"] + "|" + picture["upscaler_mode"] + "|" + picture["frame_rate"], "dlss|balanced|60");
+            preset.Set("keyboard_driving", "off");
+            foreach (string size in new string[] { "16", "32", "64" })
+            {
+                preset.Set("heap_block", size);
+                env = Settings.Environment_(preset, options, runtime);
+                Same("heap and keyboard off", env["LARP_TEXHEAP_BLOCK_MB"] + "|" + env["LARP_KEYBOARD_DRIVING"], size + "|0");
+            }
+
+            string testExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            string launcher = Path.Combine(dir, "fixture-launcher.exe");
+            File.Copy(testExe, launcher);
+            File.Copy(testExe, Path.Combine(dir, "kestrel.exe"), true);
+            var info = new ProcessStartInfo(launcher, "--test-play") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir };
+            info.EnvironmentVariables["LARP_LAUNCHER_DIR"] = dir;
+            using (Process parent = Process.Start(info))
+            {
+                if (!parent.WaitForExit(15000)) { parent.Kill(); parent.WaitForExit(); throw new Exception("Play did not close the launcher"); }
+                if (parent.ExitCode != 0) throw new Exception("Detached parent failed");
+            }
+            File.WriteAllText(Path.Combine(dir, "released"), "");
+            if (!System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine(dir, "done")), 10000))
+                throw new Exception("Detached child did not finish after parent exit");
+            int childId = int.Parse(File.ReadAllText(Path.Combine(dir, "done")));
+            try { using (Process child = Process.GetProcessById(childId)) child.WaitForExit(5000); }
+            catch (ArgumentException) { } // The child already exited.
+
+            Same("detached output after parent exit", File.ReadAllText(Path.Combine(dir, @"logs\play.log")).Trim(), "series-s|2400|on" + Environment.NewLine + "child-stderr");
+            File.Delete(Path.Combine(dir, "released"));
+            File.Delete(Path.Combine(dir, "ready"));
+            File.Delete(Path.Combine(dir, "done"));
+            info.Arguments = "--test-follow";
+            using (Process parent = Process.Start(info))
+            {
+                if (!System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine(dir, "ready")), 10000) || parent.HasExited)
+                    throw new Exception("Supervised launcher did not stay with its child");
+                File.WriteAllText(Path.Combine(dir, "released"), "");
+                if (!parent.WaitForExit(15000) || parent.ExitCode != 0) throw new Exception("Supervised launcher did not finish");
+            }
+            string[] tracked = Directory.GetFiles(Path.Combine(dir, "logs"), "larp-*.log");
+            Same("supervised log", (tracked.Length == 1 && File.ReadAllText(tracked[0]).Contains("child-stderr")).ToString(), "True");
+        }
+
+        [STAThread]
         static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--write-preset") { Settings.Apply6GB(Store.Load()); return 0; }
+            if (args.Length == 1 && (args[0] == "--test-play" || args[0] == "--test-follow"))
+            {
+                Store fixture = Store.Load();
+                Settings.Apply6GB(fixture);
+                bool follow = args[0] == "--test-follow";
+                if (follow) fixture.Set("close_on_play", "off");
+                fixture.Set("game_exe", "fixture-launcher.exe");
+                fixture.Set("heap_checked", "1");
+                fixture.Set("precompile", "off");
+                fixture.Save();
+                using (MainForm form = new MainForm())
+                {
+                    form.Opacity = 0;
+                    form.ShowInTaskbar = false;
+                    form.Shown += delegate { form.AcceptButton.PerformClick(); if (follow) form.Close(); };
+                    System.Windows.Forms.Application.Run(form);
+                }
+                return 0;
+            }
+            if (args.Length > 0 && args[0] == "run")
+            {
+                File.WriteAllText("ready", "");
+                if (!System.Threading.SpinWait.SpinUntil(() => File.Exists("released"), 10000)) return 1;
+                Console.WriteLine(args[Array.IndexOf(args, "--console") + 1] + "|" +
+                    args[Array.IndexOf(args, "--stream-budget") + 1] + "|" + Environment.GetEnvironmentVariable("LARP_REFLEX"));
+                Console.Error.WriteLine("child-stderr");
+                File.WriteAllText("completing", Process.GetCurrentProcess().Id.ToString());
+                File.Move("completing", "done");
+                return 0;
+            }
             // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
-            Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", Path.Combine(Path.GetTempPath(), "larp-launcher-test-store-" + Guid.NewGuid().ToString("N")));
+            string testStore = Path.Combine(Path.GetTempPath(), "kestrel-launcher-test-store-" + Guid.NewGuid().ToString("N"));
+            Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", testStore);
+            if (Store.Dir != testStore) throw new Exception("Test store is not isolated");
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");
             Check("AMD Radeon RX 6600", 8, 15.8, 6, 1440, "console=series-s resolution=1920x1080 upscaler=fsr upscaler_mode=performance textures=1 level down framegen=off fps=30");
@@ -146,8 +251,8 @@ namespace Larp
                 "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
             Same("env, values no list has", Env(Stored("resolution", "7680x4320", "lumasharpen", "off", "vignette", "menu"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=C:\\My Games\\x\n# c=1\nreflex=boost")),
-                "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=C:\\My Games\\x|reflex=boost");
+            Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=My Games\\x\n# c=1\nreflex=boost")),
+                "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
@@ -161,7 +266,7 @@ namespace Larp
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "dlaa", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("arguments", Settings.Arguments(Stored("game_exe", @"D:\g\game.exe", "console", "series-s"), opts), "run \"D:\\g\\game.exe\" --console series-s --execute -- -skipToIIS");
+            Same("arguments", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
 
@@ -176,6 +281,7 @@ namespace Larp
             string ini = Path.Combine(dir, @"7952987A\settings.ini");
             try
             {
+                KestrelPackage(opts, dir);
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
@@ -266,7 +372,8 @@ namespace Larp
                         Same(o.Key + " picked, window closed and opened / launcher restarted", o.Values[again.Picked(o.Key)] + " / " + o.Of(restarted), o.Values[at] + " / " + o.Values[at]);
                     }
                 }
-                try { Directory.Delete(Store.Dir, true); } catch (IOException) { }
+                File.Delete(Path.Combine(testStore, "launcher.ini"));
+                Directory.Delete(testStore);
 
                 // The logs button's folder: made if missing; a log file's own folder.
                 string logs = Path.Combine(dir, "logs");

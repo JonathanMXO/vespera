@@ -1,16 +1,5 @@
-ï»¿// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
-// `larp.exe run "<game.exe>" --execute -- -skipToIIS` and writes larp's output to a log file. A setting the
-// game's F10 menu also has is kept in the game's settings.ini, which both change (GameIni); the others are
-// given as LARP_* variables (Settings.Options says which row goes where). The look and most of the code are DILIH's launcher's
-// (DropItLikeItsHot, launcher\Launcher.cs; Ui.cs here); the settings are larp's own
-// (crates\larp-game\src\settings.rs, crates\larp-core\src\config.rs and the variables the layer reads).
-//
-// larp.exe is looked for beside this program or in a bin folder beside it. With larp.exe in a folder
-// named bin (the package's layout) the game runs in the folder above it, with cache\ and data\ there
-// by default, as the package's own scripts do.
-//
-// Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
-// Windows 10/11 has (C# 5: no newer syntax here).
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Kestrel Launcher, adapted from larp-dilih and the DILIH launcher.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -22,9 +11,9 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("larp-dilih launcher")]
-[assembly: AssemblyProduct("larp-dilih")]
-[assembly: AssemblyDescription("Settings and start for larp")]
+[assembly: AssemblyTitle("Kestrel Launcher")]
+[assembly: AssemblyProduct("Kestrel")]
+[assembly: AssemblyDescription("Portable launcher for Kestrel")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("1.2.3.0")]
 [assembly: AssemblyFileVersion("1.2.3.0")]
@@ -346,6 +335,9 @@ namespace Larp
             List<Opt> list = new List<Opt>();
 
             // ---- the main window: Game ----
+            list.Add(new Opt(Group.Main, "close_on_play", "Cerrar launcher al iniciar", "on",
+                new string[] { "on", "off" }, new string[] { "Sí", "No" },
+                "Sí: el proceso de GAME TITLE escribe en logs\\play.log y el launcher se cierra. No: el launcher sigue la sesión y aplica el modo de ventana y la pantalla elegidos."));
             Opt resolution = new Opt(Group.Main, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizes.ToArray(),
                 "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu. A 21:9 or 32:9 size is for an ultrawide monitor of that size with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows in Advanced move the radar). A 16:9 size on a wider monitor is shown with black bars at the sides.")
                 { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
@@ -459,6 +451,25 @@ namespace Larp
                 { Ini = "texture_detail", Kind = Kind.Segments });
 
             // ---- the Advanced window ----
+            list.Add(new Opt(Group.Advanced, "keyboard_driving", "Conducción con teclado (W/S)", "auto",
+                new string[] { "auto", "on", "off" }, new string[] { "controls.ini", "Activada", "Desactivada" },
+                "W/S aceleran y frenan, A/D giran y Espacio activa el freno de mano en el asiento del conductor.")
+                { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
+            string[] budgets = { "auto", "1200", "1800", "2000", "2400", "3200", "4096" };
+            list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
+                budgets, budgets, "Límite de memoria para streaming. Auto usa el presupuesto de la consola seleccionada."));
+            list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
+                new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
+                "Tamaño de bloque para runtimes Kestrel con soporte de LARP_TEXHEAP_BLOCK_MB.")
+                { Env = "LARP_TEXHEAP_BLOCK_MB", Sets = new string[] { null, "16", "32", "64" } });
+            list.Add(new Opt(Group.Advanced, "language", "Idioma", "auto",
+                new string[] { "auto", "es", "en" }, new string[] { "Auto", "Español", "English" },
+                "Idioma para runtimes con soporte de LARP_LANGUAGE.")
+                { Env = "LARP_LANGUAGE", Sets = new string[] { null, "es", "en" } });
+            list.Add(new Opt(Group.Advanced, "reflex", "NVIDIA Reflex", "auto",
+                new string[] { "auto", "on", "off", "boost" }, new string[] { "Auto", "On", "Off", "Boost" },
+                "Control de latencia de NVIDIA. Auto conserva la selección de GAME TITLE.")
+                { Env = "LARP_REFLEX", Sets = new string[] { null, "on", "off", "boost" } });
             list.Add(new Opt(Group.Advanced, "hud_placement", "HUD placement", "centered",
                 new string[] { "centered", "screen edges" },
                 new string[] { "Centered", "Radar at the screen's edge" },
@@ -570,12 +581,33 @@ namespace Larp
             return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
         }
 
-        // larp.exe beside this program, or in a bin folder beside it (null: none).
-        public static string LarpExe()
+        public static void Apply6GB(Store s)
         {
-            string here = Path.GetDirectoryName(Application.ExecutablePath);
-            foreach (string p in new string[] { Path.Combine(here, "larp.exe"), Path.Combine(here, Path.Combine("bin", "larp.exe")) })
-                if (File.Exists(p)) return p;
+            s.Set("console", "series-s");
+            s.Set("resolution", "1920x1080");
+            s.Set("fps", "60");
+            s.Set("stream_budget", "2400");
+            s.Set("upscaler", "dlss");
+            s.Set("upscaler_mode", "balanced");
+            s.Set("rr", "off");
+            s.Set("framegen", "off");
+            s.Set("reflex", "on");
+            s.Set("keyboard_driving", "on");
+            s.Set("prompts", "keys");
+            s.Set("language", "es");
+            s.Save();
+        }
+
+        public static string LarpExe() { return FindRuntime(Path.GetDirectoryName(Application.ExecutablePath)); }
+
+        public static string FindRuntime(string here)
+        {
+            foreach (string name in new string[] { "kestrel.exe", "larp.exe" })
+                foreach (string folder in new string[] { here, Path.Combine(here, "bin") })
+                {
+                    string path = Path.Combine(folder, name);
+                    if (File.Exists(path)) return path;
+                }
             return null;
         }
 
@@ -587,10 +619,31 @@ namespace Larp
             return string.Equals(Path.GetFileName(dir), "bin", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(dir) : dir;
         }
 
+        // Keep selections inside a movable package relative. External selections keep their full path.
+        public static string PortablePath(string root, string selected)
+        {
+            if (string.IsNullOrEmpty(selected)) return "";
+            string path = Path.GetFullPath(selected);
+            string prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (string.Equals(path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, prefix, StringComparison.OrdinalIgnoreCase)) return ".";
+            return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? path.Substring(prefix.Length) : path;
+        }
+
+        public static string SelectedPath(Store store, string key)
+        {
+            string path = store.Get(key, "");
+            return path.Length == 0 ? "" : Path.Combine(Root(Application.ExecutablePath), path);
+        }
+
+        public static void SelectPath(Store store, string key, string path)
+        {
+            store.Set(key, PortablePath(Root(Application.ExecutablePath), path));
+        }
+
         // A folder chosen in the launcher, if it is still there, else `otherwise`.
         public static string Folder(Store s, string key, string otherwise)
         {
-            string dir = s.Get(key, "");
+            string dir = SelectedPath(s, key);
             return dir.Length > 0 && Directory.Exists(dir) ? dir : otherwise;
         }
 
@@ -673,7 +726,8 @@ namespace Larp
         // larp.exe's arguments for a run.
         public static string Arguments(Store s, Opt[] opts)
         {
-            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + " --execute" + (Value(s, opts, "intro") == "play" ? "" : " -- -skipToIIS");
+            string budget = Value(s, opts, "stream_budget");
+            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + " --execute" + (Value(s, opts, "intro") == "play" ? "" : " -- -skipToIIS");
         }
 
         // The variables of a run: the folders, the rows that have a variable, then Further switches (which win).
@@ -688,7 +742,7 @@ namespace Larp
             if (Directory.Exists(Path.Combine(bin, "fsr"))) env["LARP_FSR_PATH"] = Path.Combine(bin, "fsr");
             string streamline = Folder(s, "streamline_dir", "");
             if (streamline.Length > 0) env["LARP_STREAMLINE_DIR"] = streamline;
-            string bindings = s.Get("bindings", "");
+            string bindings = SelectedPath(s, "bindings");
             if (bindings.Length > 0 && File.Exists(bindings)) env["LARP_MNK_BINDINGS"] = bindings;
             foreach (Opt o in opts)
             {
@@ -725,7 +779,7 @@ namespace Larp
             return items;
         }
 
-        // What Play would do, as text (larp-launcher.exe --print-env): nothing is started or written.
+        // What Play would do, as text (kestrel-launcher.exe --print-env): nothing is started or written.
         public static string Describe(Store s, Opt[] opts, string larp)
         {
             Pull(s, opts, IniFile(s, larp));
@@ -751,7 +805,7 @@ namespace Larp
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
         readonly Label status;
-        readonly Button play, advanced;
+        readonly Button play, advanced, preset;
         readonly OptionsPanel main, picture;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
@@ -765,7 +819,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2.3";
+            Text = "Kestrel Launcher";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -774,7 +828,10 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih 1.2.3", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "Kestrel Launcher", "Runs your own copy of the game. No game files are included.");
+            preset = Theme.Button("6 GB VRAM (Series S 1080p)", ButtonKind.Ghost);
+            preset.SetBounds(m + full - 336, 24, 230, 32);
+            preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = "Perfil de 6 GB aplicado."; };
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
             advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate
@@ -791,7 +848,7 @@ namespace Larp
                 try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
                 catch (Exception e) { status.Text = "The logs folder could not be opened: " + e.Message; }
             };
-            logs.Enter += delegate { help.Set("Open logs folder", "Opens the folder of larp's logs in Explorer: one file a run, the last 8 kept. Send the newest with a bug report."); };
+            logs.Enter += delegate { help.Set("Open logs folder", "Abre la carpeta de logs. El inicio desacoplado escribe en play.log. Las últimas ocho sesiones supervisadas conservan archivos individuales."); };
             Section gameCard = new Section("Game");
             gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
             main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); });   // the render sizes follow the resolution
@@ -816,7 +873,7 @@ namespace Larp
             status.SetBounds(m + 1, pictureCard.Bottom + 6, full - 150 - 12, 32);
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
-            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, logs });
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;
@@ -831,8 +888,8 @@ namespace Larp
             ShowGame();
             Shown += delegate
             {
-                if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
-                else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
+                if (Settings.LarpExe() == null) status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin.";
+                else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
             };
@@ -844,7 +901,7 @@ namespace Larp
         void Fill() { main.Fill(); picture.Fill(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
-        void Busy(bool on) { play.Enabled = advanced.Enabled = main.Enabled = picture.Enabled = !on; }
+        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = main.Enabled = picture.Enabled = !on; }
 
         public static TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
@@ -862,7 +919,7 @@ namespace Larp
 
         void ShowGame()
         {
-            string exe = store.Get("game_exe", "");
+            string exe = Settings.SelectedPath(store, "game_exe");
             gameBox.Text = exe.Length > 0 ? exe : "(not set)";
         }
 
@@ -873,10 +930,10 @@ namespace Larp
             {
                 d.Title = "Your own copy of the game: its .exe";
                 d.Filter = "Programs (*.exe)|*.exe";
-                string now = store.Get("game_exe", "");
+                string now = Settings.SelectedPath(store, "game_exe");
                 if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
                 if (d.ShowDialog(this) != DialogResult.OK) return;
-                store.Set("game_exe", d.FileName);
+                Settings.SelectPath(store, "game_exe", d.FileName);
                 store.Save();
                 ShowGame();
             }
@@ -923,7 +980,7 @@ namespace Larp
         public void ShaderHeap()
         {
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "larp.exe is not beside this launcher."; return; }
+            if (larp == null) { status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin."; return; }
             NvprofileAsking(larp, "Writing larp's NVIDIA driver profile (the larger shader heap) needs administrator rights once. Windows will ask for them. Go on?", delegate(int code, bool asked)
             {
                 status.Text = code == 0 ? "Shader heap: larp's driver profile is set (from the next start of the game)."
@@ -977,8 +1034,8 @@ namespace Larp
         {
             if (game != null || precompiling != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
-            string exe = store.Get("game_exe", "");
+            if (larp == null) { status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin."; return; }
+            string exe = Settings.SelectedPath(store, "game_exe");
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             StringBuilder args = new StringBuilder("precompile");
             if (ifNeeded) args.Append(" --if-needed");
@@ -1026,7 +1083,7 @@ namespace Larp
             if (game != null || precompiling != null || !play.Enabled) return;
             HeapOnce(delegate
             {
-                if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+                if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(Settings.SelectedPath(store, "game_exe"))) Precompile(true, Launch);
                 else Launch();
             });
         }
@@ -1035,8 +1092,8 @@ namespace Larp
         {
             if (game != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
-            if (!File.Exists(store.Get("game_exe", ""))) { PickGame(); if (!File.Exists(store.Get("game_exe", ""))) return; }
+            if (larp == null) { status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin."; return; }
+            if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { PickGame(); if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) return; }
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             try
             {
@@ -1044,6 +1101,13 @@ namespace Larp
                 Directory.CreateDirectory(env["LARP_DATA_DIR"]);
                 Directory.CreateDirectory(Store.LogDir);
                 Push();
+                string arguments = Settings.Arguments(store, opts);
+                if (Settings.Value(store, opts, "close_on_play") == "on")
+                {
+                    Detached.Start(Start(larp, arguments, env), Path.Combine(Store.LogDir, "play.log"), Settings.Value(store, opts, "priority"));
+                    Close();
+                    return;
+                }
                 // The last 8 logs are kept.
                 string[] old = Directory.GetFiles(Store.LogDir, "larp-*.log");
                 Array.Sort(old, StringComparer.Ordinal);
@@ -1051,12 +1115,11 @@ namespace Larp
                 logPath = Path.Combine(Store.LogDir, "larp-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
-                string arguments = Settings.Arguments(store, opts);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; display=" + Settings.Value(store, opts, "display") + " " + Settings.Value(store, opts, "window") + "; " + string.Join(" ", parts.ToArray()));
-                log.WriteLine("> larp.exe " + arguments);
+                log.WriteLine("> " + Path.GetFileName(larp) + " " + arguments);
                 Process p2 = new Process();
                 ProcessStartInfo i = Start(larp, arguments, env);
                 i.CreateNoWindow = true;
@@ -1083,12 +1146,12 @@ namespace Larp
                 window = IntPtr.Zero;
                 placed = 0;
                 Busy(true);
-                status.Text = "larp-dilih is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
+                status.Text = "Kestrel is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
                 watch.Start();
             }
             catch (Exception e)
             {
-                Ended("larp could not be started: " + e.Message);
+                Ended("Kestrel could not be started: " + e.Message);
             }
         }
 
@@ -1114,7 +1177,6 @@ namespace Larp
         {
             try
             {
-                game.WaitForExit();   // its output read to the end
                 string found = "";
                 using (FileStream f = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (StreamReader r = new StreamReader(f))
@@ -1135,6 +1197,7 @@ namespace Larp
             if (game == null) return;
             if (game.HasExited)
             {
+                game.WaitForExit(); // Drain both redirected streams before closing the log.
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
                 Ended("larp ended (code " + code + ")." + (code != 0 ? LastError() : "") + " Log: " + Path.GetFileName(logPath));
@@ -1255,7 +1318,7 @@ namespace Larp
             cacheBox.Text = Settings.Folder(store, "cache_dir", "(default: " + Path.Combine(root, "cache") + ")");
             dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
             streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
-            string bindings = store.Get("bindings", "");
+            string bindings = Settings.SelectedPath(store, "bindings");
             bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(not set: a pad only)";
         }
 
@@ -1266,7 +1329,7 @@ namespace Larp
             {
                 d.Description = about;
                 d.ShowNewFolderButton = true;
-                store.Set(key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
+                Settings.SelectPath(store, key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
                 store.Save();
                 ShowPaths();
             }
@@ -1305,11 +1368,11 @@ namespace Larp
                     found = InterposerFolder(d.SelectedPath, 3);
                     if (found == null)
                     {
-                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                 }
-                store.Set("streamline_dir", found);
+                Settings.SelectPath(store, "streamline_dir", found);
                 store.Save();
                 ShowPaths();
             }
@@ -1322,7 +1385,7 @@ namespace Larp
             {
                 d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: a pad only.";
                 d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
-                store.Set("bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
+                Settings.SelectPath(store, "bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
                 store.Save();
                 ShowPaths();
             }
@@ -1334,15 +1397,15 @@ namespace Larp
         [STAThread]
         static void Main(string[] args)
         {
-            // What Play would start, for a look and for the tests: `larp-launcher.exe --print-env > file`
+            // What Play would start, for a look and for the tests: `kestrel-launcher.exe --print-env > file`
             // (a window program: its text shows only where the output is redirected).
             if (args.Length > 0 && args[0] == "--print-env")
             {
                 string larp = Settings.LarpExe();
                 if (larp == null)
                 {
-                    Console.WriteLine("# larp.exe is not beside this launcher: as if it were in bin\\ beside it");
-                    larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "larp.exe");
+                    Console.WriteLine("# Runtime not installed. Showing the package layout.");
+                    larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "kestrel.exe");
                 }
                 Console.Write(Settings.Describe(Store.Load(), Settings.Options(), larp));
                 return;
@@ -1351,11 +1414,11 @@ namespace Larp
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
-            using (Mutex one = new Mutex(true, "LarpLauncher-3f9a", out first))
+            using (Mutex one = new Mutex(true, "KestrelLauncher-3f9a", out first))
             {
                 if (!first)
                 {
-                    MessageBox.Show("The larp-dilih launcher is running already.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("Kestrel Launcher is running already.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm());

@@ -8,20 +8,38 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'launcher-tests.exe'
-& $csc -nologo -platform:x64 "-out:$exe" -main:Larp.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
+& $csc -nologo -codepage:65001 -platform:x64 "-out:$exe" -main:Larp.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
 & $exe $repo
 if ($LASTEXITCODE -ne 0) { throw 'launcher tests failed' }
 
 & (Join-Path $PSScriptRoot 'build-launcher.ps1') | Out-Null
-$env:LARP_LAUNCHER_DIR = Join-Path ([IO.Path]::GetTempPath()) ("larp-launcher-test-" + [Guid]::NewGuid().ToString('N'))
+$testRoot = Join-Path ([IO.Path]::GetTempPath()) ("kestrel-launcher-test-" + [Guid]::NewGuid().ToString('N'))
+$previousStore = $env:LARP_LAUNCHER_DIR
 try {
-    # A window program: its output is read through a pipe, which also waits for it.
-    $said = (& (Join-Path $out 'larp-launcher.exe') --print-env | Out-String)
-    foreach ($want in '--console series-x --execute -- -skipToIIS', 'LARP_RESOLUTION=2560x1440', 'LARP_NO_VIGNETTE=1', 'upscaler_mode = performance', 'window = borderless') {
-        if (-not $said.Contains($want)) { throw "--print-env does not say '$want':`n$said" }
+    $null = New-Item -ItemType Directory $testRoot
+    $launcher = Join-Path $testRoot 'kestrel-launcher.exe'
+    Copy-Item -LiteralPath (Join-Path $out 'kestrel-launcher.exe') -Destination $launcher
+    $env:LARP_LAUNCHER_DIR = $testRoot
+    function Assert-LaunchPlan([string[]]$Expected) {
+        $said = (& $launcher --print-env | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw 'Launcher --print-env failed' }
+        foreach ($want in $Expected) {
+            if (-not $said.Contains($want)) { throw "--print-env missing '$want'`n$said" }
+        }
     }
-    'launcher --print-env: as expected'
+    Assert-LaunchPlan @('--console series-x --execute', 'LARP_RESOLUTION=2560x1440', 'close_on_play = on')
+    & $exe --write-preset
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to save the 6 GB preset' }
+    Assert-LaunchPlan @('--console series-s --stream-budget 2400 --execute', 'LARP_RESOLUTION=1920x1080',
+        'LARP_REFLEX=on', 'LARP_PROMPTS=keys', 'LARP_LANGUAGE=es', 'LARP_KEYBOARD_DRIVING=1',
+        'upscaler = dlss', 'upscaler_mode = balanced', 'frame_rate = 60')
+    'launcher --print-env: defaults and 6 GB preset passed'
 } finally {
-    Remove-Item Env:LARP_LAUNCHER_DIR
+    $env:LARP_LAUNCHER_DIR = $previousStore
+    foreach ($name in 'launcher.ini', 'kestrel-launcher.exe') {
+        $item = Join-Path $testRoot $name
+        if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item }
+    }
+    if (Test-Path -LiteralPath $testRoot) { [IO.Directory]::Delete($testRoot) }
 }
