@@ -34,7 +34,7 @@ namespace Larp
         {
             List<string> parts = new List<string>();
             foreach (KeyValuePair<string, string> p in Settings.Environment_(s, opts, Path.Combine(Store.Dir, @"pkg\bin\kestrel.exe")))
-                if (p.Key != "LARP_CACHE_DIR" && p.Key != "LARP_DATA_DIR") parts.Add(p.Key + "=" + p.Value);
+                if (p.Key != "LARP_CACHE_DIR" && p.Key != "LARP_DATA_DIR" && p.Key != "LARP_SCREENSHOTS_DIR") parts.Add(p.Key + "=" + p.Value);
             parts.Sort(StringComparer.Ordinal);
             return string.Join(" ", parts.ToArray());
         }
@@ -110,7 +110,7 @@ namespace Larp
             preset.Set("close_on_play", "off");
             Settings.Apply6GB(preset);
             Same("close on play by default", Settings.Value(preset, options, "close_on_play"), "on");
-            Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2400 --execute -- -skipToIIS");
+            Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2600 --execute -- -skipToIIS");
             var env = Settings.Environment_(preset, options, runtime);
             Same("6 GB environment", string.Join("|", new string[] { env["LARP_RESOLUTION"], env["LARP_REFLEX"],
                 env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"], env["LARP_LANGUAGE"] }), "1920x1080|on|1|keys|es");
@@ -119,10 +119,32 @@ namespace Larp
             Same("cache", env["LARP_CACHE_DIR"], Path.Combine(dir, "cache"));
             Same("data", env["LARP_DATA_DIR"], Path.Combine(dir, "data"));
             string ini = Path.Combine(dir, "preset.ini");
+            Same("capture folder", env["LARP_SCREENSHOTS_DIR"], Path.Combine(dir, "screenshots"));
+            Store custom = Stored("data_dir", bin, "extra", "SCREENSHOTS_DIR=custom shots");
+            Same("relative capture override", Settings.Environment_(custom, options, runtime)["LARP_SCREENSHOTS_DIR"], Path.Combine(dir, "custom shots"));
+            Same("capture folder independent of save location", Settings.Environment_(Stored("data_dir", bin), options, runtime)["LARP_SCREENSHOTS_DIR"], Path.Combine(dir, "screenshots"));
+            string captureFolder = Settings.EnsureScreenshotsFolder(preset, options, runtime);
+            Same("folder button creates the PNG destination", Directory.Exists(captureFolder) && captureFolder == env["LARP_SCREENSHOTS_DIR"] ? "yes" : "no", "yes");
+            Same("folder button reopens the same directory", Settings.EnsureScreenshotsFolder(preset, options, runtime), captureFolder);
+            Environment.SetEnvironmentVariable("LARP_SCREENSHOTS_DIR", "inherited shots");
+            try
+            {
+                Same("inherited capture destination", Settings.Environment_(preset, options, runtime)["LARP_SCREENSHOTS_DIR"], Path.Combine(dir, "inherited shots"));
+                Same("launcher capture override takes precedence", Settings.EnsureScreenshotsFolder(custom, options, runtime), Path.Combine(dir, "custom shots"));
+            }
+            finally { Environment.SetEnvironmentVariable("LARP_SCREENSHOTS_DIR", null); }
+            foreach (string budget in new string[] { "2400", "2600", "2800", "3000" })
+                Same("budget choice " + budget, Settings.Value(Stored("stream_budget", budget), options, "stream_budget"), budget);
+            File.WriteAllText(ini, "[untested]\nrt_directional_shadows = high\nglobal_illumination_quality = high\nreflection_quality = medium\n");
             Settings.Push(preset, options, ini);
             var picture = GameIni.Read(ini);
             Same("6 GB picture", picture["upscaler"] + "|" + picture["upscaler_mode"] + "|" + picture["frame_rate"], "dlss|balanced|60");
             Same("6 GB texture, sharpness and FG", picture["texture_detail"] + "|" + picture["upscaler_sharpening"] + "|" + picture["frame_generation"], "1 level down|0.3|off");
+            Same("6 GB shadows and BVH", picture["rt_directional_shadows"] + "|" + picture["rt_local_shadows"] + "|" + picture["bvh_quality"], "default|low|low");
+            Same("GI and reflections preserved", picture["global_illumination_quality"] + "|" + picture["reflection_quality"], "high|medium");
+            Store reloaded = new Store();
+            Settings.Pull(reloaded, options, ini);
+            Same("6 GB RT preset round-trip", reloaded.Get("raytracing", ""), "series-s-6gb");
             preset.Set("keyboard_driving", "off");
             foreach (string size in new string[] { "16", "32", "64" })
             {
@@ -142,7 +164,7 @@ namespace Larp
                 if (!parent.WaitForExit(15000)) { parent.Kill(); parent.WaitForExit(); throw new Exception("Play did not close the launcher"); }
                 if (parent.ExitCode != 0) throw new Exception("Detached parent failed");
             }
-            Same("preload uses the runtime run command", File.ReadAllText(Path.Combine(dir, "preloaded")), "2400");
+            Same("preload uses the runtime run command", File.ReadAllText(Path.Combine(dir, "preloaded")), "2600");
             File.WriteAllText(Path.Combine(dir, "released"), "");
             if (!System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine(dir, "done")), 10000))
                 throw new Exception("Detached child did not finish after parent exit");
@@ -150,7 +172,7 @@ namespace Larp
             try { using (Process child = Process.GetProcessById(childId)) child.WaitForExit(5000); }
             catch (ArgumentException) { } // The child already exited.
 
-            Same("detached output after parent exit", File.ReadAllText(Path.Combine(dir, @"logs\play.log")).Trim(), "series-s|2400|on" + Environment.NewLine + "child-stderr");
+            Same("detached output after parent exit", File.ReadAllText(Path.Combine(dir, @"logs\play.log")).Trim(), "series-s|2600|on" + Environment.NewLine + "child-stderr");
             File.Delete(Path.Combine(dir, "released"));
             File.Delete(Path.Combine(dir, "ready"));
             File.Delete(Path.Combine(dir, "done"));
@@ -207,6 +229,7 @@ namespace Larp
             // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
             string testStore = Path.Combine(Path.GetTempPath(), "kestrel-launcher-test-store-" + Guid.NewGuid().ToString("N"));
             Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", testStore);
+            Environment.SetEnvironmentVariable("LARP_SCREENSHOTS_DIR", null);
             if (Store.Dir != testStore) throw new Exception("Test store is not isolated");
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");
