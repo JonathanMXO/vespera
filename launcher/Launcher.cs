@@ -328,8 +328,8 @@ namespace Larp
                 "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
                 { Ini = "frame_rate", Kind = Kind.Segments });
             list.Add(new Opt(Group.Main, "raytracing", "Ray tracing", "auto",
-                new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
-                new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
+                new string[] { "auto", "ultra", "high", "medium", "low", "series-s-6gb", "custom" },
+                new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Series S (6 GB)", "Custom (set in F10)" },
                 "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu), Low by default." + f10)
                 {
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
@@ -340,9 +340,10 @@ namespace Larp
                         new string[] { "medium", "medium", "medium", "default", "default" },
                         // The sun stays Medium (its Low gave blocky tiles); lamp shadows Low drew clean with the 1.2.3 shadow fixes (N12-sb-lo).
                         new string[] { "medium", "low", "low", "default", "off" },
+                        new string[] { "default", "low", "low", "default", "default" },
                         null },
                     Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "Series S sun shadows, low local shadows and low BVH quality.", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
@@ -374,7 +375,7 @@ namespace Larp
                 new string[] { "auto", "on", "off" }, new string[] { "controls.ini", "Activada", "Desactivada" },
                 "W/S aceleran y frenan, A/D giran y Espacio activa el freno de mano en el asiento del conductor. Si controls.ini define keyboard_driving, se usa el valor del archivo.")
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
-            string[] budgets = { "auto", "1200", "1800", "2000", "2400", "3200", "4096" };
+            string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
                 budgets, budgets, "Límite de memoria para streaming. Auto usa el presupuesto de la consola seleccionada."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
@@ -506,7 +507,8 @@ namespace Larp
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
             s.Set("fps", "60");
-            s.Set("stream_budget", "2400");
+            s.Set("stream_budget", "2600");
+            s.Set("raytracing", "series-s-6gb");
             s.Set("upscaler", "dlss");
             s.Set("upscaler_mode", "balanced");
             s.Set("sharpening", "0.3");
@@ -615,7 +617,7 @@ namespace Larp
             // A row over several keys: the value whose texts the file holds (a key it lacks is default), else custom.
             foreach (Opt o in opts)
             {
-                if (o.Inis == null) continue;
+                if (o.Inis == null || (!File.Exists(ini) && s.Has(o.Key))) continue;
                 int at = Array.FindIndex(o.Presets, p => p != null && Array.TrueForAll(o.Inis, k => (file.ContainsKey(k) ? file[k] : "default") == p[Array.IndexOf(o.Inis, k)]));
                 s.Set(o.Key, at < 0 ? "custom" : o.Values[at]);
             }
@@ -681,7 +683,19 @@ namespace Larp
                 if (!name.StartsWith("LARP_")) name = "LARP_" + name;
                 env[name] = item.Substring(eq + 1).Trim();
             }
+            // Use the same package-relative destination for Play and the folder button,
+            // including when saves are elsewhere or Further switches select a different folder.
+            string screenshots;
+            if (!env.TryGetValue("LARP_SCREENSHOTS_DIR", out screenshots))
+                screenshots = Environment.GetEnvironmentVariable("LARP_SCREENSHOTS_DIR");
+            env["LARP_SCREENSHOTS_DIR"] = Path.GetFullPath(Path.Combine(root,
+                string.IsNullOrWhiteSpace(screenshots) ? "screenshots" : screenshots));
             return env;
+        }
+
+        public static string EnsureScreenshotsFolder(Store s, Opt[] opts, string runtime)
+        {
+            return Directory.CreateDirectory(Environment_(s, opts, runtime)["LARP_SCREENSHOTS_DIR"]).FullName;
         }
 
         // Further switches: one NAME=value a line, or several on one line separated by spaces
@@ -765,13 +779,27 @@ namespace Larp
             };
             HelpPane help = new HelpPane();
             // Under Play, where a player looks after a run that went wrong.
-            Button logs = Theme.Button("Open logs folder", false);
+            Button logs = Theme.Button("Abrir carpeta de logs", false);
             logs.Click += delegate
             {
                 try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
                 catch (Exception e) { status.Text = "The logs folder could not be opened: " + e.Message; }
             };
-            logs.Enter += delegate { help.Set("Open logs folder", "Abre la carpeta de logs. El inicio desacoplado escribe en play.log. Las últimas ocho sesiones supervisadas conservan archivos individuales."); };
+            logs.Enter += delegate { help.Set("Abrir carpeta de logs", "Abre la carpeta de logs. El inicio desacoplado escribe en play.log. Las últimas ocho sesiones supervisadas conservan archivos individuales."); };
+            const string captureShortcut = "F12 / ImprPant: captura PNG";
+            Button captures = Theme.Button("Abrir capturas", false);
+            captures.Click += delegate
+            {
+                try
+                {
+                    string runtime = Settings.LarpExe() ?? Application.ExecutablePath;
+                    string folder = Settings.EnsureScreenshotsFolder(store, opts, runtime);
+                    Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true });
+                    status.Text = captureShortcut;
+                }
+                catch (Exception e) { status.Text = "Error al abrir la carpeta de capturas: " + e.Message; }
+            };
+            captures.Enter += delegate { help.Set("Abrir capturas", captureShortcut); };
             Section gameCard = new Section("Game");
             gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
             main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); });   // the render sizes follow the resolution
@@ -793,10 +821,12 @@ namespace Larp
             status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
             status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
             logs.SetBounds(m + full - 150, pictureCard.Bottom + 8, 150, 30);
-            status.SetBounds(m + 1, pictureCard.Bottom + 6, full - 150 - 12, 32);
+            captures.SetBounds(logs.Left - 138, logs.Top, 130, 30);
+            status.SetBounds(m + 1, pictureCard.Bottom + 6, captures.Left - m - 12, 32);
             ToolTip whole = new ToolTip();
+            whole.SetToolTip(captures, captureShortcut);
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
-            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, logs });
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, captures, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;

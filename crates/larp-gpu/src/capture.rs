@@ -439,25 +439,33 @@ pub(crate) fn save_read_back(
     }
 }
 
-static SCREENSHOT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCREENSHOT_HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SCREENSHOT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SCREENSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Records the F12 screenshot hotkey state; each rising edge queues one full-resolution PNG.
+pub const SCREENSHOT_F12: u8 = 0x7b;
+pub const SCREENSHOT_PRINT_SCREEN: u8 = 0x2c;
+
+/// Preserve the single-key entry point for callers reporting only F12.
 pub fn screenshot_key(down: bool) {
+    screenshot_keys(down, false);
+}
+
+/// Each shortcut has its own rising edge, including while the other is held.
+pub fn screenshot_keys(f12: bool, print_screen: bool) {
     use std::sync::atomic::Ordering;
-    let was = SCREENSHOT_HELD.swap(down, Ordering::AcqRel);
-    if !was && down {
+    let held = u8::from(f12) | (u8::from(print_screen) << 1);
+    let previous = SCREENSHOT_HELD.swap(held, Ordering::AcqRel);
+    if held & !previous != 0 {
         SCREENSHOT_REQUESTED.store(true, Ordering::Release);
     }
 }
 
-/// Polls F12 directly when our process owns the foreground window, so screenshots work even
+/// Polls both screenshot shortcuts directly when our process owns the foreground window, so screenshots work even
 /// during loading screens, menus, or cutscenes when the title is not polling keyboard input.
 pub(crate) fn poll_screenshot_key() {
     use std::sync::atomic::{AtomicU64, Ordering};
     const POLL_EVERY_MS: u64 = 40;
-    const VK_F12: i32 = 0x7B;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
@@ -476,9 +484,10 @@ pub(crate) fn poll_screenshot_key() {
     };
     if ours {
         // SAFETY: plain Win32 key state query.
-        screenshot_key(unsafe { GetAsyncKeyState(VK_F12) } as u16 & 0x8000 != 0);
+        let down = |vk: u8| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
+        screenshot_keys(down(SCREENSHOT_F12), down(SCREENSHOT_PRINT_SCREEN));
     } else {
-        SCREENSHOT_HELD.store(false, Ordering::Relaxed);
+        SCREENSHOT_HELD.store(0, Ordering::Relaxed);
     }
 }
 
@@ -603,7 +612,7 @@ pub(crate) fn save_screenshot_read_back(
         "kestrel-{:04}{:02}{:02}-{:02}{:02}{:02}-f{frame}-{seq:02}.png",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    let path = dir.join(filename);
+    let path = dir.join(&filename);
     let (w, h) = (f.Width, f.Height);
     let write = move || {
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -618,11 +627,17 @@ pub(crate) fn save_screenshot_read_back(
         chunk(&mut png, b"IHDR", &header);
         let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
         let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        if rc != zlib_rs::ReturnCode::Ok {
+            tracing::warn!(?rc, "screenshot: PNG compression failed");
+            return;
+        }
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
         match std::fs::write(&path, png) {
-            Ok(()) => tracing::info!(path = %path.display(), width = w, height = h, "screenshot saved (F12)"),
+            Ok(()) => {
+                crate::overlay::screenshot_saved(&filename);
+                tracing::info!(path = %path.display(), width = w, height = h, "screenshot saved");
+            }
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot (F12): write failed"),
         }
     };
@@ -1890,7 +1905,16 @@ mod screenshot_tests {
         let _ = take_screenshot();
         screenshot_key(true);
         assert!(take_screenshot());
-        // Holding F12 must not fire again until released.
+        screenshot_keys(true, true);
+        assert!(take_screenshot(), "PrintScreen while F12 is held");
+        screenshot_keys(true, true);
+        assert!(!take_screenshot());
+        screenshot_keys(false, false);
+        screenshot_keys(false, true);
+        assert!(take_screenshot(), "PrintScreen alone");
+        screenshot_keys(true, true);
+        assert!(take_screenshot(), "F12 while PrintScreen is held");
+        // Already held: repeated polls must not queue another photo.
         screenshot_key(true);
         assert!(!take_screenshot());
         screenshot_key(false);

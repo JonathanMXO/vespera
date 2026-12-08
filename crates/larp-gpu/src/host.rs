@@ -14949,10 +14949,12 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
-            // On-demand F12 screenshot captures the final composited backbuffer (including F9 overlay if visible).
+            // Keep F9/F10 in the photo, but omit confirmations from earlier photos.
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record_present(self, list, &back, format, (width, height), screenshot)
+            } else {
+                None
+            };
             let shot = if screenshot {
                 list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let read = crate::capture::read_back(&self.device, list, &back);
