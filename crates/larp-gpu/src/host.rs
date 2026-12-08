@@ -1486,7 +1486,18 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// (`crate::shadow::object_written`); and the tile mappings of reserved
 /// buffers (`crate::sparse::send`, `UpdateTileMappings` on the graphics
 /// queue). Test #8 had 6.0-9.6 ms of uploads a frame while driving with
-/// 0.3 MB of copies, and nothing to say which.
+/// 0.3 MB of copies, and nothing to say which. Test #9 put 0.5 ms of them
+/// on the open locks and none on the tile mappings, with uploads growing
+/// with the draws a frame (about 0.9 ms for each thousand), so the rest is
+/// told apart too ([`Host::small_and_heap_send`]): the queued copies taken
+/// (`crate::pieces::take`, `crate::shadow::owned_sends`,
+/// `crate::heapfeed::take_for_send`, whose locks the title's threads hold
+/// while they read title memory into upload memory); the copy queue's list
+/// recorded and sent ([`Host::copy_send_refs`]: on the RTX 4050 Laptop's
+/// driver one `CopyBufferRegion` costs 0.27-0.6 us to record, a list's
+/// close, `ExecuteCommandLists` and `Signal` 10-60 us), with its copies by
+/// class ([`PREP_COPIES`]); the readback objects' list on the graphics
+/// queue; and the copy queue's fence signal.
 static PREP_US: [std::sync::atomic::AtomicU64; PREP_PARTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS];
 const PREP_WATCH: usize = 0;
@@ -1499,11 +1510,24 @@ const PREP_CARD: usize = 6;
 const PREP_WAITS: usize = 7;
 const PREP_OPEN_USES: usize = 8;
 const PREP_TILES: usize = 9;
-const PREP_PARTS: usize = 10;
+const PREP_TAKE: usize = 10;
+const PREP_COPY_QUEUE: usize = 11;
+const PREP_READBACK: usize = 12;
+const PREP_SIGNAL: usize = 13;
+const PREP_PARTS: usize = 14;
 
 /// Of [`PREP_OPEN_USES`]: the objects sent up at submissions and their
 /// bytes, since the last line.
 static PREP_OPEN_SENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Of [`PREP_COPY_QUEUE`], since the last line: the copies taken for the
+/// copy queue by [`CopyClass`] (the fed heap, buffer objects, taken
+/// buffers, pieces), then the `CopyBufferRegion` calls recorded for them
+/// (fewer where copies covered by later ones are left out and touching
+/// ones joined, [`copy_runs`], `copy_stream`).
+static PREP_COPIES: [std::sync::atomic::AtomicU64; COPY_CLASSES + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; COPY_CLASSES + 1];
+const PREP_COPY_CALLS: usize = COPY_CLASSES;
 
 /// `f`'s time added to phase `part` of [`PREP_US`] (a part inside another
 /// phase, whose lap counts it too).
@@ -1527,15 +1551,25 @@ impl Laps {
 
 /// The frame line's breakdown of the preparing ([`PREP_US`], taken) over
 /// `frames` frames, in ms a frame, with the objects sent up for open write
-/// locks and their bytes (`open`, [`PREP_OPEN_SENT`] taken).
-fn prep_parts_line(us: [u64; PREP_PARTS], open: [u64; 2], frames: f64) -> String {
+/// locks and their bytes (`open`, [`PREP_OPEN_SENT`] taken) and the copy
+/// queue's copies by class and calls a frame (`copies`, [`PREP_COPIES`]
+/// taken).
+fn prep_parts_line(
+    us: [u64; PREP_PARTS],
+    open: [u64; 2],
+    copies: [u64; COPY_CLASSES + 1],
+    frames: f64,
+) -> String {
     let per = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
     let ms = |part: usize| per(us[part]) / 1e3;
+    let class = |k: CopyClass| per(copies[k as usize]);
     format!(
         "  preparing by phase, ms a frame: write watch {:.1}, steps {:.1}, snapshots {:.1}, uploads {:.1} (of it the \
-         objects used under an open write lock {:.1}, {:.0} of them {:.2} MB, and the tile mappings {:.1}), textures \
-         {:.1} (of it the mip handles' look and moves {:.1}), the card's compare {:.1}; of these, waits for flights in \
-         the air {:.1} (not in the preparing figure)",
+         objects used under an open write lock {:.1}, {:.0} of them {:.2} MB, the tile mappings {:.1}, the queued \
+         copies taken {:.1}, the copy queue's list recorded and sent {:.1} for {:.0} copies of the fed heap, {:.0} of \
+         taken buffers, {:.0} of buffer objects and {:.0} of pieces in {:.0} copy calls, the readback objects' list \
+         {:.1} and the copy queue's signal {:.1}), textures {:.1} (of it the mip handles' look and moves {:.1}), the \
+         card's compare {:.1}; of these, waits for flights in the air {:.1} (not in the preparing figure)",
         ms(PREP_WATCH),
         ms(PREP_STEPS),
         ms(PREP_SNAPSHOTS),
@@ -1544,6 +1578,15 @@ fn prep_parts_line(us: [u64; PREP_PARTS], open: [u64; 2], frames: f64) -> String
         per(open[0]),
         per(open[1]) / 1e6,
         ms(PREP_TILES),
+        ms(PREP_TAKE),
+        ms(PREP_COPY_QUEUE),
+        class(CopyClass::Heap),
+        class(CopyClass::Taken),
+        class(CopyClass::Object),
+        class(CopyClass::Pieces),
+        per(copies[PREP_COPY_CALLS]),
+        ms(PREP_READBACK),
+        ms(PREP_SIGNAL),
         ms(PREP_TEXTURES),
         ms(PREP_MIPS),
         ms(PREP_CARD),
@@ -1554,7 +1597,8 @@ fn prep_parts_line(us: [u64; PREP_PARTS], open: [u64; 2], frames: f64) -> String
 #[cfg(test)]
 mod prep_parts_tests {
     use super::{
-        PREP_MIPS, PREP_OPEN_USES, PREP_PARTS, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
+        COPY_CLASSES, CopyClass, PREP_COPY_CALLS, PREP_COPY_QUEUE, PREP_MIPS, PREP_OPEN_USES, PREP_PARTS,
+        PREP_READBACK, PREP_SIGNAL, PREP_TAKE, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
         prep_parts_line,
     };
 
@@ -1565,25 +1609,38 @@ mod prep_parts_tests {
         us[PREP_TEXTURES] = 300_000;
         us[PREP_MIPS] = 250_000;
         us[PREP_WAITS] = 10_000;
-        let line = prep_parts_line(us, [0, 0], 10.0);
+        let line = prep_parts_line(us, [0, 0], [0; COPY_CLASSES + 1], 10.0);
         assert!(line.contains("write watch 0.2,"), "{line}");
         assert!(line.contains("textures 30.0 (of it the mip handles' look and moves 25.0)"), "{line}");
         assert!(line.contains("waits for flights in the air 1.0 "), "{line}");
-        let none = prep_parts_line(us, [5, 5], 0.0);
+        let none = prep_parts_line(us, [5, 5], [7; COPY_CLASSES + 1], 0.0);
         assert!(none.contains("textures 0.0") && none.contains(", 0 of them 0.00 MB"), "{none}");
+        assert!(none.contains("for 0 copies of the fed heap") && none.contains("in 0 copy calls"), "{none}");
     }
 
     #[test]
-    fn the_uploads_tell_the_open_locks_and_the_tile_mappings_inside() {
+    fn the_uploads_tell_their_parts_and_the_copy_queue_s_copies_by_class() {
         let mut us = [0u64; PREP_PARTS];
         us[PREP_UPLOADS] = 74_000;
-        us[PREP_OPEN_USES] = 50_000;
-        us[PREP_TILES] = 12_000;
-        let line = prep_parts_line(us, [1_200, 31_000_000], 10.0);
+        us[PREP_OPEN_USES] = 5_000;
+        us[PREP_TILES] = 1_000;
+        us[PREP_TAKE] = 3_000;
+        us[PREP_COPY_QUEUE] = 60_000;
+        us[PREP_READBACK] = 2_000;
+        us[PREP_SIGNAL] = 1_000;
+        let mut copies = [0u64; COPY_CLASSES + 1];
+        copies[CopyClass::Heap as usize] = 40_000;
+        copies[CopyClass::Taken as usize] = 25_000;
+        copies[CopyClass::Object as usize] = 900;
+        copies[CopyClass::Pieces as usize] = 100;
+        copies[PREP_COPY_CALLS] = 61_000;
+        let line = prep_parts_line(us, [50, 41_900_000], copies, 10.0);
         assert!(
             line.contains(
-                "uploads 7.4 (of it the objects used under an open write lock 5.0, 120 of them 3.10 MB, and the tile \
-                 mappings 1.2)"
+                "uploads 7.4 (of it the objects used under an open write lock 0.5, 5 of them 4.19 MB, the tile mappings \
+                 0.1, the queued copies taken 0.3, the copy queue's list recorded and sent 6.0 for 4000 copies of the \
+                 fed heap, 2500 of taken buffers, 90 of buffer objects and 10 of pieces in 6100 copy calls, the \
+                 readback objects' list 0.2 and the copy queue's signal 0.1), textures"
             ),
             "{line}"
         );
@@ -7307,27 +7364,32 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
-        };
+        let (pieces, owned, up, heap) = prep_inside(PREP_TAKE, || {
+            let pieces = crate::pieces::take();
+            let owned_all = if crate::shadow::owned_sends_waiting() {
+                crate::shadow::owned_sends(number)
+            } else {
+                Vec::new()
+            };
+            let (owned, up): (Vec<_>, Vec<_>) = owned_all
+                .into_iter()
+                .partition(|send| send.copy.readback().is_some());
+            let heap = if crate::heapfeed::queued() {
+                crate::heapfeed::take_for_send(number)
+            } else {
+                None
+            };
+            (pieces, owned, up, heap)
+        });
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 prep_inside(PREP_TILES, || crate::sparse::send(self));
                 self.copies_behind_tiles();
             }
+            let started = std::time::Instant::now();
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            let mut by_class = [0u64; COPY_CLASSES];
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -7339,8 +7401,10 @@ impl Host {
                 });
             }
             for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                by_class[class as usize] += 1;
                 copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    class,
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
@@ -7349,6 +7413,7 @@ impl Host {
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
+                by_class[CopyClass::Heap as usize] += queued.len() as u64;
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
@@ -7360,8 +7425,16 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            by_class[CopyClass::Pieces as usize] += pieces.len() as u64;
+            let calls = self.copy_send_refs(number, &copies);
             drop(copies);
+            PREP_US[PREP_COPY_QUEUE].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            for (k, n) in by_class.into_iter().enumerate() {
+                if n != 0 {
+                    PREP_COPIES[k].fetch_add(n, Ordering::Relaxed);
+                }
+            }
+            PREP_COPIES[PREP_COPY_CALLS].fetch_add(calls, Ordering::Relaxed);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -7393,6 +7466,13 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        prep_inside(PREP_READBACK, || self.readback_send(number, owned));
+    }
+
+    /// The readback objects' uploads of [`Host::small_and_heap_send`]
+    /// (`owned`, not empty): to their copies on the graphics queue, behind
+    /// every compute flight, ahead of submission `number`'s lists.
+    fn readback_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -7578,10 +7658,12 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    /// [`Host::copy_send`] of copies borrowed: the `CopyBufferRegion` calls
+    /// recorded for them.
+    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) -> u64 {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
-            return;
+            return 0;
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
@@ -7591,8 +7673,9 @@ impl Host {
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
-            return;
+            return 0;
         }
+        let mut calls = 0u64;
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -7648,7 +7731,7 @@ impl Host {
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-                return;
+                return local.iter().step_by(2).sum();
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
@@ -7672,6 +7755,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            calls += local.iter().step_by(2).sum::<u64>();
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -7680,6 +7764,7 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        calls
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -10445,20 +10530,22 @@ impl Host {
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
+            prep_inside(PREP_COPY_QUEUE, || {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                // The fed heap's copies (`crate::heapfeed`), whichever threads
+                // queued them: to the copy queue, and this submission's lists behind
+                // them where they are sent ([`Host::behind_copies`]).
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+            });
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
-        self.signal_copies();
+        prep_inside(PREP_SIGNAL, || self.signal_copies());
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -14158,6 +14245,7 @@ impl Meter {
                 prep_parts_line(
                     std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed)),
                     std::array::from_fn(|i| PREP_OPEN_SENT[i].swap(0, Ordering::Relaxed)),
+                    std::array::from_fn(|i| PREP_COPIES[i].swap(0, Ordering::Relaxed)),
                     line_frames
                 )
             );

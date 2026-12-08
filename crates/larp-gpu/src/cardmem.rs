@@ -494,7 +494,10 @@ pub(crate) const EVACUATE_NO_ROOM: usize = 16;
 /// (one a frame past the target, each held to `crate::mips`
 /// `PASS_BUDGET_US` of placing).
 pub(crate) const EVACUATE_US: usize = 17;
-const COUNTS: usize = 18;
+/// Of those passes, the ones made in a hurry, the heaps' free space past
+/// `crate::mips` `HURRY_FROM` (`crate::mips` `pace`).
+pub(crate) const EVACUATE_HURRIED: usize = 18;
+const COUNTS: usize = 19;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -535,7 +538,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
                     "; since the last line {} heaps given back as kept textures alone held them ({} MB), {} kept \
                      textures dropped first as their heaps were nearly empty; {} nearly empty heaps emptied by \
                      moving {} shown textures ({} MB) into fuller ones, {} with no room there, the passes {:.1} ms \
-                     of the submitting thread",
+                     of the submitting thread, {} of them in a hurry as the heaps' free space was large",
                     c[HEAPS_GIVEN_BACK],
                     mb(c[HEAPS_GIVEN_BACK_BYTES]),
                     c[SPARSE_DROPPED],
@@ -543,7 +546,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
                     c[EVACUATED],
                     mb(c[EVACUATED_BYTES]),
                     c[EVACUATE_NO_ROOM],
-                    c[EVACUATE_US] as f64 / 1e3
+                    c[EVACUATE_US] as f64 / 1e3,
+                    c[EVACUATE_HURRIED],
                 )
             } else {
                 String::new()

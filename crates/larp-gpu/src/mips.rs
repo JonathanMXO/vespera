@@ -222,7 +222,12 @@
 //! submission's preparing (`Host::texture_send`), and once a submission it
 //! took that preparing from 6 to 27-41 ms (Test #7, a 6 GB card past its
 //! target for the whole session, a few thousand shown textures swept and
-//! summed again at every one of a frame's submissions).
+//! summed again at every one of a frame's submissions). With the heaps'
+//! free space large past the target ([`HURRY_FROM`], until it is under
+//! [`HURRY_UNTIL`]) the pass hurries ([`pace`]): more time, textures, rate
+//! and slots swept, a new heap weighed at every pass, and heaps half taken
+//! or less, so that a jump of free space as the title streams in a new
+//! place comes down in seconds and not minutes.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -2100,6 +2105,66 @@ const COOL_FRAMES: u64 = 120;
 /// The seconds of the rate a quiet stretch carries over ([`refill`]).
 const BURST_SECONDS: u64 = 1;
 
+/// Past the target, the heaps' free space from which the mover hurries
+/// ([`pace`]), and under which it stops hurrying. At the paces above, Test
+/// #9 (a 6 GB card, driving fast into new places) saw the free space go from
+/// 149-195 MB to 468-769 MB and take minutes to come back to 312-363 MB,
+/// the card's use at 5.6-5.8 GB of a 5.15 GB budget: one heap emptied at a
+/// time, a new one weighed every eighth frame (0.4 s at 20 fps), four
+/// textures a frame, and only heaps a quarter or less taken.
+const HURRY_FROM: u64 = 300 << 20;
+const HURRY_UNTIL: u64 = 240 << 20;
+const _: () = assert!(HURRY_UNTIL < HURRY_FROM, "the hurry ends under where it begins");
+
+/// How much a pass of the mover may do ([`pace`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pace {
+    /// The submitting thread's time for placing ([`within_budget`]).
+    budget_us: u64,
+    /// Shown textures moved at most.
+    move_most: usize,
+    /// Bytes a second ([`refill`]).
+    rate: u64,
+    /// Frames between two weighings of the heaps for a new one to empty.
+    choose_every: u64,
+    /// Slots of handles a sweep looks at ([`Mover::sweep`]).
+    sweep: usize,
+    /// A heap may be emptied with at most a `1 / part` of it taken
+    /// ([`heap_to_empty`]).
+    part: u64,
+}
+
+/// The pace of the pass past the target with the policy's `rate`, the
+/// heaps' free space `free` (`None`: not known) and whether the last pass
+/// hurried; and whether this one does. In a hurry (the free space from
+/// [`HURRY_FROM`] until it is under [`HURRY_UNTIL`]): 1.2 ms of placing
+/// (the mip handles' look and moves were 0.6-1.1 ms a frame with 0.5 ms of
+/// it, so under 2 ms), twelve textures, three times the rate, a new heap
+/// weighed at every pass, four times the slots swept, and heaps half taken
+/// or less (the least taken still first: what the heaps a quarter taken
+/// leave is free space spread over fuller ones).
+fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
+    let from = if hurrying { HURRY_UNTIL } else { HURRY_FROM };
+    let hurry = free.is_some_and(|free| free >= from);
+    let pace = if hurry {
+        Pace {
+            budget_us: HURRY_BUDGET_US,
+            move_most: HURRY_MOVE_MOST,
+            rate: rate.saturating_mul(3),
+            choose_every: 1,
+            sweep: 4 * SWEEP,
+            part: 2,
+        }
+    } else {
+        Pace { budget_us: PASS_BUDGET_US, move_most: MOVE_MOST, rate, choose_every: CHOOSE_EVERY, sweep: SWEEP, part: 4 }
+    };
+    (pace, hurry)
+}
+
+/// [`Pace::budget_us`] and [`Pace::move_most`] in a hurry.
+const HURRY_BUDGET_US: u64 = 1_200;
+const HURRY_MOVE_MOST: usize = 12;
+
 /// Where a shown texture a sweep saw lies: by its handle's slot index.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
@@ -2121,13 +2186,14 @@ struct Sparse {
 }
 
 /// The heap to empty: of the heaps of the pools' size (`block`; a heap of a
-/// texture's own goes with that texture), those a quarter or less taken all
-/// of whose bytes can be moved or dropped, the one with the fewest bytes
-/// taken (the least to move for a whole heap back).
-fn heap_to_empty(units: &[Sparse], block: u64) -> Option<u64> {
+/// texture's own goes with that texture), those a `1 / part` or less taken
+/// (a quarter but in a hurry, [`pace`]) all of whose bytes can be moved or
+/// dropped, the one with the fewest bytes taken (the least to move for a
+/// whole heap back).
+fn heap_to_empty(units: &[Sparse], block: u64, part: u64) -> Option<u64> {
     units
         .iter()
-        .filter(|u| u.size == block && u.live > 0 && nearly_empty(u.live, u.size) && u.movable >= u.live)
+        .filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size && u.movable >= u.live)
         .min_by_key(|u| (u.live, u.unit))
         .map(|u| u.unit)
 }
@@ -2171,8 +2237,10 @@ struct Mover {
     tokens: u64,
     at_ms: Option<u64>,
     /// The frame from which a new heap to empty may be chosen
-    /// ([`CHOOSE_EVERY`]).
+    /// ([`Pace::choose_every`]).
     choose_at: u64,
+    /// Whether the last pass hurried ([`pace`]).
+    hurrying: bool,
 }
 
 /// The shown textures seen in one heap: their slot indices, their bytes,
@@ -2223,14 +2291,14 @@ impl Mover {
         u.size = seen.piece.size;
     }
 
-    /// Looks at up to [`SWEEP`] slots from the cursor: where each movable
-    /// shown texture lies (a texture's piece is asked once while it is
-    /// shown; one seen as before is left as it is).
-    fn sweep(&mut self, slots: &[Slot], store: &Store) {
+    /// Looks at up to `most` slots from the cursor ([`Pace::sweep`]): where
+    /// each movable shown texture lies (a texture's piece is asked once
+    /// while it is shown; one seen as before is left as it is).
+    fn sweep(&mut self, slots: &[Slot], store: &Store, most: usize) {
         if slots.is_empty() {
             return;
         }
-        for _ in 0..SWEEP.min(slots.len()) {
+        for _ in 0..most.min(slots.len()) {
             if self.cursor >= slots.len() {
                 self.cursor = 0;
             }
@@ -2255,9 +2323,10 @@ impl Mover {
 
     /// The heap to empty now and its bytes taken: the one being emptied
     /// while all it holds can still be moved, else, every
-    /// [`CHOOSE_EVERY`] frames, a new one ([`heap_to_empty`]) of the heaps
-    /// seen, with the store's kept textures counted as movable.
-    fn choose(&mut self, store: &Store, frame: u64) -> Option<(u64, u64)> {
+    /// [`Pace::choose_every`] frames, a new one ([`heap_to_empty`], heaps
+    /// a [`Pace::part`] or less taken) of the heaps seen, with the store's
+    /// kept textures counted as movable.
+    fn choose(&mut self, store: &Store, frame: u64, pace: Pace) -> Option<(u64, u64)> {
         if let Some(current) = self.current {
             let shown = self.by_unit.get(&current).map_or(0, |u| u.shown);
             let mut live = [0];
@@ -2270,7 +2339,7 @@ impl Mover {
         if frame < self.choose_at {
             return None;
         }
-        self.choose_at = frame + CHOOSE_EVERY;
+        self.choose_at = frame + pace.choose_every;
         self.cool.retain(|_, until| *until > frame);
         let keys: Vec<u64> = self.by_unit.keys().copied().filter(|u| !self.cool.contains_key(u)).collect();
         if keys.is_empty() {
@@ -2287,16 +2356,17 @@ impl Mover {
                 Sparse { unit, size: seen.size, live, movable: seen.shown + kept.get(&unit).map_or(0, |k| k.kept) }
             })
             .collect();
-        let unit = heap_to_empty(&units, crate::texheap::block())?;
+        let unit = heap_to_empty(&units, crate::texheap::block(), pace.part)?;
         let live = units.iter().find(|u| u.unit == unit).map_or(0, |u| u.live);
         Some((unit, live))
     }
 }
 
 /// Whether a pass begun at `began_us` may place another texture at `now_us`
-/// ([`PASS_BUDGET_US`]); the first is always placed, so a pass moves on.
-fn within_budget(began_us: u64, now_us: u64, placed: usize) -> bool {
-    placed == 0 || now_us.saturating_sub(began_us) < PASS_BUDGET_US
+/// with `budget_us` ([`Pace::budget_us`]); the first is always placed, so a
+/// pass moves on.
+fn within_budget(began_us: u64, now_us: u64, placed: usize, budget_us: u64) -> bool {
+    placed == 0 || now_us.saturating_sub(began_us) < budget_us
 }
 
 /// Past the target, moves shown textures out of a nearly empty heap into
@@ -2313,18 +2383,30 @@ fn evacuate(frame: u64) {
     let began = crate::host::now_us();
     let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let now = crate::host::now_ms();
-    let mut moves = with_mips(|m| {
+    // The heaps' free space, for the pace (asked of the allocator with no
+    // lock of the handles' held).
+    let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
+    let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
+        let (pace, hurry) = pace(policy.compact, free, mover.hurrying);
         if !over {
             // Nothing carried into the next stretch past the target.
-            (mover.tokens, mover.at_ms, mover.current) = (0, None, None);
-            return Vec::new();
+            (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
+            return (Vec::new(), pace);
         }
+        if hurry {
+            // A new heap is weighed at once as the hurry begins.
+            if !mover.hurrying {
+                mover.choose_at = mover.choose_at.min(frame);
+            }
+            crate::cardmem::add(crate::cardmem::EVACUATE_HURRIED, 1);
+        }
+        mover.hurrying = hurry;
         let elapsed = mover.at_ms.map_or(0, |at| now.saturating_sub(at));
-        (mover.tokens, mover.at_ms) = (refill(mover.tokens, policy.compact, elapsed), Some(now));
-        mover.sweep(&m.slots, &m.store);
-        let Some((unit, live)) = mover.choose(&m.store, frame) else {
-            return Vec::new();
+        (mover.tokens, mover.at_ms) = (refill(mover.tokens, pace.rate, elapsed), Some(now));
+        mover.sweep(&m.slots, &m.store, pace.sweep);
+        let Some((unit, live)) = mover.choose(&m.store, frame, pace) else {
+            return (Vec::new(), pace);
         };
         if mover.current != Some(unit) {
             mover.current = Some(unit);
@@ -2344,7 +2426,7 @@ fn evacuate(frame: u64) {
         let indices: Vec<u32> = mover.by_unit.get(&unit).map(|u| u.indices.iter().copied().collect()).unwrap_or_default();
         let mut moves = Vec::new();
         for index in indices {
-            if moves.len() >= MOVE_MOST {
+            if moves.len() >= pace.move_most {
                 break;
             }
             let Some(seen) = mover.at.get(&index).copied() else { continue };
@@ -2366,7 +2448,7 @@ fn evacuate(frame: u64) {
             mover.forget(index);
             moves.push(Move { handle: seen.handle, unit, floor: live, first, shape, old, new, bytes: seen.piece.bytes });
         }
-        moves
+        (moves, pace)
     });
     if moves.is_empty() {
         crate::cardmem::add(crate::cardmem::EVACUATE_US, crate::host::now_us().saturating_sub(began));
@@ -2378,7 +2460,7 @@ fn evacuate(frame: u64) {
     // be for a while. What is left unplaced goes back to the rate.
     let (mut placed, mut no_room, mut unplaced) = (0usize, false, 0u64);
     moves.retain(|mv| {
-        if no_room || !within_budget(began, crate::host::now_us(), placed) {
+        if no_room || !within_budget(began, crate::host::now_us(), placed, pace.budget_us) {
             unplaced += mv.bytes;
             return false;
         }
@@ -2448,7 +2530,8 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
 #[cfg(test)]
 mod mover_tests {
     use super::{
-        BURST_SECONDS, Mover, PASS_BUDGET_US, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, refill, within_budget,
+        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_UNTIL, MOVE_MOST, Mover, PASS_BUDGET_US, Pace, SWEEP, Seen,
+        Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -2460,16 +2543,56 @@ mod mover_tests {
     }
 
     #[test]
+    fn the_pass_hurries_from_300_mb_of_free_space_until_it_is_under_240() {
+        let rate = 96 * MB;
+        let calm = Pace {
+            budget_us: PASS_BUDGET_US,
+            move_most: MOVE_MOST,
+            rate,
+            choose_every: CHOOSE_EVERY,
+            sweep: SWEEP,
+            part: 4,
+        };
+        assert_eq!(pace(rate, None, false), (calm, false), "no figure, no hurry");
+        assert_eq!(pace(rate, None, true), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_FROM - 1), false), (calm, false));
+        let (hurried, hurry) = pace(rate, Some(HURRY_FROM), false);
+        assert!(hurry);
+        assert_eq!(hurried.rate, 3 * rate);
+        assert_eq!((hurried.choose_every, hurried.part), (1, 2));
+        assert!(hurried.move_most >= 8 && hurried.move_most <= 12, "{hurried:?}");
+        assert!(hurried.sweep > SWEEP);
+        // Under 2 ms a frame with what the look and the moves took besides
+        // (Test #9: 0.6-1.1 ms with 0.5 ms of placing).
+        assert!(hurried.budget_us > PASS_BUDGET_US && hurried.budget_us <= 1_500, "{hurried:?}");
+        // Held between the two marks once begun; not begun between them.
+        assert_eq!(pace(rate, Some(HURRY_UNTIL), true), (hurried, true));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL), false), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL - 1), true), (calm, false));
+    }
+
+    #[test]
+    fn in_a_hurry_heaps_half_taken_are_emptied_the_least_taken_first() {
+        let units = [sparse(1, 8 * MB, 8 * MB), sparse(2, 6 * MB, 6 * MB), sparse(3, 8 * MB + 1, 8 * MB + 1)];
+        assert_eq!(heap_to_empty(&units, BLOCK, 4), None, "none a quarter taken");
+        assert_eq!(heap_to_empty(&units, BLOCK, 2), Some(2));
+        assert_eq!(heap_to_empty(&units[..1], BLOCK, 2), Some(1));
+        assert_eq!(heap_to_empty(&units[2..], BLOCK, 2), None, "past half is never emptied");
+        // Bytes that cannot be moved still keep a heap.
+        assert_eq!(heap_to_empty(&[sparse(4, 6 * MB, 5 * MB)], BLOCK, 2), None);
+    }
+
+    #[test]
     fn the_nearly_empty_heap_with_the_least_taken_is_emptied_first() {
         let units = [sparse(1, 3 * MB, 3 * MB), sparse(2, MB, MB), sparse(3, 2 * MB, 2 * MB)];
-        assert_eq!(heap_to_empty(&units, BLOCK), Some(2));
+        assert_eq!(heap_to_empty(&units, BLOCK, 4), Some(2));
     }
 
     #[test]
     fn a_heap_past_a_quarter_taken_is_not_emptied() {
         let units = [sparse(1, 4 * MB + 1, 4 * MB + 1), sparse(2, 4 * MB, 4 * MB)];
-        assert_eq!(heap_to_empty(&units, BLOCK), Some(2));
-        assert_eq!(heap_to_empty(&units[..1], BLOCK), None);
+        assert_eq!(heap_to_empty(&units, BLOCK, 4), Some(2));
+        assert_eq!(heap_to_empty(&units[..1], BLOCK, 4), None);
     }
 
     #[test]
@@ -2477,16 +2600,16 @@ mod mover_tests {
         // Textures of another owner (a loaded handle's, the registry's) or
         // shown by several handles hold it: moving the rest frees nothing.
         let units = [sparse(1, 2 * MB, MB), sparse(2, 3 * MB, 3 * MB)];
-        assert_eq!(heap_to_empty(&units, BLOCK), Some(2));
-        assert_eq!(heap_to_empty(&units[..1], BLOCK), None);
+        assert_eq!(heap_to_empty(&units, BLOCK, 4), Some(2));
+        assert_eq!(heap_to_empty(&units[..1], BLOCK, 4), None);
     }
 
     #[test]
     fn only_the_pools_heaps_and_none_already_empty() {
         let own = Sparse { unit: 1, size: 40 * MB, live: MB, movable: MB };
         let gone = sparse(2, 0, 0);
-        assert_eq!(heap_to_empty(&[own, gone], BLOCK), None);
-        assert_eq!(heap_to_empty(&[], BLOCK), None);
+        assert_eq!(heap_to_empty(&[own, gone], BLOCK, 4), None);
+        assert_eq!(heap_to_empty(&[], BLOCK, 4), None);
     }
 
     #[test]
@@ -2516,11 +2639,11 @@ mod mover_tests {
 
     #[test]
     fn a_pass_places_no_more_once_its_time_is_spent_but_always_one() {
-        assert!(within_budget(1_000, 1_000, 0));
-        assert!(within_budget(1_000, 1_000 + PASS_BUDGET_US - 1, 3));
-        assert!(!within_budget(1_000, 1_000 + PASS_BUDGET_US, 1));
-        assert!(within_budget(1_000, 1_000 + 10 * PASS_BUDGET_US, 0), "the first moves the pass on");
-        assert!(within_budget(5_000, 1_000, 2), "a clock read out of order takes none of the time");
+        assert!(within_budget(1_000, 1_000, 0, PASS_BUDGET_US));
+        assert!(within_budget(1_000, 1_000 + PASS_BUDGET_US - 1, 3, PASS_BUDGET_US));
+        assert!(!within_budget(1_000, 1_000 + PASS_BUDGET_US, 1, PASS_BUDGET_US));
+        assert!(within_budget(1_000, 1_000 + 10 * PASS_BUDGET_US, 0, PASS_BUDGET_US), "the first moves the pass on");
+        assert!(within_budget(5_000, 1_000, 2, PASS_BUDGET_US), "a clock read out of order takes none of the time");
     }
 
     fn seen(handle: u64, unit: u64, bytes: u64) -> Seen {
