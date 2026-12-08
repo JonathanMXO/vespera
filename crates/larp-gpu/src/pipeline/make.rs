@@ -33,9 +33,11 @@
 //! **The card's memory.** A host pipeline the driver made holds its code
 //! in the card's memory, in no pool of the layer's (`crate::hostmem`: "on
 //! the card and in no pool"). In an 84-minute run on a 6 GB card (Test #6)
-//! that memory grew from 696 MB to 1.1 GB with 17,951 pipelines made: a
-//! pipeline a draw asked for is kept while the title holds it, so the
-//! growth follows the pipelines first drawn. Those kept with nothing asking
+//! that memory grew from 696 MB to 1.1 GB with 17,951 pipelines made. That
+//! the growth follows the pipelines is not shown: in Test #7 it grew 461 MB
+//! in the minute the world came in with 4 pipelines more kept, and 24 MB
+//! over the 5,277 made before (`crate::shadow` `memory_line` gives both
+//! against the first line and the last). Those kept with nothing asking
 //! (drawn in an earlier run, or created during the world's load) are
 //! retention by guess: while the card's use is at nine tenths of its
 //! target or more on a card of 6.5 GiB or less, or past it on any
