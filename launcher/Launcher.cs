@@ -765,12 +765,12 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "Kestrel Launcher", "Runs your own copy of the game. No game files are included.");
-            preset = Theme.Button("6 GB VRAM (Series S 1080p)", ButtonKind.Ghost);
-            preset.SetBounds(m + full - 336, 24, 230, 32);
+            Theme.Header(this, m, 22, "KESTREL", "Vice Noir · Optimizado 6 GB VRAM · Usa tu propia copia del juego");
+            preset = Theme.Button("Perfil 6 GB (1080p)", ButtonKind.Secondary);
+            preset.SetBounds(m + full - 294, 26, 178, 32);
             preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = "Perfil de 6 GB aplicado."; };
-            advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
-            advanced.SetBounds(m + full - 96, 24, 96, 32);
+            advanced = Theme.Button("Avanzado...", ButtonKind.Secondary);
+            advanced.SetBounds(m + full - 108, 26, 108, 32);
             advanced.Click += delegate
             {
                 using (AdvancedForm d = new AdvancedForm(this, store, opts)) d.ShowDialog(this);
@@ -800,18 +800,18 @@ namespace Larp
                 catch (Exception e) { status.Text = "Error al abrir la carpeta de capturas: " + e.Message; }
             };
             captures.Enter += delegate { help.Set("Abrir capturas", captureShortcut); };
-            Section gameCard = new Section("Game");
-            gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
+            Section gameCard = new Section("Juego");
+            gameBox = PathRow(gameCard, "Ejecutable", pad, 38, w, PickGame);
             main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); });   // the render sizes follow the resolution
             main.Location = new Point(pad, 38 + 34);
             gameCard.Controls.Add(main);
             gameCard.SetBounds(m, top, leftW, main.Bottom + 18);
-            Section pictureCard = new Section("Picture");
+            Section pictureCard = new Section("Imagen");
             picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture), Push);
             picture.Location = new Point(pad, 38);
             pictureCard.Controls.Add(picture);
             pictureCard.SetBounds(m, gameCard.Bottom + gap, leftW, picture.Bottom + 18);
-            play = Theme.Button("Play", true);
+            play = Theme.Button("Jugar", true);
             ((FlatButton)play).PlayMark = true;
             play.Font = Theme.Head;
             play.SetBounds(m + leftW + gap, pictureCard.Bottom - 56, helpW, 56);
@@ -863,7 +863,7 @@ namespace Larp
             FieldBox field = new FieldBox(false);
             field.Box.ReadOnly = true;
             field.SetBounds(x + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth - 92, 28);
-            Button b = Theme.Button("Change...", false);
+            Button b = Theme.Button("Cambiar...", false);
             b.SetBounds(x + w - 84, y, 84, 28);
             b.Click += delegate { pick(); };
             host.Controls.AddRange(new Control[] { l, field, b });

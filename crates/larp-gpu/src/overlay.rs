@@ -339,22 +339,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [13, 19, 32];
-const BORDER: [u8; 3] = [56, 178, 176];
-const TITLE_BAND: [u8; 3] = [20, 30, 48];
-const SELECTED_BAND: [u8; 3] = [30, 56, 86];
-const RULE: [u8; 3] = [44, 62, 88];
-const MARK: [u8; 3] = [242, 248, 255];
+const BACKGROUND: [u8; 3] = [10, 9, 14];
+const BORDER: [u8; 3] = [190, 58, 142];
+const TITLE_BAND: [u8; 3] = [20, 14, 30];
+const SELECTED_BAND: [u8; 3] = [56, 22, 68];
+const RULE: [u8; 3] = [54, 38, 76];
+const MARK: [u8; 3] = [248, 242, 252];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [242, 248, 255],
-        Tone::Text => [216, 226, 238],
-        Tone::Dim => [136, 152, 174],
-        Tone::Value => [96, 228, 220],
-        Tone::Fixed => [255, 186, 98],
-        Tone::Now => [118, 224, 168],
-        Tone::Later => [255, 134, 158],
+        Tone::Heading => [248, 242, 252],
+        Tone::Text => [224, 218, 234],
+        Tone::Dim => [156, 138, 174],
+        Tone::Value => [255, 118, 194],
+        Tone::Fixed => [255, 184, 96],
+        Tone::Now => [164, 230, 178],
+        Tone::Later => [198, 128, 255],
         Tone::Rgb(colour) => colour,
     }
 }

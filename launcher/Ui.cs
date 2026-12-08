@@ -199,6 +199,8 @@ namespace Larp
 
         public ScaledForm()
         {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
             Icon mark = Theme.AppIcon();
             if (mark != null) Icon = mark;
         }
@@ -214,26 +216,54 @@ namespace Larp
             if (!fitted) { fitted = true; Scaling.Fit(this); }
             base.OnLoad(e);
         }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Rectangle r = ClientRectangle;
+            if (r.Width < 2 || r.Height < 2) { base.OnPaintBackground(e); return; }
+            using (LinearGradientBrush bg = new LinearGradientBrush(r, Theme.Back, Theme.BackGlow, 35f))
+                g.FillRectangle(bg, r);
+            // Subtle Vice Noir ambient glow in the top-left behind the Kestrel mark.
+            int glowW = Math.Max(220, r.Width / 2);
+            int glowH = Math.Max(140, Theme.S(170));
+            using (GraphicsPath gp = new GraphicsPath())
+            {
+                gp.AddEllipse(-glowW / 3, -glowH / 2, glowW, glowH);
+                using (PathGradientBrush pgb = new PathGradientBrush(gp))
+                {
+                    pgb.CenterColor = Color.FromArgb(42, Theme.AccentPurple.R, Theme.AccentPurple.G, Theme.AccentPurple.B);
+                    pgb.SurroundColors = new Color[] { Color.FromArgb(0, Theme.Back.R, Theme.Back.G, Theme.Back.B) };
+                    g.FillPath(pgb, gp);
+                }
+            }
+            // Top neon ribbon: magenta-pink to electric purple.
+            int ribbonH = Math.Max(3, Theme.S(3));
+            Rectangle ribbon = new Rectangle(0, 0, r.Width, ribbonH);
+            using (LinearGradientBrush rb = new LinearGradientBrush(ribbon, Theme.Accent, Theme.AccentPurple, 0f))
+                g.FillRectangle(rb, ribbon);
+        }
     }
 
     enum ButtonKind { Primary, Secondary, Ghost }
 
-    // The look of every window: one dark palette with one accent colour, the fonts, and the drawing
-    // helpers the custom-drawn controls below share. Sizes given to S() are pixels of a 96-DPI screen.
+    // Kestrel Vice Noir palette: pure obsidian black with Vice magenta-pink and electric purple accents.
     static class Theme
     {
-        // Kestrel Vice Night palette (matches the in-game F10 menu and F9 overlay).
-        public static readonly Color Back = Color.FromArgb(11, 16, 28);        // midnight navy window
-        public static readonly Color Surface = Color.FromArgb(18, 27, 46);     // deep slate cards
-        public static readonly Color Panel = Color.FromArgb(26, 38, 62);       // fields and lists
-        public static readonly Color Raised = Color.FromArgb(34, 49, 76);      // secondary buttons
-        public static readonly Color Border = Color.FromArgb(46, 66, 98);
-        public static readonly Color BorderHot = Color.FromArgb(56, 214, 200);
-        public static readonly Color Text = Color.FromArgb(240, 246, 252);
-        public static readonly Color Dim = Color.FromArgb(156, 176, 202);
-        public static readonly Color Faint = Color.FromArgb(106, 126, 154);
-        public static readonly Color Accent = Color.FromArgb(56, 214, 200);    // Kestrel electric cyan
-        public static readonly Color OnAccent = Color.FromArgb(8, 22, 34);     // high-contrast ink on accent
+        public static readonly Color Back = Color.FromArgb(9, 8, 12);            // deep obsidian black
+        public static readonly Color BackGlow = Color.FromArgb(17, 11, 24);      // subtle midnight-violet sheen
+        public static readonly Color Surface = Color.FromArgb(18, 15, 25);       // dark carbon-violet cards
+        public static readonly Color Panel = Color.FromArgb(26, 21, 37);         // fields and lists
+        public static readonly Color Raised = Color.FromArgb(36, 28, 52);        // secondary buttons
+        public static readonly Color Border = Color.FromArgb(52, 38, 76);        // muted purple hairline
+        public static readonly Color BorderHot = Color.FromArgb(255, 59, 154);   // neon pink hover edge
+        public static readonly Color Text = Color.FromArgb(245, 241, 250);
+        public static readonly Color Dim = Color.FromArgb(174, 156, 196);
+        public static readonly Color Faint = Color.FromArgb(118, 102, 142);
+        public static readonly Color Accent = Color.FromArgb(255, 46, 147);      // Vice neon pink
+        public static readonly Color AccentPurple = Color.FromArgb(157, 78, 221);// Vice electric purple
+        public static readonly Color AccentSoft = Color.FromArgb(240, 146, 206); // soft pink headings
+        public static readonly Color OnAccent = Color.FromArgb(255, 255, 255);   // crisp white on neon gradient
 
         static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
@@ -315,36 +345,37 @@ namespace Larp
             return new PointF(r.X + (float)(r.Width * u), r.Y + (float)(r.Height * v));
         }
 
-        // The mark: a flame on a tile of the accent colour.
+        // Kestrel emblem: sleek geometric falcon-wing / K mark on a Vice neon pink-to-purple tile.
         public static void Logo(Graphics g, Rectangle r)
         {
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle tile = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
-            using (GraphicsPath p = Round(tile, Math.Max(2, r.Width * 10 / 40)))
-            using (LinearGradientBrush b = new LinearGradientBrush(r, Mix(Accent, Color.White, 0.22), Mix(Accent, Color.FromArgb(214, 72, 24), 0.55), 55f))
+            int rad = Math.Max(3, r.Width * 11 / 40);
+            using (GraphicsPath p = Round(tile, rad))
+            using (LinearGradientBrush b = new LinearGradientBrush(r, Accent, AccentPurple, 45f))
+            {
                 g.FillPath(b, p);
-            using (GraphicsPath flame = new GraphicsPath())
+                using (Pen rim = new Pen(Color.FromArgb(95, 255, 255, 255), 1f))
+                    g.DrawPath(rim, p);
+            }
+            // Stylized Kestrel wing / K silhouette in crisp white.
+            using (GraphicsPath wing = new GraphicsPath())
             using (SolidBrush ink = new SolidBrush(OnAccent))
             {
-                flame.AddBezier(At(r, 0.54, 0.15), At(r, 0.60, 0.33), At(r, 0.78, 0.43), At(r, 0.76, 0.62));
-                flame.AddBezier(At(r, 0.76, 0.62), At(r, 0.74, 0.78), At(r, 0.63, 0.86), At(r, 0.50, 0.86));
-                flame.AddBezier(At(r, 0.50, 0.86), At(r, 0.36, 0.86), At(r, 0.24, 0.77), At(r, 0.24, 0.62));
-                flame.AddBezier(At(r, 0.24, 0.62), At(r, 0.24, 0.50), At(r, 0.31, 0.44), At(r, 0.35, 0.35));
-                flame.AddBezier(At(r, 0.35, 0.35), At(r, 0.38, 0.43), At(r, 0.42, 0.47), At(r, 0.46, 0.46));
-                flame.AddBezier(At(r, 0.46, 0.46), At(r, 0.44, 0.35), At(r, 0.47, 0.23), At(r, 0.54, 0.15));
-                flame.CloseFigure();
-                g.FillPath(ink, flame);
+                wing.AddPolygon(new PointF[] {
+                    At(r, 0.24, 0.20), At(r, 0.38, 0.20), At(r, 0.38, 0.45),
+                    At(r, 0.67, 0.20), At(r, 0.82, 0.20), At(r, 0.50, 0.50),
+                    At(r, 0.80, 0.80), At(r, 0.62, 0.80), At(r, 0.38, 0.56),
+                    At(r, 0.38, 0.80), At(r, 0.24, 0.80)
+                });
+                g.FillPath(ink, wing);
             }
-            using (GraphicsPath core = new GraphicsPath())
-            using (SolidBrush glow = new SolidBrush(Mix(Accent, Color.White, 0.12)))
+            // Subtle neon highlight slash along the upper wing edge.
+            using (Pen flash = new Pen(Color.FromArgb(180, 255, 205, 236), Math.Max(1.2f, r.Width * 0.045f)))
             {
-                core.AddBezier(At(r, 0.51, 0.55), At(r, 0.56, 0.62), At(r, 0.62, 0.66), At(r, 0.61, 0.72));
-                core.AddBezier(At(r, 0.61, 0.72), At(r, 0.60, 0.78), At(r, 0.55, 0.80), At(r, 0.50, 0.80));
-                core.AddBezier(At(r, 0.50, 0.80), At(r, 0.44, 0.80), At(r, 0.39, 0.77), At(r, 0.39, 0.71));
-                core.AddBezier(At(r, 0.39, 0.71), At(r, 0.39, 0.64), At(r, 0.47, 0.62), At(r, 0.51, 0.55));
-                core.CloseFigure();
-                g.FillPath(glow, core);
+                flash.StartCap = LineCap.Round; flash.EndCap = LineCap.Round;
+                g.DrawLine(flash, At(r, 0.48, 0.36), At(r, 0.72, 0.21));
             }
             g.SmoothingMode = was;
         }
@@ -454,29 +485,45 @@ namespace Larp
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
             g.Clear(behind);
-            Color fill, edge, ink;
-            if (kind == ButtonKind.Primary)
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            int radius = Theme.S(kind == ButtonKind.Primary ? 8 : 6);
+            Color ink;
+            if (!Enabled)
             {
-                fill = down ? Theme.Mix(Theme.Accent, Color.Black, 0.14) : hover ? Theme.Mix(Theme.Accent, Color.White, 0.16) : Theme.Accent;
-                edge = fill; ink = Theme.OnAccent;
+                Color fill = kind == ButtonKind.Ghost ? behind : Theme.Mix(behind, Theme.Raised, 0.5);
+                Theme.FillRound(g, box, radius, fill, fill);
+                ink = Theme.Faint;
+            }
+            else if (kind == ButtonKind.Primary)
+            {
+                Color c1 = down ? Theme.Mix(Theme.Accent, Color.Black, 0.16) : hover ? Theme.Mix(Theme.Accent, Color.White, 0.14) : Theme.Accent;
+                Color c2 = down ? Theme.Mix(Theme.AccentPurple, Color.Black, 0.16) : hover ? Theme.Mix(Theme.AccentPurple, Color.White, 0.12) : Theme.AccentPurple;
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath p = Theme.Round(box, radius))
+                using (LinearGradientBrush grad = new LinearGradientBrush(box, c1, c2, 20f))
+                using (Pen rim = new Pen(hover ? Color.FromArgb(145, 255, 255, 255) : Color.FromArgb(70, 255, 255, 255), 1f))
+                {
+                    g.FillPath(grad, p);
+                    g.DrawPath(rim, p);
+                }
+                g.SmoothingMode = was;
+                ink = Theme.OnAccent;
             }
             else if (kind == ButtonKind.Secondary)
             {
-                fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Raised, Color.White, 0.08) : Theme.Raised;
-                edge = hover ? Theme.BorderHot : Theme.Mix(Theme.Raised, Color.White, 0.10); ink = Theme.Text;
+                Color fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.18) : Theme.Raised;
+                Color edge = hover ? Theme.BorderHot : Theme.Border;
+                Theme.FillRound(g, box, radius, fill, edge);
+                ink = Theme.Text;
             }
             else
             {
-                fill = down ? Theme.Panel : hover ? Theme.Raised : behind;
-                edge = fill; ink = hover ? Theme.Text : Theme.Dim;
+                Color fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Surface, Theme.AccentPurple, 0.24) : behind;
+                Color edge = hover ? Theme.Mix(Theme.Border, Theme.Accent, 0.55) : behind;
+                Theme.FillRound(g, box, radius, fill, edge);
+                ink = hover ? Theme.Text : Theme.Dim;
             }
-            if (!Enabled)
-            {
-                fill = kind == ButtonKind.Ghost ? behind : Theme.Mix(behind, Theme.Raised, 0.5);
-                edge = fill; ink = Theme.Faint;
-            }
-            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            Theme.FillRound(g, box, Theme.S(6), fill, edge);
             if (Focused && ShowFocusCues)
                 Theme.FillRound(g, Rectangle.Inflate(box, -Theme.S(3), -Theme.S(3)), Theme.S(4), Color.Empty, kind == ButtonKind.Primary ? Theme.OnAccent : Theme.Accent);
             TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
@@ -732,7 +779,23 @@ namespace Larp
             for (int i = 0; i < n; i++)
             {
                 Rectangle seg = Rectangle.FromLTRB(i * Width / n + Theme.S(3), Theme.S(3), (i + 1) * Width / n - Theme.S(3) - 1, Height - Theme.S(3) - 1);
-                if (i == Picked) Theme.FillRound(g, seg, Theme.S(4), Enabled ? Theme.Mix(Theme.Panel, Theme.Accent, 0.30) : Theme.Raised, Enabled ? Theme.Accent : Color.Empty);
+                if (i == Picked)
+                {
+                    if (Enabled && seg.Width > 2 && seg.Height > 2)
+                    {
+                        SmoothingMode was = g.SmoothingMode;
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (GraphicsPath p = Theme.Round(seg, Theme.S(4)))
+                        using (LinearGradientBrush grad = new LinearGradientBrush(seg, Theme.Mix(Theme.Panel, Theme.Accent, 0.36), Theme.Mix(Theme.Panel, Theme.AccentPurple, 0.36), 0f))
+                        using (Pen edge = new Pen(Theme.Accent, 1f))
+                        {
+                            g.FillPath(grad, p);
+                            g.DrawPath(edge, p);
+                        }
+                        g.SmoothingMode = was;
+                    }
+                    else Theme.FillRound(g, seg, Theme.S(4), Theme.Raised, Color.Empty);
+                }
                 else if (i == Hover && Enabled) Theme.FillRound(g, seg, Theme.S(4), Theme.Raised, Color.Empty);
                 // The name, and after it the value's tag, smaller.
                 string tag = Row.Tags != null ? Row.Tags[i] : null;
@@ -777,8 +840,21 @@ namespace Larp
             {
                 track.StartCap = track.EndCap = filled.StartCap = filled.EndCap = LineCap.Round;
                 g.DrawLine(track, First, mid, Last, mid);
-                // Lit from the default's stop (Off) to the thumb.
-                if (Picked != zero) g.DrawLine(filled, Stop(zero), mid, Stop(Picked), mid);
+                // Lit from the default's stop (Off) to the thumb with a pink-to-purple gradient.
+                if (Picked != zero)
+                {
+                    int x0 = Math.Min(Stop(zero), Stop(Picked)), x1 = Math.Max(Stop(zero), Stop(Picked));
+                    if (Enabled && x1 - x0 > 2)
+                    {
+                        using (LinearGradientBrush gb = new LinearGradientBrush(new Rectangle(x0, mid - 2, x1 - x0, 4), Theme.Accent, Theme.AccentPurple, 0f))
+                        using (Pen gpen = new Pen(gb, Theme.S(4)))
+                        {
+                            gpen.StartCap = gpen.EndCap = LineCap.Round;
+                            g.DrawLine(gpen, x0, mid, x1, mid);
+                        }
+                    }
+                    else g.DrawLine(filled, Stop(zero), mid, Stop(Picked), mid);
+                }
                 for (int i = 0; i < Row.Values.Length; i++)
                     if (i != Picked) g.FillEllipse(dot, Stop(i) - Theme.S(1), mid - Theme.S(1), Theme.S(2), Theme.S(2));
                 int r = Theme.S(7);
@@ -826,23 +902,32 @@ namespace Larp
         }
     }
 
-    // A card: a rounded surface that groups rows, with a small title.
+    // A card: a rounded Vice Noir surface that groups rows, with a neon title bar accent.
     class Section : Panel
     {
+        readonly bool hasTitle;
+
         public Section(string title)
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Surface;
-            if (title.Length == 0) return;
-            Label l = Theme.Label(title.ToUpperInvariant(), Theme.Caption, Theme.Faint);
-            l.Location = new Point(18, 13);
+            hasTitle = title.Length > 0;
+            if (!hasTitle) return;
+            Label l = Theme.Label(title.ToUpperInvariant(), Theme.Caption, Theme.AccentSoft);
+            l.Location = new Point(26, 13);
             Controls.Add(l);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            e.Graphics.Clear(Theme.Behind(Parent));
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), Theme.Surface, Theme.Border);
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Behind(Parent));
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            Theme.FillRound(g, box, Theme.S(9), Theme.Surface, Theme.Border);
+            if (!hasTitle) return;
+            Rectangle pill = new Rectangle(Theme.S(16), Theme.S(14), Math.Max(3, Theme.S(3)), Theme.S(13));
+            using (LinearGradientBrush b = new LinearGradientBrush(pill, Theme.Accent, Theme.AccentPurple, 90f))
+                g.FillRectangle(b, pill);
         }
     }
 
@@ -852,7 +937,7 @@ namespace Larp
         readonly Label heading, body;
         readonly Panel scroll = new Panel();
 
-        public HelpPane() : base("Help")
+        public HelpPane() : base("Ayuda")
         {
             heading = Theme.Label("", Theme.Strong, Theme.Text);
             heading.AutoSize = false; heading.AutoEllipsis = true;
@@ -865,7 +950,7 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
-            Set("Settings", "Select a setting to read what it does. A right click on a setting puts it back to its default.");
+            Set("Ajustes de Kestrel", "Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.");
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
@@ -896,13 +981,13 @@ namespace Larp
     {
         public LogoBox()
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
             TabStop = false;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(Theme.Behind(Parent));
             int side = Math.Min(Width, Height);
             Theme.Logo(e.Graphics, new Rectangle(0, 0, side, side));
         }

@@ -19,9 +19,9 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Kestrel Vice Night palette (sRGB 0..255).
-pub(super) const O_WHITE: [u8; 3] = [245, 250, 255];
-pub(super) const O_LABEL: [u8; 3] = [152, 182, 212];
-pub(super) const O_CYAN: [u8; 3] = [56, 232, 216];
+// Kestrel Vice Noir palette (sRGB 0..255): obsidian black + Vice pink & purple.
+pub(super) const O_WHITE: [u8; 3] = [248, 242, 252];
+pub(super) const O_LABEL: [u8; 3] = [196, 152, 214];
+pub(super) const O_CYAN: [u8; 3] = [255, 86, 174];
 pub(super) const O_AMBER: [u8; 3] = [255, 198, 92];
-pub(super) const O_CORAL: [u8; 3] = [255, 107, 138];
+pub(super) const O_CORAL: [u8; 3] = [255, 78, 114];

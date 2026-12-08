@@ -28,7 +28,7 @@ static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colours by their keys in the menu's file, Kestrel first (the default); each at
 /// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
 pub const COLOURS: [(&str, [[f32; 3]; 4]); 11] = [
-    ("kestrel", [[12.0, 20.0, 38.0], [26.0, 48.0, 74.0], [8.0, 14.0, 28.0], [22.0, 22.0, 52.0]]),
+    ("kestrel", [[9.0, 8.0, 13.0], [32.0, 14.0, 42.0], [6.0, 5.0, 9.0], [20.0, 10.0, 28.0]]),
     ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
     ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
