@@ -178,14 +178,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
+        about: "Move forward on foot. Gas in a vehicle when Keyboard driving is on (Vehicle section; applies live); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
+        about: "Move backward on foot. Brake/reverse in a vehicle when Keyboard driving is on (Vehicle section; applies live); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -280,11 +280,46 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Esc",
     },
     ControlMeta {
+        key: "pause",
+        aliases: &[],
+        label: "Pause shortcut (Start)",
+        about: "Alternate key for the pause menu.",
+        default_text: "P",
+    },
+    ControlMeta {
+        key: "map",
+        aliases: &[],
+        label: "Map (Start)",
+        about: "Open the pause menu / map shortcut.",
+        default_text: "M",
+    },
+    ControlMeta {
         key: "view",
         aliases: &["back", "select"],
         label: "Camera / View (Back)",
         about: "Cycle camera distance or view mode.",
         default_text: "V",
+    },
+    ControlMeta {
+        key: "confirm",
+        aliases: &["foot_confirm"],
+        label: "Confirm / Accept (A)",
+        about: "Confirm in menus and prompts (Xbox A).",
+        default_text: "Enter",
+    },
+    ControlMeta {
+        key: "cancel",
+        aliases: &[],
+        label: "Cancel / Back (B)",
+        about: "Cancel or go back in menus (Xbox B).",
+        default_text: "Backspace",
+    },
+    ControlMeta {
+        key: "melee",
+        aliases: &[],
+        label: "Melee extra key (X)",
+        about: "Extra key for melee / contextual X actions alongside the main X binding.",
+        default_text: "none",
     },
     ControlMeta {
         key: "dpad_up",
@@ -336,11 +371,46 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Space",
     },
     ControlMeta {
+        key: "drive_cruise",
+        aliases: &[],
+        label: "Cruise speed (hold)",
+        about: "Hold while driving with Keyboard driving on to limit throttle and steering to a smooth cruising speed.",
+        default_text: "Ctrl",
+    },
+    ControlMeta {
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
         label: "Mouse -> Right stick",
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
+    },
+    ControlMeta {
+        key: "rs_up",
+        aliases: &[],
+        label: "Right stick up",
+        about: "Digital Right Stick up (radio wheel, weapon wheel, minigames).",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "rs_left",
+        aliases: &[],
+        label: "Right stick left",
+        about: "Digital Right Stick left (radio wheel, weapon wheel, minigames).",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "rs_down",
+        aliases: &[],
+        label: "Right stick down",
+        about: "Digital Right Stick down (radio wheel, weapon wheel, minigames).",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "rs_right",
+        aliases: &[],
+        label: "Right stick right",
+        about: "Digital Right Stick right (radio wheel, weapon wheel, minigames).",
+        default_text: "L",
     },
     ControlMeta {
         key: "walk",
@@ -1085,6 +1155,7 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    let _ = crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1403,8 +1474,40 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Localized display name for a control row (`controls.bind.<key>.label`).
+pub(crate) fn control_label(meta: &ControlMeta) -> &'static str {
+    let key = format!("controls.bind.{}.label", meta.key);
+    larp_core::i18n::lookup(&key).unwrap_or(meta.label)
+}
+
+/// Localized help description for a control row (`controls.bind.<key>.about`).
+pub(crate) fn control_about(meta: &ControlMeta) -> &'static str {
+    let key = format!("controls.bind.{}.about", meta.key);
+    larp_core::i18n::lookup(&key).unwrap_or(meta.about)
+}
+
+/// Localized display text for a control's current binding.
+pub(crate) fn format_binding_display(control_key: &str) -> String {
+    let shown = format_binding(control_key);
+    match shown.as_str() {
+        "(unbound)" => larp_core::i18n::lookup("controls.unbound").unwrap_or("(unbound)").to_owned(),
+        "(unknown)" => larp_core::i18n::lookup("controls.unknown").unwrap_or("(unknown)").to_owned(),
+        _ => shown,
+    }
+}
+
+/// Localized label for a controls profile.
+pub(crate) fn profile_label(p: Profile) -> &'static str {
+    let key = match p {
+        Profile::Modern => "controls.profile.modern",
+        Profile::Classic => "controls.profile.classic",
+        Profile::Custom => "controls.profile.custom",
+    };
+    larp_core::i18n::lookup(key).unwrap_or_else(|| p.label())
+}
+
+/// Saves whether W/S should drive the vehicle throttle and brake, and applies
+/// it live whenever the build 1.0.2.1 image base is registered.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
@@ -3463,7 +3566,6 @@ mod tests {
         for key in ["move_up", "move_down"] {
             let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
-            assert!(m.about.contains("restart"), "{key}: {}", m.about);
         }
     }
 

@@ -57,8 +57,14 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
-    /// Keyboard driving (takes effect after a restart).
+    /// Keyboard driving (applies live when build 1.0.2.1 image base is registered).
     KeyboardDriving,
+    /// Controls keybind profile (Classic PC, Modern PC, Custom).
+    ControlProfile,
+    /// Live rebindable keyboard / mouse action (`mouse::CONTROLS[i]`).
+    ControlBind(usize),
+    /// Resets all keyboard & mouse controls to Classic PC defaults.
+    ControlReset,
 }
 
 struct Section {
@@ -90,6 +96,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.keybinds", &["*controls_profile", "*binds", "*controls_reset"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -162,40 +169,51 @@ fn tabs(s: &State) -> Vec<Tab> {
                     title,
                     items: keys
                         .iter()
-                        .filter_map(|&k| {
+                        .flat_map(|&k| -> Vec<Item> {
                             if k == "*style" {
-                                return Some(Item::Style);
+                                return vec![Item::Style];
                             }
                             if k == "*see" {
-                                return Some(Item::See);
+                                return vec![Item::See];
                             }
                             if k == "*text" {
-                                return Some(Item::Text);
+                                return vec![Item::Text];
                             }
                             if k == "*heap" {
-                                return Some(Item::Heap);
+                                return vec![Item::Heap];
                             }
                             if k == "*restart" {
-                                return Some(Item::Restart);
+                                return vec![Item::Restart];
                             }
                             if k == "*export" {
-                                return Some(Item::Export);
+                                return vec![Item::Export];
                             }
                             if k == "*import" {
-                                return Some(Item::Import);
+                                return vec![Item::Import];
                             }
                             if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
+                                return vec![Item::KeyboardDriving];
+                            }
+                            if k == "*controls_profile" {
+                                return vec![Item::ControlProfile];
+                            }
+                            if k == "*binds" {
+                                return (0..mouse::CONTROLS.len()).map(Item::ControlBind).collect();
+                            }
+                            if k == "*controls_reset" {
+                                return vec![Item::ControlReset];
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
+                                return super::extra::start(key).map(Item::Start).into_iter().collect();
                             }
                             if k == "*console" {
-                                return Some(Item::Console);
+                                return vec![Item::Console];
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            let Some(o) = find(k).filter(|&o| s.opts[o].def.page == Page::Picture) else {
+                                return Vec::new();
+                            };
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            vec![Item::Opt(o)]
                         })
                         .collect(),
                 })
@@ -248,6 +266,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::ControlProfile => Some((
+            mouse::Profile::ALL.len(),
+            mouse::Profile::ALL.iter().position(|&p| p == mouse::profile()).unwrap_or(0),
+        )),
         _ => None,
     }
 }
@@ -285,7 +307,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::ControlProfile => menu::set_profile(s, to),
+        Item::Restart | Item::Export | Item::Import | Item::ControlBind(_) | Item::ControlReset => {}
     }
 }
 
@@ -437,6 +460,26 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let to = if act & RESET != 0 { 0 } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
+                }
+            }
+            Some(Item::ControlProfile) => {
+                let n = mouse::Profile::ALL.len();
+                let now = mouse::Profile::ALL.iter().position(|&p| p == mouse::profile()).unwrap_or(0);
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                if to != now {
+                    menu::set_profile(s, to);
+                }
+            }
+            Some(&Item::ControlBind(idx)) => {
+                if act & CONFIRM != 0 {
+                    menu::start_rebind(s, idx);
+                } else if act & RESET != 0 {
+                    menu::clear_bind(s, idx);
+                }
+            }
+            Some(Item::ControlReset) => {
+                if act & CONFIRM != 0 {
+                    menu::reset_controls_defaults(s);
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
@@ -596,7 +639,7 @@ fn view(s: &State) -> View {
                 },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
+                    let pending = !crate::vehicle::keyboard_driving_live() && on != crate::vehicle::keyboard_driving();
                     pending_any |= pending;
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
@@ -607,6 +650,43 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::ControlProfile => {
+                    let cur = mouse::profile();
+                    let values: Vec<String> = mouse::Profile::ALL.iter().map(|&p| mouse::profile_label(p).to_owned()).collect();
+                    Line::Row {
+                        label: t("controls.opt.profile.label").to_owned(),
+                        value: mouse::profile_label(cur).to_owned(),
+                        values,
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::ControlBind(idx) => {
+                    let meta = mouse::CONTROLS[idx];
+                    let listening = menu::rebinding_control(s) == Some(idx);
+                    let value = if listening {
+                        t("controls.listening_value").to_owned()
+                    } else {
+                        mouse::format_binding_display(meta.key)
+                    };
+                    Line::Row {
+                        label: mouse::control_label(&meta).to_owned(),
+                        value: value.clone(),
+                        values: vec![value],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: listening,
+                    }
+                }
+                Item::ControlReset => Line::Row {
+                    label: t("controls.opt.reset.label").to_owned(),
+                    value: t("controls.reset.confirm").to_owned(),
+                    values: vec![t("controls.reset.confirm").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -723,14 +803,53 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
-        Some(Item::KeyboardDriving) => (
-            t("controls.keyboard_driving.label").to_owned(),
-            t("controls.about.keyboard_driving").to_owned(),
-            vec![
-                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
-                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
-            ],
+        Some(Item::KeyboardDriving) => {
+            let on = mouse::keyboard_driving_wanted();
+            let live = crate::vehicle::keyboard_driving_live() || on == crate::vehicle::keyboard_driving();
+            (
+                t("controls.keyboard_driving.label").to_owned(),
+                t("controls.about.keyboard_driving").to_owned(),
+                vec![
+                    (t("menu.choice.off").to_owned(), !on),
+                    (t("menu.choice.on").to_owned(), on),
+                ],
+                vec![t(if live { "menu.effect.now" } else { "look.console.next" }).to_owned()],
+            )
+        }
+        Some(Item::ControlProfile) => {
+            let cur = mouse::profile();
+            (
+                t("controls.opt.profile.label").to_owned(),
+                t("controls.opt.profile.about").to_owned(),
+                mouse::Profile::ALL.iter().map(|&p| (mouse::profile_label(p).to_owned(), p == cur)).collect(),
+                vec![t("menu.effect.now").to_owned()],
+            )
+        }
+        Some(&Item::ControlBind(idx)) => {
+            let meta = mouse::CONTROLS[idx];
+            let listening = menu::rebinding_control(s) == Some(idx);
+            let def = if meta.default_text == "none" {
+                t("controls.unbound")
+            } else {
+                meta.default_text
+            };
+            let note = if listening {
+                t("controls.effect.listening").to_owned()
+            } else {
+                larp_core::i18n::format("controls.effect.bind", &[&def])
+            };
+            (
+                mouse::control_label(&meta).to_owned(),
+                mouse::control_about(&meta).to_owned(),
+                Vec::new(),
+                vec![note],
+            )
+        }
+        Some(Item::ControlReset) => (
+            t("controls.opt.reset.label").to_owned(),
+            t("controls.opt.reset.about").to_owned(),
             Vec::new(),
+            vec![t("menu.effect.now").to_owned()],
         ),
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
@@ -764,10 +883,18 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
+                    | "sensitivity"
+                    | "invert_y"
+                    | "wheel_invert"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
             {
-                Vec::new()
+                if matches!(o.key, "sensitivity" | "invert_y" | "wheel_invert" | "vehicle_auto_center") {
+                    vec![t("menu.effect.now").to_owned()]
+                } else {
+                    Vec::new()
+                }
             } else {
                 vec![t("look.console.next").to_owned()]
             };
@@ -1762,6 +1889,48 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+        assert!(
+            controls
+                .1
+                .iter()
+                .any(|(_, items)| items.contains(&"*binds") && items.contains(&"*controls_profile"))
+        );
+    }
+
+    #[test]
+    fn every_control_bind_has_localized_label_and_about() {
+        for required in [
+            "map",
+            "pause",
+            "confirm",
+            "cancel",
+            "melee",
+            "drive_cruise",
+            "rs_up",
+            "rs_left",
+            "rs_down",
+            "rs_right",
+            "radio_wheel",
+            "horn",
+            "headlights",
+        ] {
+            assert!(
+                mouse::CONTROLS.iter().any(|m| m.key == required),
+                "missing control in CONTROLS: {required}"
+            );
+        }
+        for m in mouse::CONTROLS {
+            let label_key = format!("controls.bind.{}.label", m.key);
+            let about_key = format!("controls.bind.{}.about", m.key);
+            assert!(
+                larp_core::i18n::lookup(&label_key).is_some(),
+                "missing i18n key: {label_key}"
+            );
+            assert!(
+                larp_core::i18n::lookup(&about_key).is_some(),
+                "missing i18n key: {about_key}"
+            );
+        }
     }
 
     fn sample(ask_reset: bool) -> View {

@@ -290,6 +290,31 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    if o.store == Store::Controls {
+        use crate::modules::gameinput::mouse;
+        match o.key {
+            "sensitivity" => {
+                let cur = mouse::look_sensitivity();
+                return o
+                    .values
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = a.0.parse::<f32>().map_or(f32::INFINITY, |v| (v - cur).abs());
+                        let db = b.0.parse::<f32>().map_or(f32::INFINITY, |v| (v - cur).abs());
+                        da.total_cmp(&db)
+                    })
+                    .map_or_else(|| default_of(o), |(idx, _)| idx);
+            }
+            "invert_y" => return usize::from(mouse::look_invert_y()),
+            "wheel_invert" => return usize::from(mouse::wheel_invert()),
+            "vehicle_auto_center" => {
+                let cur = mouse::vehicle_auto_center_mode().ini_value();
+                return o.values.iter().position(|(v, _)| *v == cur).unwrap_or_else(|| default_of(o));
+            }
+            _ => {}
+        }
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
@@ -333,6 +358,27 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
+            use crate::modules::gameinput::mouse;
+            let live_res = match o.key {
+                "sensitivity" => value.parse::<f32>().ok().map(mouse::set_sensitivity),
+                "invert_y" => Some(mouse::set_invert_y(value == "1")),
+                "wheel_invert" => Some(mouse::set_wheel_invert(value == "1")),
+                "vehicle_auto_center" => mouse::AutoCenterMode::parse(value).map(mouse::set_vehicle_auto_center_mode),
+                _ => None,
+            };
+            if let Some(res) = live_res {
+                if let Err(e) = res {
+                    println!("settings       menu: controls.ini not written ({e})");
+                }
+                let live_now = o.key != "vehicle_auto_center" || crate::vehicle::auto_center_hook_active();
+                println!(
+                    "settings       menu: {} -> {}{}",
+                    o.key,
+                    name(o.values[to].1),
+                    if live_now { "" } else { " at the next start" }
+                );
+                return;
+            }
             if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
             }

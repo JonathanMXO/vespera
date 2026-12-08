@@ -364,10 +364,16 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
+/// driving only when the vehicle hook is not live, and the vehicle camera's
+/// auto-center only without its hook.
+fn controls_need_restart(
+    c: &ControlsImport,
+    running_keyboard_driving: bool,
+    keyboard_driving_live: bool,
+    auto_center_now: AutoCenterMode,
+    hook_active: bool,
+) -> bool {
+    (!keyboard_driving_live && c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving))
         || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
 }
 
@@ -432,6 +438,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let controls_restart = controls_need_restart(
         &controls,
         crate::vehicle::keyboard_driving(),
+        crate::vehicle::keyboard_driving_live(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -947,14 +954,17 @@ mod tests {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&none, false, false, AutoCenterMode::Auto, false));
+        assert!(controls_need_restart(&drive(true), false, false, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&drive(false), true, false, AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(true), true, false, AutoCenterMode::Auto, true), "as it runs");
+        // Live when the vehicle image base is installed.
+        assert!(!controls_need_restart(&drive(true), false, true, AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(false), true, true, AutoCenterMode::Auto, true));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, false, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, false, AutoCenterMode::Auto, false));
     }
 
     #[test]

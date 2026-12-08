@@ -326,9 +326,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner panel's: compact and closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 8, row: 19, border: false }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -977,16 +977,14 @@ mod copy {
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
-    const CORNER_INSET: u32 = 16;
+    const CORNER_INSET: u32 = 12;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
-    /// are 18 pixels, a little above the system's own text. In eighths, so
-    /// that the panel's edges fall the same from one drawing to the next.
+    /// The scale the corner's panel is drawn at: compact and legible relative to
+    /// the monitor's DPI and window stretch. At 96 DPI it is 5/8 (125 % DPI -> 3/4
+    /// on 1080p), keeping the detailed F9 panel unobtrusive while staying sharp.
+    /// Quantized in eighths so edges align identically across refreshes.
     fn corner_scale(back_height: u32) -> f32 {
-        const AT_96_DPI: f32 = 0.75;
+        const AT_96_DPI: f32 = 0.625;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)

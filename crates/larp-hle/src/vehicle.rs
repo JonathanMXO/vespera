@@ -190,6 +190,24 @@ pub fn keyboard_driving() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
+/// Whether keyboard driving can be toggled live in this run (build 1.0.2.1 image mapped).
+pub fn keyboard_driving_live() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
+/// Toggles keyboard driving live (`F10 -> Controls`). Returns `true` when applied live.
+pub fn set_keyboard_driving(on: bool) -> bool {
+    if BASE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    KEYBOARD_DRIVING.store(on, Ordering::Release);
+    tracing::info!(
+        enabled = on,
+        "vehicle controls: keyboard driving toggled live"
+    );
+    true
+}
+
 /// Turns on what `controls.ini` / the environment ask for, if the image is
 /// build 1.0.2.1 (`blake3_hex`).
 ///
@@ -201,19 +219,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // Always record BASE on build 1.0.2.1 so F10 can toggle keyboard driving live
+    // even when the game started with `keyboard_driving = 0`.
     BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
-        KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
+        KEYBOARD_DRIVING.store(true, Ordering::Release);
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
