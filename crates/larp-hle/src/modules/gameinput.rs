@@ -430,15 +430,18 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`), and the
-/// instant screenshot hotkey, F12 (`larp_gpu::capture::screenshot_key`).
-/// The title is not given either key.
+/// instant screenshot shortcuts, F12 and PrintScreen.
+/// These shortcuts are consumed before guest input is dispatched.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    const F12: u8 = 0x7B;
+    use larp_gpu::capture::{SCREENSHOT_F12, SCREENSHOT_PRINT_SCREEN};
     // (Both also poll directly when the title is not polling keyboard input.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    larp_gpu::capture::screenshot_key(keys.iter().any(|k| k.virtual_key == F12));
-    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F12);
+    larp_gpu::capture::screenshot_keys(
+        keys.iter().any(|k| k.virtual_key == SCREENSHOT_F12),
+        keys.iter().any(|k| k.virtual_key == SCREENSHOT_PRINT_SCREEN),
+    );
+    keys.retain(|k| !matches!(k.virtual_key, F9 | SCREENSHOT_F12 | SCREENSHOT_PRINT_SCREEN));
     keys
 }
 

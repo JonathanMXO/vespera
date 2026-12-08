@@ -150,9 +150,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Screenshot = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Screenshot];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +174,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +243,52 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+#[derive(Default)]
+struct ScreenshotNotice {
+    until: Option<std::time::Instant>,
+}
+
+impl ScreenshotNotice {
+    fn restart(&mut self, now: std::time::Instant) {
+        self.until = Some(now + std::time::Duration::from_millis(2500));
+    }
+
+    fn active(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+}
+
+static SCREENSHOT_NOTICE: Mutex<ScreenshotNotice> = Mutex::new(ScreenshotNotice { until: None });
+
+/// Publish only after the PNG writer has closed the completed file.
+pub(crate) fn screenshot_saved(filename: &str) {
+    let label = if larp_core::i18n::language() == "es" { "Captura guardada" } else { "Screenshot saved" };
+    let text = format!("{label} (F12): {filename}");
+    let panel = Panel {
+        columns: larp_core::i18n::display_width(&text) as u16,
+        rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Text }] }],
+    };
+    // Serialize publication with expiry so an old timeout cannot hide a new confirmation.
+    let mut notice = SCREENSHOT_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    notice.restart(std::time::Instant::now());
+    put(Place::Screenshot, panel);
+}
+
+fn visible_on(place: Place, screenshot_frame: bool) -> bool {
+    if !SLOTS[place as usize].shown.load(Ordering::Acquire) {
+        return false;
+    }
+    if place != Place::Screenshot {
+        return true;
+    }
+    let notice = SCREENSHOT_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    if notice.active(std::time::Instant::now()) {
+        return !screenshot_frame;
+    }
+    take_away(place);
+    false
 }
 
 /// Whether a panel is to be drawn.
@@ -716,7 +763,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_present};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -912,7 +959,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Place, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -945,7 +992,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -970,10 +1017,21 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
+        record_present(host, list, back, format, (width, height), false)
+    }
+
+    pub(crate) fn record_present(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        screenshot_frame: bool,
+    ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| super::visible_on(place, screenshot_frame))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1006,7 +1064,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Screenshot => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1071,6 +1129,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Screenshot => (width - f.Width - inset, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1120,6 +1179,29 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn screenshot_notice_expires_and_a_new_save_renews_it() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut notice = super::ScreenshotNotice::default();
+        assert!(!notice.active(start));
+        notice.restart(start);
+        assert!(notice.active(at(2499)));
+        assert!(!notice.active(at(2500)));
+        notice.restart(at(2000));
+        assert!(notice.active(at(4499)));
+        assert!(!notice.active(at(4500)));
+    }
+
+    #[test]
+    fn screenshot_notice_is_visible_only_on_display_frames() {
+        super::screenshot_saved("kestrel-test.png");
+        assert!(!super::visible_on(super::Place::Screenshot, true));
+        assert!(super::visible_on(super::Place::Screenshot, false));
+        super::take_away(super::Place::Screenshot);
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
