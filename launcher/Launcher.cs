@@ -859,13 +859,21 @@ namespace Larp
 
         public static TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
+            return PathRow(host, label, x, y, w, OptionsPanel.LabelWidth, pick);
+        }
+
+        public static TextBox PathRow(Control host, string label, int x, int y, int w, int labelWidth, Action pick)
+        {
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
-            l.Location = new Point(x, y + 5);
+            l.AutoSize = false;
+            l.AutoEllipsis = true;
+            l.SetBounds(x, y + 4, labelWidth - 10, 22);
             FieldBox field = new FieldBox(false);
             field.Box.ReadOnly = true;
-            field.SetBounds(x + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth - 92, 28);
+            const int btnW = 92;
+            field.SetBounds(x + labelWidth, y, w - labelWidth - btnW - 8, 28);
             Button b = Theme.Button("Cambiar...", false);
-            b.SetBounds(x + w - 84, y, 84, 28);
+            b.SetBounds(x + w - btnW, y, btnW, 28);
             b.Click += delegate { pick(); };
             host.Controls.AddRange(new Control[] { l, field, b });
             return field.Box;
@@ -1138,49 +1146,61 @@ namespace Larp
         public AdvancedForm(MainForm main, Store store, Opt[] opts)
         {
             this.store = store;
-            Text = "Advanced";
+            Text = "Kestrel · Ajustes avanzados";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, top = 20;
+            // Compact two-column layout sized to fit cleanly on 1080p at 125% DPI without shrinking or clipping.
+            const int m = 24, pad = 18, leftW = 584, gap = 14, helpW = 316, w = leftW - 2 * pad, top = 76;
+            const int rowsH = 344, foldersH = 186, pathLabelW = 148;
+            Theme.Header(this, m, 20, "AJUSTES AVANZADOS", "Opciones técnicas de memoria, vídeo, entrada y rutas de Kestrel");
+
             HelpPane help = new HelpPane();
-            Section rows = new Section("Advanced");
-            OptionsPanel panel = new OptionsPanel(store, help, w, Settings.In(opts, Group.Advanced), main.Push);
-            panel.Location = new Point(pad, 38);
-            int y = panel.Bottom + (OptionsPanel.RowPitch - 28);
-            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
-            extraLabel.Location = new Point(pad, y + 5);
+            Section rows = new Section("Ajustes avanzados");
+            GlassScroll rowsScroll = new GlassScroll();
+            rowsScroll.SetBounds(pad - 4, 38, w + 8, rowsH - 52);
+            int innerW = w - 18;
+            OptionsPanel panel = new OptionsPanel(store, help, innerW, 240, Settings.In(opts, Group.Advanced), main.Push);
+            panel.Location = new Point(4, 2);
+            rowsScroll.Controls.Add(panel);
+            rows.Controls.Add(rowsScroll);
+            rows.SetBounds(m, top, leftW, rowsH);
+
+            Section folders = new Section("Carpetas y archivos");
+            cacheBox = MainForm.PathRow(folders, "Carpeta caché", pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", "Carpeta de cachés de Kestrel (shaders y pipelines compilados). Cancela para volver al valor por defecto."); });
+            dataBox = MainForm.PathRow(folders, "Carpeta datos", pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", "Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto."); });
+            streamlineBox = MainForm.PathRow(folders, "Streamline SDK", pad, 38 + 68, w, pathLabelW, PickStreamline);
+            bindingsBox = MainForm.PathRow(folders, "Controles (.ini)", pad, 38 + 102, w, pathLabelW, PickBindings);
+            folders.SetBounds(m, rows.Bottom + gap, leftW, foldersH);
+
+            help.Place(m + leftW + gap, top, helpW, rowsH);
+
+            Section extraCard = new Section("Variables extra");
             FieldBox extraField = new FieldBox(true);
             extraBox = extraField.Box;
             extraBox.ScrollBars = ScrollBars.Vertical;
             extraBox.Font = Theme.Mono;
-            extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
+            extraField.SetBounds(pad, 38, helpW - 2 * pad, foldersH - 54);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { help.Set("Further switches", "One NAME=value a line, for example REFLEX=boost (LARP_ is put in front). They override the lists. A setting given here is fixed for the run: the F10 menu cannot change it."); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
-            rows.SetBounds(m, top, leftW, y + 50 + 18);
-            Section folders = new Section("Folders");
-            cacheBox = MainForm.PathRow(folders, "Cache folder", pad, 38, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
-            dataBox = MainForm.PathRow(folders, "Data folder", pad, 38 + 34, w, delegate { PickFolder("data_dir", "The folder of the game's saves and settings (the F10 menu's too). Cancel to go back to the default."); });
-            streamlineBox = MainForm.PathRow(folders, "Streamline folder", pad, 38 + 68, w, PickStreamline);
-            bindingsBox = MainForm.PathRow(folders, "Mouse and keys", pad, 38 + 102, w, PickBindings);
-            folders.SetBounds(m, rows.Bottom + gap, leftW, 38 + 102 + 28 + 18);
-            help.Place(m + leftW + gap, top, helpW, folders.Bottom - top);
-            y = folders.Bottom + 14;
+            extraBox.Enter += delegate { help.Set("Variables extra", "Una línea CLAVE=valor (se añade LARP_ delante), por ejemplo REFLEX=boost. Tienen prioridad sobre las listas y bloquean esa opción en F10."); };
+            extraCard.Controls.Add(extraField);
+            extraCard.SetBounds(m + leftW + gap, rows.Bottom + gap, helpW, foldersH);
+
+            int y = folders.Bottom + 14;
             int x = m;
             // Each closes this window and is done by the main one, whose status line says how it went.
-            Controls.Add(Do(help, ref x, y, 150, "Precompile shaders", delegate { main.Precompile(null); },
-                "Translates the game's shaders and makes the pipelines now, in a console window with a progress bar. Uses the recorded pipelines from earlier runs."));
-            Controls.Add(Do(help, ref x, y, 104, "Shader heap", main.ShaderHeap,
-                "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile, which needs administrator rights once. Select this button to install it."));
-            Controls.Add(Do(help, ref x, y, 84, "Low-end", main.LowEnd,
-                "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."));
-            Button close = Theme.Button("Close", false);
-            close.SetBounds(m + leftW + gap + helpW - 84, y, 84, 32);
+            Controls.Add(Do(help, ref x, y, 168, "Precompilar shaders", delegate { main.Precompile(null); },
+                "Traduce shaders y compila los pipelines registrados en una ventana de consola con barra de progreso."));
+            Controls.Add(Do(help, ref x, y, 126, "Heap NVIDIA", main.ShaderHeap,
+                "GPU NVIDIA: amplía la caché de shaders del controlador a 2048 MiB (pide permisos de administrador una vez)."));
+            Controls.Add(Do(help, ref x, y, 118, "Perfil ligero", main.LowEnd,
+                "Ajuste rápido para equipos modestos: DLSS/FSR Rendimiento, texturas -1, 30 fps y sin generación de fotogramas."));
+            Button close = Theme.Button("Cerrar", true);
+            close.SetBounds(m + leftW + gap + helpW - 110, y, 110, 32);
             close.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { rows, folders, help, close });
+            Controls.AddRange(new Control[] { rows, folders, help, extraCard, close });
             ClientSize = new Size(leftW + gap + helpW + 2 * m, y + 32 + 18);
             CancelButton = close;
             ActiveControl = close;

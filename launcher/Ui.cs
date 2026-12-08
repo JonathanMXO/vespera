@@ -337,13 +337,13 @@ namespace Larp
                 int dx = (r.Width - dw) / 2;
                 int dy = Math.Min(0, (r.Height - dh) / 3);
                 g.DrawImage(art, new Rectangle(dx, dy, dw, dh));
-                // Graduated readability veil: lighter on top so the skyline/palms shine, deeper obsidian below.
+                // Light graduated veil so the neon skyline and palms shine clearly through the glass cards.
                 using (LinearGradientBrush veil = new LinearGradientBrush(r,
-                    Color.FromArgb(62, 10, 6, 18), Color.FromArgb(192, 8, 6, 12), 90f))
+                    Color.FromArgb(30, 10, 6, 18), Color.FromArgb(148, 8, 6, 12), 90f))
                     g.FillRectangle(veil, r);
-                // Subtle left-side vignette behind the title and main options.
+                // Soft left vignette for crisp text readability.
                 using (LinearGradientBrush side = new LinearGradientBrush(r,
-                    Color.FromArgb(90, 9, 7, 14), Color.FromArgb(0, 9, 7, 14), 0f))
+                    Color.FromArgb(62, 9, 7, 14), Color.FromArgb(0, 9, 7, 14), 0f))
                     g.FillRectangle(side, r);
             }
             else
@@ -358,16 +358,36 @@ namespace Larp
             g.Restore(saved);
         }
 
-        // Paints whatever lies directly behind a custom-drawn child control (the form's art or its parent's solid colour).
+        // Location of `c` in `form`'s client coordinates.
+        public static Point OffsetInForm(Control c, Form form)
+        {
+            int x = 0, y = 0;
+            Control cur = c;
+            while (cur != null && cur != form)
+            {
+                x += cur.Left;
+                y += cur.Top;
+                cur = cur.Parent;
+            }
+            return new Point(x, y);
+        }
+
+        // Translucent dark-glass fill colour used by Section cards.
+        public static Color GlassFill { get { return Color.FromArgb(152, Surface.R, Surface.G, Surface.B); } }
+
+        // Paints whatever lies directly behind a custom-drawn child control (the form's art, plus the
+        // translucent glass layer if the control lives inside a Section card) for seamless corners.
         public static void PaintBehind(Graphics g, Control c)
         {
             Form f = c.FindForm();
-            if (f != null && c.Parent == f)
-            {
-                PaintFormBackdrop(g, f, c.Location);
-                return;
-            }
-            g.Clear(Behind(c.Parent));
+            if (f == null) { g.Clear(Behind(c.Parent)); return; }
+            bool inSection = false;
+            for (Control p = c.Parent; p != null && p != f; p = p.Parent)
+                if (p is Section) { inSection = true; break; }
+            PaintFormBackdrop(g, f, OffsetInForm(c, f));
+            if (inSection)
+                using (SolidBrush b = new SolidBrush(GlassFill))
+                    g.FillRectangle(b, new Rectangle(0, 0, c.Width, c.Height));
         }
 
         // The colour behind a control: its nearest parent's that is not see-through.
@@ -701,10 +721,10 @@ namespace Larp
         {
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
-            g.Clear(behind);
+            Theme.PaintBehind(g, this);
             bool lit = Enabled && (hover || Focused || DroppedDown);
-            Color fill = !Enabled ? Theme.Mix(behind, Theme.Panel, 0.45) : hover ? Theme.Mix(Theme.Panel, Color.White, 0.05) : Theme.Panel;
-            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Theme.Border;
+            Color fill = !Enabled ? Color.FromArgb(140, Theme.Panel) : hover ? Color.FromArgb(225, Theme.Mix(Theme.Panel, Theme.AccentPurple, 0.16)) : Color.FromArgb(205, Theme.Panel);
+            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Color.FromArgb(180, Theme.Border);
             Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), fill, edge);
             int arrow = Theme.S(28);
             if (SelectedIndex >= 0)
@@ -838,9 +858,9 @@ namespace Larp
         {
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
-            g.Clear(behind);
-            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45),
-                !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Theme.Border);
+            Theme.PaintBehind(g, this);
+            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Enabled ? Color.FromArgb(200, Theme.Panel) : Color.FromArgb(135, Theme.Panel),
+                !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Color.FromArgb(180, Theme.Border));
             const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             int n = Row.Values.Length;
             for (int i = 0; i < n; i++)
@@ -895,7 +915,7 @@ namespace Larp
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Theme.Behind(Parent));
+            Theme.PaintBehind(g, this);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int mid = Height / 2, zero = Array.IndexOf(Row.Values, Row.Otherwise);
             Color lit = Enabled ? Theme.Accent : Theme.Faint;
@@ -964,12 +984,12 @@ namespace Larp
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            e.Graphics.Clear(Theme.Behind(Parent));
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Theme.Panel, Box.Focused && !Box.ReadOnly ? Theme.Accent : Theme.Border);
+            Theme.PaintBehind(e.Graphics, this);
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Color.FromArgb(215, Theme.Panel), Box.Focused && !Box.ReadOnly ? Theme.Accent : Color.FromArgb(180, Theme.Border));
         }
     }
 
-    // A card: a rounded Vice Noir surface that groups rows, with a neon title bar accent.
+    // A card: a translucent Vice Noir dark-glass surface that groups rows, with a neon title bar accent.
     class Section : Panel
     {
         readonly bool hasTitle;
@@ -990,9 +1010,15 @@ namespace Larp
             Graphics g = e.Graphics;
             Theme.PaintBehind(g, this);
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            Color glass = Color.FromArgb(208, Theme.Surface.R, Theme.Surface.G, Theme.Surface.B);
-            Color edge = Color.FromArgb(175, Theme.Border.R + 28, Theme.Border.G + 14, Theme.Border.B + 36);
-            Theme.FillRound(g, box, Theme.S(9), glass, edge);
+            Color edge = Color.FromArgb(165, 168, 72, 186);
+            Theme.FillRound(g, box, Theme.S(10), Theme.GlassFill, edge);
+            // Subtle top inner glass specular sheen.
+            int inset = Theme.S(10);
+            if (Width > 2 * inset + 4)
+            {
+                using (Pen sheen = new Pen(Color.FromArgb(52, 255, 186, 236), 1f))
+                    g.DrawLine(sheen, inset, 1, Width - inset, 1);
+            }
             if (!hasTitle) return;
             Rectangle pill = new Rectangle(Theme.S(16), Theme.S(14), Math.Max(3, Theme.S(3)), Theme.S(13));
             using (LinearGradientBrush b = new LinearGradientBrush(pill, Theme.Accent, Theme.AccentPurple, 90f))
@@ -1000,11 +1026,39 @@ namespace Larp
         }
     }
 
+    // Scrollable container painted with the parent Section's translucent dark-glass backdrop.
+    class GlassScroll : Panel
+    {
+        public GlassScroll()
+        {
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoScroll = true;
+            HandleCreated += delegate { Theme.DarkScroll(this); };
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Theme.PaintBehind(e.Graphics, this);
+        }
+
+        protected override void OnScroll(ScrollEventArgs se)
+        {
+            base.OnScroll(se);
+            Invalidate(true);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Invalidate(true);
+        }
+    }
+
     // The card that explains the setting in hand: its name and its text, which scrolls when it is long.
     class HelpPane : Section
     {
         readonly Label heading, body;
-        readonly Panel scroll = new Panel();
+        readonly GlassScroll scroll = new GlassScroll();
 
         public HelpPane() : base("Ayuda")
         {
@@ -1012,10 +1066,7 @@ namespace Larp
             heading.AutoSize = false; heading.AutoEllipsis = true;
             body = Theme.Label("", Theme.Help, Theme.Dim);
             body.Location = new Point(0, 0);
-            scroll.BackColor = Theme.Surface;
-            scroll.AutoScroll = true;
             scroll.Controls.Add(body);
-            scroll.HandleCreated += delegate { Theme.DarkScroll(scroll); };
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
@@ -1078,22 +1129,28 @@ namespace Larp
         // `changed`: after a row's new value is in the store. Every window's panel writes the game's
         // settings.ini there (a panel that did not lost its choice to the file's old value: Advanced, 1.2.x).
         public OptionsPanel(Store store, HelpPane help, int width, Opt[] list, Action changed)
+            : this(store, help, width, LabelWidth, list, changed) { }
+
+        public OptionsPanel(Store store, HelpPane help, int width, int labelWidth, Opt[] list, Action changed)
         {
             this.store = store;
             this.help = help;
             this.changed = changed;
             options = list;
-            BackColor = Theme.Surface;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
             Width = width;
             int y = 0;
             foreach (Opt o in options)
             {
                 Opt row = o;
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
-                l.Location = new Point(0, y + 5);
+                l.AutoSize = false;
+                l.AutoEllipsis = true;
+                l.SetBounds(0, y + 4, labelWidth - 10, 22);
                 Controls.Add(l);
                 Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
-                c.SetBounds(LabelWidth, y, width - LabelWidth, 28);
+                c.SetBounds(labelWidth, y, width - labelWidth, 28);
                 IPick pick = (IPick)c;
                 pick.PickedChanged += delegate { OnPick(row, pick.Picked); };
                 c.Enter += delegate { help.Set(row.Label, row.Hint); };
