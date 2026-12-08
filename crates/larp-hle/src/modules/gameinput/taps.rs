@@ -3,6 +3,18 @@
 //! precede the next title frame. Never replay taps on a later device or
 //! after a long stall; analog stick motion follows its own rules.
 use super::PadState;
+use std::cell::Cell;
+
+const LT: u16 = 1 << 14;
+const RT: u16 = 1 << 15;
+
+// A State::poll samples KB/M once, then fans that sample out to every pad
+// on the same thread. A fully pressed analog pedal is still not a digital tap.
+thread_local! { static PEDALS: Cell<u16> = const { Cell::new(0) }; }
+
+pub(super) fn set_pedals(brake: bool, gas: bool) {
+    PEDALS.set(u16::from(brake) * LT | u16::from(gas) * RT);
+}
 
 #[derive(Default)]
 pub(super) struct Taps {
@@ -22,7 +34,9 @@ impl Taps {
             self.pending = 0;
             return keys;
         }
-        let down = bits(keys);
+        let pedals = PEDALS.get();
+        self.pending &= !pedals;
+        let down = bits(keys) & !pedals;
         let rising = down & !std::mem::replace(&mut self.previous, down);
         self.pending |= rising;
         let mut check = self.pending;
@@ -37,8 +51,8 @@ impl Taps {
             }
         }
         keys.buttons |= u32::from(self.pending & 0x3fff);
-        if self.pending & (1 << 14) != 0 { keys.left_trigger = 1.0; }
-        if self.pending & (1 << 15) != 0 { keys.right_trigger = 1.0; }
+        if self.pending & LT != 0 { keys.left_trigger = 1.0; }
+        if self.pending & RT != 0 { keys.right_trigger = 1.0; }
         keys
     }
 
@@ -49,6 +63,19 @@ impl Taps {
 mod tests {
     use super::*;
     use crate::modules::gameinput::A;
+
+    #[test]
+    fn a_pedal_replaces_only_its_own_pending_digital_tap() {
+        let rest = PadState::default();
+        let mut t = Taps::default();
+        set_pedals(false, false);
+        t.poll(PadState { buttons: A, left_trigger: 1., right_trigger: 1., ..rest }, true, 0);
+        set_pedals(false, true);
+        let pedal = t.poll(PadState { right_trigger: 0.61, ..rest }, true, 8_000);
+        assert_eq!((pedal.buttons, pedal.left_trigger, pedal.right_trigger), (A, 1., 0.61));
+        set_pedals(false, false);
+        assert_eq!(t.poll(rest, true, 16_000).right_trigger, 0.);
+    }
 
     #[test]
     fn a_16ms_press_reaches_a_30fps_reader_once_on_its_own_device() {

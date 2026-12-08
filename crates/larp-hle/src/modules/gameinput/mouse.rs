@@ -523,6 +523,11 @@ struct Bindings {
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
+    cruise_vks: Vec<u8>,
+    rs_up: Vec<u8>,
+    rs_left: Vec<u8>,
+    rs_down: Vec<u8>,
+    rs_right: Vec<u8>,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
@@ -694,19 +699,49 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     }
 }
 
+struct IniLine<'a> {
+    raw: &'a str,
+    name: &'a str,
+    value: &'a str,
+    on_foot: bool,
+}
+
+impl<'a> IniLine<'a> {
+    // The on-foot section uses action names from the Default pad layout.
+    // F10 and older files address those same bindings by their historical names.
+    fn key(&self) -> &'a str {
+        const ACTIONS: &[(&str, &str)] = &[
+            ("sprint", "crouch"), ("jump", "sprint"), ("crouch", "reload"),
+            ("reload", "context_reload"), ("melee", "jump"), ("confirm", "foot_confirm"),
+        ];
+        if self.on_foot {
+            for &(action, key) in ACTIONS {
+                if self.name.eq_ignore_ascii_case(action) { return key; }
+            }
+        }
+        self.name
+    }
+}
+
+fn ini_lines(text: &str) -> impl Iterator<Item = IniLine<'_>> {
+    let mut on_foot = false;
+    text.trim_start_matches('\u{FEFF}').lines().map(move |raw| {
+        let code = raw.split([';', '#']).next().unwrap_or("").trim();
+        let (name, value) = if code.starts_with('[') {
+            on_foot = code.eq_ignore_ascii_case("[on_foot]");
+            ("", "")
+        } else {
+            code.split_once('=').unwrap_or(("", ""))
+        };
+        IniLine { raw, name: name.trim(), value: value.trim(), on_foot }
+    })
+}
+
 pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
-    for line in text.trim_start_matches('\u{FEFF}').lines() {
-        let t = line.split([';', '#']).next().unwrap_or("").trim();
-        if t.is_empty() || t.starts_with('[') {
-            continue;
-        }
-        if let Some((k, v)) = t.split_once('=') {
-            let key = k.trim().trim_start_matches('\u{FEFF}').to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if !key.is_empty() && !val.is_empty() {
-                custom.insert(key, val);
-            }
+    for line in ini_lines(text) {
+        if !line.name.is_empty() && !line.value.is_empty() {
+            custom.insert(line.key().to_ascii_lowercase(), line.value.to_owned());
         }
     }
     custom
@@ -902,10 +937,20 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["pause"], b'P', MENU);
     push_bind(&["view", "back", "select"], b'V', VIEW);
     push_bind(&["map"], b'M', MENU);
+    // The action layout puts confirm first in A prompts (including IIS).
+    let action_confirm = custom.contains_key("foot_confirm");
+    if action_confirm {
+        push_bind(&["foot_confirm"], 0x0D, A);
+    }
     push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
+    if !action_confirm {
+        push_bind(&["confirm"], 0x0D, A);
+    }
     push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
+    if custom.contains_key("context_reload") {
+        push_bind(&["context_reload"], b'R', B);
+    }
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
     push_bind(&["interact"], b'E', RIGHT);
@@ -959,6 +1004,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_down: key_list(custom, &["movedown", "move_down"], b'S'),
         move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
         move_right: key_list(custom, &["moveright", "move_right"], b'D'),
+        cruise_vks: key_list(custom, &["drive_cruise"], 0x11),
+        rs_up: key_list(custom, &["rs_up"], b'I'),
+        rs_left: key_list(custom, &["rs_left"], b'J'),
+        rs_down: key_list(custom, &["rs_down"], b'K'),
+        rs_right: key_list(custom, &["rs_right"], b'L'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
@@ -992,26 +1042,24 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out_lines: Vec<String> = Vec::new();
     let mut replaced = false;
-    for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
-        let trimmed = raw_line.trim();
-        let code = trimmed.split([';', '#']).next().unwrap_or("").trim();
-        if !code.is_empty()
-            && !code.starts_with('[')
-            && let Some((lhs, _)) = code.split_once('=')
-            && matches_target(lhs.trim())
-        {
+    let mut on_foot = false;
+    for line in ini_lines(text) {
+        on_foot = line.on_foot;
+        if matches_target(line.key()) {
             if !replaced {
-                out_lines.push(format!("{key} = {value}"));
+                let name = if on_foot { line.name } else { key };
+                out_lines.push(format!("{name} = {value}"));
                 replaced = true;
             }
             continue;
         }
-        out_lines.push(raw_line.to_owned());
+        out_lines.push(line.raw.to_owned());
     }
     if !replaced {
         if out_lines.is_empty() {
             out_lines.push("# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned());
         }
+        if on_foot { out_lines.push("[controls]".to_owned()); }
         out_lines.push(format!("{key} = {value}"));
     }
     let mut joined = out_lines.join(eol);
@@ -1179,6 +1227,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        DRIVE_TUNING.get_or_init(|| DriveTuning::from_ini(&custom, |name| std::env::var(name).ok()));
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
@@ -1704,26 +1753,17 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(["melee", "confirm", "cancel", "pause", "map", "context_reload", "foot_confirm",
+                  "drive_cruise", "rs_up", "rs_left", "rs_down", "rs_right"]);
     names
 }
 
 /// `text` without the lines that set any of `names` (comments and the rest stay).
 fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let kept: Vec<&str> = text
-        .trim_start_matches('\u{FEFF}')
-        .lines()
-        .filter(|raw_line| {
-            let code = raw_line.split([';', '#']).next().unwrap_or("").trim();
-            if code.is_empty() || code.starts_with('[') {
-                return true;
-            }
-            match code.split_once('=') {
-                Some((lhs, _)) => !names.iter().any(|n| lhs.trim().eq_ignore_ascii_case(n)),
-                None => true,
-            }
-        })
+    let kept: Vec<&str> = ini_lines(text)
+        .filter(|line| !names.iter().any(|n| line.key().eq_ignore_ascii_case(n)))
+        .map(|line| line.raw)
         .collect();
     let mut joined = kept.join(eol);
     if !joined.is_empty() {
@@ -1954,6 +1994,8 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
+    super::taps::set_pedals(false, false);
+    *DRIVE_RAMPS.lock().unwrap_or_else(|e| e.into_inner()) = DriveRamps::default();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
@@ -2541,8 +2583,8 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
-fn keyboard_right_stick(on: impl Fn(u8) -> f32) -> (f32, f32) {
-    normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'))
+fn keyboard_right_stick(cfg: &Bindings, on: impl Fn(&[u8]) -> f32) -> (f32, f32) {
+    normalize_unit_circle(on(&cfg.rs_right) - on(&cfg.rs_left), on(&cfg.rs_up) - on(&cfg.rs_down))
 }
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
@@ -2560,6 +2602,8 @@ fn eval_buttons(
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
+    let vehicle_key = |vk| cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)
+        || cfg.headlights_vks.contains(&vk) || cfg.cruise_vks.contains(&vk);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -2573,10 +2617,7 @@ fn eval_buttons(
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
-                && !(in_vehicle
-                    && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                && !(in_vehicle && vehicle_key(vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -2596,7 +2637,7 @@ fn eval_buttons(
         buttons |= A;
     }
 
-    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+    if cfg.focus_vks.iter().copied().any(|vk| !(driving && vehicle_key(vk)) && bound_vk_held(keys, mb, vk)) {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
@@ -2610,10 +2651,7 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
-            || (in_vehicle
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle && vehicle_key(vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -2627,46 +2665,97 @@ fn eval_buttons(
     buttons
 }
 
-fn apply_driving_overrides(
-    cfg: &Bindings,
-    keys: &[KeyState],
-    mb: u32,
-    radial_wheel_active: bool,
-    cinematic: bool,
-    buttons: &mut u32,
-    left_trigger: &mut f32,
-    right_trigger: &mut f32,
-    left_y: &mut f32,
-) {
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
-    // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DriveTuning {
+    pedal_ms: u32,
+    steer_ms: u32,
+    cruise_scale: f32,
+}
+
+impl DriveTuning {
+    const DEFAULT: Self = Self { pedal_ms: 400, steer_ms: 140, cruise_scale: 0.48 };
+
+    fn from_ini(entries: &HashMap<String, String>, env: impl Fn(&str) -> Option<String>) -> Self {
+        let duration = |key: &str, var: &str, default| {
+            let parse = |s: &str| s.trim().parse::<u32>().ok();
+            entries.get(key).and_then(|s| parse(s)).or_else(|| env(var).and_then(|s| parse(&s))).unwrap_or(default)
+        };
+        let scale = |s: &str| s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        Self {
+            pedal_ms: duration("drive_ramp_ms", "LARP_DRIVE_RAMP_MS", Self::DEFAULT.pedal_ms),
+            steer_ms: duration("drive_steer_ramp_ms", "LARP_DRIVE_STEER_RAMP_MS", Self::DEFAULT.steer_ms),
+            cruise_scale: entries.get("drive_cruise_scale").and_then(|s| scale(s))
+                .or_else(|| env("LARP_DRIVE_CRUISE_SCALE").and_then(|s| scale(&s)))
+                .unwrap_or(Self::DEFAULT.cruise_scale),
         }
     }
-    *left_y = on(0x10) - on(0x11);
+}
+
+static DRIVE_TUNING: OnceLock<DriveTuning> = OnceLock::new();
+
+#[derive(Default)]
+struct DriveRamps {
+    gas: Option<Instant>,
+    brake: Option<Instant>,
+    turn: Option<Instant>,
+    direction: i8,
+}
+
+static DRIVE_RAMPS: Mutex<DriveRamps> = Mutex::new(DriveRamps { gas: None, brake: None, turn: None, direction: 0 });
+
+fn held_ramp(start: &mut Option<Instant>, held: bool, now: Instant, ms: u32, floor: f32, target: f32) -> f32 {
+    if !held {
+        *start = None;
+        return 0.0;
+    }
+    let elapsed = now.saturating_duration_since(*start.get_or_insert(now));
+    let progress = if ms == 0 { 1.0 } else { (elapsed.as_secs_f32() * 1000.0 / ms as f32).min(1.0) };
+    floor + (target - floor) * progress
+}
+
+impl DriveRamps {
+    fn apply(&mut self, cfg: &Bindings, tuning: DriveTuning, keys: &[KeyState], mb: u32, now: Instant,
+             driving: bool, radial_wheel_active: bool, cinematic: bool, pad: &mut PadState) {
+        if !driving {
+            *self = Self::default();
+            super::taps::set_pedals(false, false);
+            return;
+        }
+        let held = |vks: &[u8]| any_bound_vk_held(keys, mb, vks);
+        let cruise = held(&cfg.cruise_vks);
+        let cap = if cruise { tuning.cruise_scale } else { 1.0 };
+        let gas_down = held(&cfg.move_up);
+        let brake_down = held(&cfg.move_down);
+        let gas = held_ramp(&mut self.gas, gas_down, now, tuning.pedal_ms, 0.22_f32.min(cap), cap);
+        let brake = held_ramp(&mut self.brake, brake_down, now, tuning.pedal_ms, 0.22, 1.0);
+        let direction = i8::from(held(&cfg.move_right)) - i8::from(held(&cfg.move_left));
+        if direction != self.direction {
+            self.turn = None;
+            self.direction = direction;
+        }
+        pad.left_x = f32::from(direction) * held_ramp(&mut self.turn, direction != 0, now, tuning.steer_ms, 0.0, 1.0);
+        let lean = |modifier| {
+            keys.iter().any(|key| {
+                normalize_rebind_vk(key.virtual_key) == modifier
+                    && !cfg.cruise_vks.contains(&modifier)
+                    && !cfg.cruise_vks.contains(&key.virtual_key)
+            })
+        };
+        pad.left_y = f32::from(lean(0x10)) - f32::from(lean(0x11));
+
+        // Cinematic speed prompts keep the mouse triggers. In normal driving,
+        // LMB fires RB and the dedicated trigger keys remain independent of W/S.
+        if !cinematic {
+            pad.left_trigger = f32::from(key_held(keys, cfg.left_trigger_vk));
+            pad.right_trigger = f32::from(key_held(keys, cfg.right_trigger_vk));
+            if !radial_wheel_active && mb & MB_LEFT != 0 {
+                pad.buttons |= RIGHT_SHOULDER;
+            }
+        }
+        super::taps::set_pedals(brake_down && pad.left_trigger == 0.0, gas_down && pad.right_trigger == 0.0);
+        pad.left_trigger = pad.left_trigger.max(brake);
+        pad.right_trigger = pad.right_trigger.max(gas);
+    }
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -2794,17 +2883,30 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+fn movement_pad(cfg: &Bindings, keys: &[KeyState], mb: u32, buttons: u32) -> PadState {
+    let axis = |positive, negative| {
+        f32::from(any_bound_vk_held(keys, mb, positive)) - f32::from(any_bound_vk_held(keys, mb, negative))
+    };
+    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
+    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
+    // is not itself bound to a mouse button, so rebinding a trigger frees
+    // the mouse button it used to own.
+    let bound_trigger = |vk, hard_bit| {
+        f32::from(bound_vk_held(keys, mb, vk) || (!is_mouse_vk(vk) && mb & hard_bit != 0))
+    };
+    PadState {
+        left_trigger: bound_trigger(cfg.left_trigger_vk, MB_RIGHT),
+        right_trigger: bound_trigger(cfg.right_trigger_vk, MB_LEFT),
+        left_x: axis(&cfg.move_right, &cfg.move_left),
+        left_y: axis(&cfg.move_up, &cfg.move_down),
+        buttons,
+        ..Default::default()
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -2817,14 +2919,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -2871,36 +2965,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
-    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button, so rebinding a trigger frees
-    // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
-            1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
-    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
-    if driving {
-        apply_driving_overrides(
-            &cfg,
-            keys,
-            mb,
-            wheel_open,
-            cinematic,
-            &mut buttons,
-            &mut left_trigger,
-            &mut right_trigger,
-            &mut left_y,
-        );
-    } else if flying {
+    let mut pad = movement_pad(&cfg, keys, mb, buttons);
+    DRIVE_RAMPS.lock().unwrap_or_else(|e| e.into_inner()).apply(
+        &cfg, *DRIVE_TUNING.get().unwrap_or(&DriveTuning::DEFAULT), keys, mb, Instant::now(),
+        driving, wheel_open, cinematic, &mut pad,
+    );
+    let PadState { mut left_trigger, mut right_trigger, mut left_x, mut left_y, mut buttons, .. } = pad;
+    if flying {
         apply_flight_overrides(
             &cfg,
             keys,
@@ -2981,7 +3052,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(on);
+        (rx, ry) = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3023,20 +3094,116 @@ mod tests {
 
     #[test]
     fn kestrel_controls_match_the_default_pad_layout() {
-        let ini = parse_ini_text(include_str!("../../../../../docs/kestrel/controls.ini"));
-        assert_eq!(ini["keyboard_driving"], "1");
-        let cfg = build_bindings(&ini);
-        assert_eq!(cfg.move_up, [b'W']);
-        assert_eq!(cfg.move_down, [b'S']);
-        let press = |key, driving| eval_buttons(&cfg, &[ks(key)], 0, driving, false, false);
-        assert_eq!(press(0x0d, false), A);
-        assert_eq!(press(0xa0, false), LEFT_STICK);
-        assert_eq!(press(0x20, true), A);
-        for (key, expected) in [(b'I', (0., 1.)), (b'J', (-1., 0.)), (b'K', (0., -1.)), (b'L', (1., 0.))] {
-            assert_eq!(keyboard_right_stick(|vk| u8::from(vk == key) as f32), expected);
+        let mut text = include_str!("../../../../../docs/kestrel/controls.ini").to_owned();
+        let mut ini = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut ini), Profile::Custom);
+        let names = binding_key_names();
+        for (k, v) in &ini {
+            if ["keyboard_driving", "vehicle_auto_center", "profile", "drive_ramp_ms", "drive_steer_ramp_ms",
+                "drive_cruise_scale"].contains(&k.as_str()) { continue; }
+            assert!(names.contains(&k.as_str()) && clean_binding(v).is_some(), "{k} = {v}");
         }
-        let bound = bound_keys_of(&cfg);
-        assert_eq!(bound.iter().find(|(c, _)| *c == larp_core::pad::PadControl::A).unwrap().1[0], 0x0d);
+        assert_eq!(ini["keyboard_driving"], "1");
+        assert_eq!(DriveTuning::from_ini(&ini, |_| None), DriveTuning::DEFAULT);
+        let cfg = build_bindings(&ini);
+        let press = |key, driving| eval_buttons(&cfg, &[ks(key)], 0, driving, false, false);
+        for (key, expected) in [(0x0d, A), (0x20, A), (0xa0, LEFT_STICK), (0xa2, B), (b'R', B),
+                                (b'E', X), (b'F', Y), (0x08, B), (b'V', VIEW), (b'M', MENU),
+                                (0x1b, MENU), (b'P', MENU), (b'Q', RIGHT_SHOULDER), (b'T', UP),
+                                (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT)] {
+            assert_eq!(press(key, false), expected, "key {key:#x}");
+        }
+        for (key, expected) in [(0x20, A), (b'Q', LEFT), (0xa2, 0), (b'G', LEFT_STICK), (b'H', B)] {
+            assert_eq!(press(key, true), expected);
+        }
+        for (key, expected) in [(b'I', (0., 1.)), (b'J', (-1., 0.)), (b'K', (0., -1.)), (b'L', (1., 0.))] {
+            assert_eq!(keyboard_right_stick(&cfg, |vks| f32::from(vks.contains(&key))), expected);
+        }
+        assert_eq!(keys_of(&bound_keys_of(&cfg), larp_core::pad::PadControl::A)[0], 0x0d);
+        assert_eq!(cfg.flight, build_bindings(&preset_entries(Profile::Classic)).flight);
+        assert_eq!(cfg.walk_vks, [b'Z']);
+        assert_eq!(cfg.left_trigger_vk, 0);
+    }
+
+    #[test]
+    fn action_names_survive_f10_rebind_and_profile_switch() {
+        let text = "[on_foot]\nsprint = SHIFT\njump = SPACE\ncrouch = CTRL\nmelee = E\nreload = R\n";
+        let changed = upsert_ini_key(text, "crouch", &["ls"], "V");
+        assert!(changed.contains("sprint = V"));
+        let mut changed = upsert_ini_key(&changed, "menu", &[], "ESC");
+        let mut entries = parse_ini_text(&changed);
+        assert_eq!(entries["crouch"], "V");
+        assert_eq!(entries["sprint"], "SPACE");
+        apply_profile_to(&mut changed, &mut entries, Profile::Classic);
+        assert_eq!(parse_ini_text(&changed), entries);
+        assert_eq!(build_bindings(&entries), build_bindings(&preset_entries(Profile::Classic)));
+    }
+
+    #[test]
+    fn drive_options_use_ini_then_environment_then_defaults() {
+        let vars = |key: &str| Some(match key {
+            "LARP_DRIVE_RAMP_MS" => "800", "LARP_DRIVE_STEER_RAMP_MS" => "300", "LARP_DRIVE_CRUISE_SCALE" => "0.6",
+            _ => unreachable!(),
+        }.to_string());
+        assert_eq!(DriveTuning::from_ini(&HashMap::new(), vars), DriveTuning { pedal_ms: 800, steer_ms: 300, cruise_scale: 0.6 });
+        let ini = parse_ini_text("drive_ramp_ms=0\ndrive_steer_ramp_ms=0\ndrive_cruise_scale=0.35");
+        assert_eq!(DriveTuning::from_ini(&ini, vars), DriveTuning { pedal_ms: 0, steer_ms: 0, cruise_scale: 0.35 });
+        assert_eq!(DriveTuning::from_ini(&parse_ini_text("drive_ramp_ms=-1\ndrive_cruise_scale=NaN"), |_| None), DriveTuning::DEFAULT);
+    }
+
+    #[test]
+    fn keyboard_pedals_and_steering_follow_elapsed_time_only_in_the_driver_seat() {
+        let cfg = build_bindings(&parse_ini_text(include_str!("../../../../../docs/kestrel/controls.ini")));
+        let mut ramps = DriveRamps::default();
+        let mut taps = super::super::taps::Taps::default();
+        let start = Instant::now();
+        let mut poll = |ms, vks: &[u8], mb, driving, tuning| {
+            let keys: Vec<_> = vks.iter().copied().map(ks).collect();
+            let mut pad = movement_pad(&cfg, &keys, mb, eval_buttons(&cfg, &keys, mb, driving, false, false));
+            ramps.apply(&cfg, tuning, &keys, mb, start + std::time::Duration::from_millis(ms), driving, false, false, &mut pad);
+            // As in State::poll: even when there has been no current-reading
+            // request yet, digital tap retention must not raise or hold a pedal.
+            let sampled = taps.poll(pad, true, ms * 1000);
+            if !driving { taps.read(sampled); }
+            use super::super::{READING, Reading, Value, gamepad_state, with_keys};
+            let reading = Reading {
+                vtable: &READING, refs: AtomicU32::new(1), device: std::ptr::null(), sequence: 1,
+                timestamp: ms * 1000, value: Value::Pad(with_keys(PadState::default(), &sampled)),
+            };
+            let mut result = PadState::default();
+            assert!(gamepad_state(&reading, &mut result));
+            result
+        };
+        let t = DriveTuning::DEFAULT;
+        for (ms, expected) in [(0, 0.22), (200, 0.61), (400, 1.0)] {
+            let pad = poll(ms, b"WS", 0, true, t);
+            assert!((pad.left_trigger - expected).abs() < 0.0001 && (pad.right_trigger - expected).abs() < 0.0001);
+        }
+        let released = poll(401, b"", 0, true, t);
+        assert_eq!((released.left_trigger, released.right_trigger), (0.0, 0.0));
+        let cruise = &[b'W', 0xa2];
+        assert_eq!(poll(405, cruise, 0, true, t).right_trigger, 0.22);
+        let capped = poll(805, cruise, 0, true, t);
+        assert_eq!((capped.right_trigger, capped.left_y, capped.buttons), (0.48, 0.0, 0));
+        assert_eq!(poll(806, b"D", 0, true, t).left_x, 0.0);
+        assert_eq!(poll(876, b"D", 0, true, t).left_x, 0.5);
+        assert_eq!(poll(946, b"D", 0, true, t).left_x, 1.0);
+        assert_eq!(poll(947, b"A", 0, true, t).left_x, 0.0);
+        assert_eq!(poll(1087, b"A", 0, true, t).left_x, -1.0);
+        assert_eq!(poll(1088, b"", 0, true, t).left_x, 0.0);
+        let instant = DriveTuning { pedal_ms: 0, steer_ms: 0, ..t };
+        let full = poll(1100, b"WSD", 0, true, instant);
+        assert_eq!((full.left_trigger, full.right_trigger, full.left_x), (1.0, 1.0, 1.0));
+        let released = poll(1108, b"", 0, true, instant);
+        assert_eq!((released.left_trigger, released.right_trigger), (0.0, 0.0));
+        for (mb, lt, rt) in [(0, 0., 0.), (MB_LEFT, 0., 1.), (MB_RIGHT, 1., 0.)] {
+            let foot = poll(1200, b"WA", mb, false, t);
+            assert_eq!((foot.left_x, foot.left_y, foot.left_trigger, foot.right_trigger), (-1., 1., lt, rt));
+        }
+        assert_eq!(poll(1300, b"W", 0, true, t).right_trigger, 0.22);
+        let above_half = poll(1500, b"W", 0, true, t);
+        assert!((above_half.right_trigger - 0.61).abs() < 0.0001);
+        assert_eq!(poll(1508, b"", 0, true, t).right_trigger, 0.0);
     }
 
     #[test]
@@ -3456,6 +3623,11 @@ mod tests {
             move_down: vec![b'S'],
             move_left: vec![b'A'],
             move_right: vec![b'D'],
+            cruise_vks: vec![0x11],
+            rs_up: vec![b'I'],
+            rs_left: vec![b'J'],
+            rs_down: vec![b'K'],
+            rs_right: vec![b'L'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
@@ -3495,7 +3667,7 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
+        // The mouse still drives the right stick, so its prompt keeps the stick icon.
         assert!(keys_of(&bound, C::RightStickUp).is_empty());
     }
 
@@ -3621,37 +3793,29 @@ mod tests {
     #[test]
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
-        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-        assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
-        assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
-
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-        assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
-
-        let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
-        assert_eq!(
-            wheel_buttons & RIGHT_SHOULDER,
-            0,
-            "LMB must not press RB while the radial wheel is open"
-        );
-
-        // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
-        let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
-        assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+        let sample = |mb, wheel, cinematic| {
+            let mut pad = PadState { left_trigger: f32::from(mb & MB_RIGHT != 0),
+                                     right_trigger: f32::from(mb & MB_LEFT != 0), ..Default::default() };
+            DriveRamps::default().apply(&cfg, DriveTuning::DEFAULT, &[], mb, Instant::now(),
+                                        true, wheel, cinematic, &mut pad);
+            pad
+        };
+        let brake = sample(MB_RIGHT, false, false);
+        assert_eq!((brake.buttons & LEFT_SHOULDER, brake.left_trigger), (0, 0.0));
+        assert_ne!(sample(MB_LEFT, false, false).buttons & RIGHT_SHOULDER, 0);
+        assert_eq!(sample(MB_LEFT, true, false).buttons & RIGHT_SHOULDER, 0);
+        let cin = sample(MB_LEFT | MB_RIGHT, false, true);
+        assert_eq!((cin.buttons, cin.left_trigger, cin.right_trigger), (0, 1.0, 1.0));
     }
 
     #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
-        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-        assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
-        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+        let mut pad = PadState { buttons: eval_buttons(&cfg, &keys, 0, true, false, false), ..Default::default() };
+        DriveRamps::default().apply(&cfg, DriveTuning::DEFAULT, &keys, 0, Instant::now(), true, false, false, &mut pad);
+        assert_eq!((pad.left_trigger, pad.right_trigger, pad.left_y), (0.0, 0.22, 1.0));
+        assert_eq!(pad.buttons & A, 0, "Shift lean should suppress on-foot A binding");
     }
 
     #[test]
