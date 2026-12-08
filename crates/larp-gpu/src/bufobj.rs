@@ -157,6 +157,10 @@ pub(crate) struct Object {
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
+    /// Its copy in the card's memory went idle under the card's pressure
+    /// and was let go (`crate::shadow::let_go_idle_objects`): the object is
+    /// cold, and its next copy may be made in the PC's memory.
+    cold: AtomicBool,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
     chain: [u64; crate::writers::DEPTH],
@@ -192,6 +196,7 @@ impl Object {
             by_api,
             borrowed,
             used: AtomicBool::new(false),
+            cold: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
@@ -264,6 +269,16 @@ impl Object {
     /// Its copy is made: the first use.
     pub(crate) fn first_use(&self) {
         self.used.store(true, Relaxed);
+    }
+
+    /// Its copy went idle and was let go: it is cold from now on.
+    pub(crate) fn copy_let_go(&self) {
+        self.cold.store(true, Relaxed);
+    }
+
+    /// Whether its copy was ever let go idle ([`Object::copy_let_go`]).
+    pub(crate) fn cold(&self) -> bool {
+        self.cold.load(Relaxed)
     }
 }
 

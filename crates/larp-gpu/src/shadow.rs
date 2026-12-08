@@ -128,6 +128,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of an uploaded copy: `buffer` is in the PC's memory, made there as
+    /// its object is cold and the card pressed (`crate::cardmem::cold_copies_to_pc`).
+    in_pc: bool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1465,8 +1468,7 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// For the buffer objects' lines: [`UPLOADED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+/// For the buffer objects' lines and the memory line: [`UPLOADED_LIVE`].
 pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1639,6 +1641,118 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Buffer objects' copies let go idle under the card's pressure
+/// ([`let_go_idle_objects`]) since the start, and their bytes; and copies
+/// of cold objects made in the PC's memory, and their bytes.
+static OBJECTS_LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OBJECTS_IN_PC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most buffer objects' copies [`let_go_idle_objects`] lets go at one
+/// sweep (once a second), and their bytes: the next use of each makes it
+/// again and uploads its object whole, which is spread out so.
+const OBJECTS_LET_GO_MOST: usize = 512;
+const OBJECTS_LET_GO_MOST_BYTES: u64 = 96 << 20;
+
+/// Of `idle` copies (when each was last asked for, a key, its bytes), the
+/// keys of those that go at one sweep: the longest idle first, up to
+/// `most` copies and `most_bytes` bytes.
+fn pick_idle<K: Copy>(mut idle: Vec<(u64, K, u64)>, most: usize, most_bytes: u64) -> Vec<K> {
+    idle.sort_by_key(|&(used, _, _)| used & 0xffff_ffff);
+    let mut bytes = 0u64;
+    let mut out = Vec::new();
+    for (_, key, len) in idle {
+        if out.len() >= most || bytes.saturating_add(len) > most_bytes {
+            break;
+        }
+        bytes += len;
+        out.push(key);
+    }
+    out
+}
+
+/// Lets go of the copies of buffer objects (`crate::bufobj`, in their
+/// class) that the card's memory is pressed for (`crate::cardmem`
+/// `copies_pressure`: by default from nine tenths of the target on a card
+/// of 6.5 GiB or less, past the target on any; `LARP_COPIES_EVICT=0` never)
+/// and nothing named for a while (`crate::cardmem::copies_idle_limit`).
+/// Each was made in the card's memory at its object's first use and stood
+/// until the title released the object (Test #6: 712 MB of copies in the
+/// card's memory at the 3 fps wall, 6,173 alive). A copy goes when
+/// - only the table holds it: no list not yet reset reads it, no upload
+///   waiting for it, no numbering of `crate::memory`;
+/// - only the copy holds its host buffer: no descriptor slot views it;
+/// - nothing asked for it for the idle time (asks and kept answers used
+///   again note it, [`Shadow::used_again`]);
+///
+/// all checked again under the table's write lock. Its object's bytes are
+/// title memory's still (the GPU never writes a copy in the class): the
+/// next use makes a copy again and uploads them whole ahead of the next
+/// submission, as at a first use, in the PC's memory while the card is
+/// pressed (the object is cold now, [`Shadow::uploaded_copy`]). A copy made
+/// in the PC's memory goes once the pressure has, to come back to the
+/// card's. Its buffer goes when the submissions running have finished
+/// (`crate::host::retire`). Called once a second by the host's sweep.
+pub(crate) fn let_go_idle_objects() {
+    let pressure = crate::cardmem::copies_pressure();
+    let picked: Vec<((u64, usize), usize)> = {
+        let map = buffers();
+        let idle: Vec<(u64, ((u64, usize), usize), u64)> = map
+            .iter()
+            .filter_map(|(key, e)| {
+                let s = e.shadow.as_ref()?;
+                if s.uploaded.is_none() || !e.object.as_ref().is_some_and(|o| o.in_class()) {
+                    return None;
+                }
+                let (ms, frames) = crate::cardmem::copies_idle_limit(pressure, s.in_pc)?;
+                let used = s.used.load(Ordering::Relaxed);
+                (Arc::strong_count(s) == 1
+                    && crate::host::long_ago(used, ms, frames)
+                    && crate::host::references(&s.buffer) == 1)
+                    .then(|| (used, (*key, Arc::as_ptr(s) as usize), s.len.next_multiple_of(1 << 16)))
+            })
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        pick_idle(idle, OBJECTS_LET_GO_MOST, OBJECTS_LET_GO_MOST_BYTES)
+    };
+    let mut gone = Vec::with_capacity(picked.len());
+    {
+        let mut map = buffers_mut();
+        for (key, copy) in picked {
+            let Some(entry) = map.get_mut(&key) else { continue };
+            let still = entry.object.as_ref().is_some_and(|o| o.in_class())
+                && entry.shadow.as_ref().is_some_and(|s| {
+                    Arc::as_ptr(s) as usize == copy
+                        && Arc::strong_count(s) == 1
+                        && crate::host::references(&s.buffer) == 1
+                });
+            if !still {
+                continue;
+            }
+            let Some(shadow) = entry.shadow.take() else { continue };
+            if let Some(object) = &entry.object {
+                object.copy_let_go();
+            }
+            crate::descriptor::stage::changed(key.0, entry.end);
+            gone.push(shadow);
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let bytes: u64 = gone.iter().map(|s| s.len.next_multiple_of(1 << 16)).sum();
+    OBJECTS_LET_GO[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    OBJECTS_LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    let went = gone.len();
+    crate::host::trail(|| {
+        format!("sweep: {went} buffer objects' copies let go idle under the card's pressure ({} KiB)", bytes >> 10)
+    });
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those
@@ -1712,6 +1826,17 @@ pub(crate) fn memory_line() {
         windows[5] >> 20,
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    let uploaded = uploaded_copies();
+    tracing::info!(
+        "  buffer objects' copies {} alive {} MB; let go idle under the card's pressure so far {} ({} MB); made in \
+         the PC's memory as cold so far {} ({} MB)",
+        uploaded[0],
+        uploaded[1] >> 20,
+        OBJECTS_LET_GO[0].load(Ordering::Relaxed),
+        OBJECTS_LET_GO[1].load(Ordering::Relaxed) >> 20,
+        OBJECTS_IN_PC[0].load(Ordering::Relaxed),
+        OBJECTS_IN_PC[1].load(Ordering::Relaxed) >> 20,
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
@@ -1806,7 +1931,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.uploaded.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -1977,6 +2102,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            in_pc: false,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2201,17 +2327,37 @@ impl Shadow {
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// apart from the copies of memory the GPU owns. An object whose copy
+    /// went idle before ([`let_go_idle_objects`]) is cold: with the card's
+    /// use at nine tenths of the target or more its copy is a buffer of the
+    /// PC's memory instead (`crate::cardmem::cold_copies_to_pc`; the GPU
+    /// reads it over the bus, and copies into it as into the card's), which
+    /// goes once the pressure has (`crate::cardmem::copies_idle_limit`).
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let in_pc = object.cold() && crate::cardmem::cold_copies_to_pc();
+        let buffer = match in_pc.then(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)).flatten() {
+            Some((buffer, _)) => {
+                OBJECTS_IN_PC[0].fetch_add(1, Ordering::Relaxed);
+                OBJECTS_IN_PC[1].fetch_add(size, Ordering::Relaxed);
+                Some(buffer)
+            }
+            None => None,
+        };
+        let in_pc = buffer.is_some();
+        let buffer = match buffer {
+            Some(buffer) => buffer,
+            None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.in_pc = in_pc;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4499,8 +4645,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     });
                 }
                 match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    // A buffer object in its class: its copy as made, its
+                    // use noted ([`let_go_idle_objects`]).
+                    Some(object) if object.in_class() => {
+                        crate::host::note_used(&shadow.used);
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -5096,6 +5246,33 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_object_tests {
+    use super::pick_idle;
+
+    const MB: u64 = 1 << 20;
+
+    /// A moment as `crate::host::moment` makes it: frames high, tenths low.
+    fn at(frame: u64, tenths: u64) -> u64 {
+        frame << 32 | tenths
+    }
+
+    #[test]
+    fn the_longest_idle_go_first() {
+        let idle = vec![(at(900, 50), 'b', MB), (at(100, 10), 'a', MB), (at(950, 90), 'c', MB)];
+        assert_eq!(pick_idle(idle, 8, 64 * MB), vec!['a', 'b', 'c']);
+    }
+
+    #[test]
+    fn a_sweep_lets_go_a_bounded_count_and_bytes() {
+        let idle: Vec<(u64, usize, u64)> = (0..10).map(|i| (at(i, i), i as usize, 30 * MB)).collect();
+        assert_eq!(pick_idle(idle.clone(), 8, 96 * MB), vec![0, 1, 2]);
+        assert_eq!(pick_idle(idle.clone(), 2, 1 << 40), vec![0, 1]);
+        assert!(pick_idle(idle, 8, 29 * MB).is_empty());
+        assert!(pick_idle(Vec::<(u64, u8, u64)>::new(), 8, 96 * MB).is_empty());
     }
 }
 
