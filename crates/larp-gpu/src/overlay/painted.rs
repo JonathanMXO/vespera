@@ -106,6 +106,9 @@ impl Recorder {
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
         let (_, height) = output();
+        let vram = crate::host::host()
+            .and_then(|h| h.video_memory_groups())
+            .map(|g| (g[0][1], g[0][0]));
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
@@ -119,6 +122,7 @@ impl Recorder {
             } else {
                 title
             },
+            vram,
             counted: lows.is_some(),
 
             height,
@@ -269,6 +273,7 @@ mod tests {
                 low1_fps: 56.0,
                 generation: (2, false),
                 screen_fps: 120.0,
+                vram: Some((5 << 30, 5 << 30)),
                 counted: true,
                 height: h,
             };

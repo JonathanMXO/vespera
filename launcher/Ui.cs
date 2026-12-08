@@ -222,17 +222,18 @@ namespace Larp
     // helpers the custom-drawn controls below share. Sizes given to S() are pixels of a 96-DPI screen.
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(16, 17, 21);        // the windows
-        public static readonly Color Surface = Color.FromArgb(25, 27, 33);     // the cards on them
-        public static readonly Color Panel = Color.FromArgb(35, 38, 46);       // fields and lists
-        public static readonly Color Raised = Color.FromArgb(47, 51, 62);      // secondary buttons
-        public static readonly Color Border = Color.FromArgb(52, 56, 68);
-        public static readonly Color BorderHot = Color.FromArgb(98, 104, 120);
-        public static readonly Color Text = Color.FromArgb(236, 238, 242);
-        public static readonly Color Dim = Color.FromArgb(162, 168, 182);
-        public static readonly Color Faint = Color.FromArgb(112, 118, 134);
-        public static readonly Color Accent = Color.FromArgb(244, 138, 46);
-        public static readonly Color OnAccent = Color.FromArgb(28, 17, 6);     // text on the accent
+        // Kestrel Vice Night palette (matches the in-game F10 menu and F9 overlay).
+        public static readonly Color Back = Color.FromArgb(11, 16, 28);        // midnight navy window
+        public static readonly Color Surface = Color.FromArgb(18, 27, 46);     // deep slate cards
+        public static readonly Color Panel = Color.FromArgb(26, 38, 62);       // fields and lists
+        public static readonly Color Raised = Color.FromArgb(34, 49, 76);      // secondary buttons
+        public static readonly Color Border = Color.FromArgb(46, 66, 98);
+        public static readonly Color BorderHot = Color.FromArgb(56, 214, 200);
+        public static readonly Color Text = Color.FromArgb(240, 246, 252);
+        public static readonly Color Dim = Color.FromArgb(156, 176, 202);
+        public static readonly Color Faint = Color.FromArgb(106, 126, 154);
+        public static readonly Color Accent = Color.FromArgb(56, 214, 200);    // Kestrel electric cyan
+        public static readonly Color OnAccent = Color.FromArgb(8, 22, 34);     // high-contrast ink on accent
 
         static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);

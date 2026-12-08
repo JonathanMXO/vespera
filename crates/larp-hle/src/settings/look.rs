@@ -47,6 +47,8 @@ pub(super) enum Item {
     See,
     /// The size of the new look's text.
     Text,
+    /// The colour theme of the new look (Kestrel, Obsidian, Plum).
+    Theme,
     /// NVIDIA's shader heap.
     Heap,
     /// One of `super::extra::STARTS`.
@@ -87,7 +89,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*theme", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -179,6 +181,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*text" {
                                 return vec![Item::Text];
                             }
+                            if k == "*theme" {
+                                return vec![Item::Theme];
+                            }
                             if k == "*heap" {
                                 return vec![Item::Heap];
                             }
@@ -258,6 +263,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+        Item::Theme => Some((THEMES.len(), THEMES.iter().position(|t| t.0 == theme_choice(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
@@ -288,6 +294,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
+        Item::Theme => menu::set_value(s, "theme", (to != 0).then_some(THEMES[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -404,6 +411,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let n = TEXTS.len();
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
+            }
+            Some(Item::Theme) => {
+                let now = THEMES.iter().position(|t| t.0 == theme_choice(s).0).unwrap_or(0);
+                let n = THEMES.len();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_value(s, "theme", (to != 0).then_some(THEMES[to].0));
             }
             Some(Item::Heap) => {
                 if act & RESET == 0 {
@@ -537,6 +550,7 @@ struct View {
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
+    palette: Palette,
     words: Words,
 }
 
@@ -558,6 +572,18 @@ fn upper(text: &str, chinese: bool) -> String {
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
+
+/// Visual themes for the modern F10 menu (applied live, kept in `menu_style.ini`).
+const THEMES: [(&str, &str, Palette); 3] = [
+    ("kestrel", "look.theme.kestrel", PALETTE_KESTREL),
+    ("obsidian", "look.theme.obsidian", PALETTE_OBSIDIAN),
+    ("plum", "look.theme.plum", PALETTE_PLUM),
+];
+
+fn theme_choice(s: &State) -> (&'static str, &'static str, Palette) {
+    let kept = menu::value(s, "theme");
+    THEMES.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(THEMES[0])
+}
 
 fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     let kept = menu::value(s, "text");
@@ -691,6 +717,14 @@ fn view(s: &State) -> View {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
                     values: TEXTS.iter().map(|x| t(x.1).to_owned()).collect(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Theme => Line::Row {
+                    label: t("look.theme.label").to_owned(),
+                    value: t(theme_choice(s).1).to_owned(),
+                    values: THEMES.iter().map(|x| t(x.1).to_owned()).collect(),
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -857,6 +891,12 @@ fn view(s: &State) -> View {
             TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
+        Some(Item::Theme) => (
+            t("look.theme.label").to_owned(),
+            t("look.theme.about").to_owned(),
+            THEMES.iter().map(|x| (t(x.1).to_owned(), x.0 == theme_choice(s).0)).collect(),
+            vec![t("menu.effect.now").to_owned()],
+        ),
         Some(Item::Heap) => {
             let read = super::extra::heap();
             let mut notes = vec![t("look.heap.admin").to_owned()];
@@ -1003,6 +1043,7 @@ fn view(s: &State) -> View {
         ask_reset: s.menu.look.ask_reset,
         see: menu::see(s),
         text: text_size(s).2,
+        palette: theme_choice(s).2,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -1106,16 +1147,76 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+#[derive(Clone, Copy)]
+struct Palette {
+    bg_tl: Rgb,
+    bg_bl: Rgb,
+    bg_tr: Rgb,
+    bg_br: Rgb,
+    sel_l: Rgb,
+    sel_r: Rgb,
+    ink: Rgb,
+    accent: Rgb,
+    accent_alt: Rgb,
+    dim: Rgb,
+    switch_off: Rgb,
+    switch_off_picked: Rgb,
+    modal: Rgb,
+}
+
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const IVORY: Rgb = (0xF6, 0xFB, 0xFF);
+
+/// Signature Kestrel Vice Night theme: deep midnight-navy to twilight indigo with electric cyan & coral accents.
+const PALETTE_KESTREL: Palette = Palette {
+    bg_tl: (0x0E, 0x17, 0x2A),
+    bg_bl: (0x0A, 0x10, 0x20),
+    bg_tr: (0x1B, 0x33, 0x52),
+    bg_br: (0x20, 0x19, 0x3A),
+    sel_l: (0xF2, 0xFB, 0xFF),
+    sel_r: (0x8F, 0xE4, 0xEA),
+    ink: (0x08, 0x14, 0x24),
+    accent: (0x38, 0xE8, 0xD8),
+    accent_alt: (0xFF, 0x6B, 0x8A),
+    dim: (0x8F, 0xA4, 0xBE),
+    switch_off: (0x4A, 0x5E, 0x78),
+    switch_off_picked: (0x76, 0x92, 0xAC),
+    modal: (0x12, 0x20, 0x38),
+};
+
+/// Minimalist dark graphite / ice-blue theme.
+const PALETTE_OBSIDIAN: Palette = Palette {
+    bg_tl: (0x14, 0x17, 0x1E),
+    bg_bl: (0x0C, 0x0E, 0x13),
+    bg_tr: (0x22, 0x27, 0x33),
+    bg_br: (0x16, 0x19, 0x22),
+    sel_l: (0xF4, 0xF6, 0xFA),
+    sel_r: (0xB4, 0xCC, 0xE8),
+    ink: (0x0E, 0x12, 0x18),
+    accent: (0x6C, 0xB4, 0xFF),
+    accent_alt: (0x9C, 0xD2, 0xFF),
+    dim: (0x98, 0xA2, 0xB3),
+    switch_off: (0x52, 0x5A, 0x68),
+    switch_off_picked: (0x80, 0x8C, 0x9E),
+    modal: (0x1A, 0x1E, 0x28),
+};
+
+/// Original plum / pink theme preserved as a live option.
+const PALETTE_PLUM: Palette = Palette {
+    bg_tl: (0x5A, 0x2E, 0x63),
+    bg_bl: (0x45, 0x24, 0x56),
+    bg_tr: (0x92, 0x4D, 0x8A),
+    bg_br: (0x5B, 0x25, 0x65),
+    sel_l: (0xFB, 0xF3, 0xED),
+    sel_r: (0xD5, 0xA2, 0xD4),
+    ink: (0x24, 0x00, 0x38),
+    accent: (0xFD, 0x74, 0xAF),
+    accent_alt: (0xFD, 0x74, 0xAF),
+    dim: (0xB8, 0x9C, 0xC0),
+    switch_off: (0x8F, 0x7B, 0x96),
+    switch_off_picked: (0xB9, 0xA6, 0xBE),
+    modal: (0x72, 0x3A, 0x60),
+};
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1490,6 +1591,7 @@ impl Geo {
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
+    pal: Palette,
     control: Control,
     value: &str,
     values: &[String],
@@ -1501,13 +1603,13 @@ fn draw_control(
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
+    let ink = if picked { pal.ink } else if dim { pal.dim } else { WHITE };
     let chevron_h = geo.s(17.0);
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let track = if on { pal.accent } else if picked { pal.switch_off_picked } else { pal.switch_off };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
@@ -1585,14 +1687,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    let pal = v.palette;
+    // The background gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(pal.bg_tl, pal.bg_bl, t), mix_rgb(pal.bg_tr, pal.bg_br, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1600,6 +1703,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
+    // Signature top accent ribbon across the viewport.
+    c.gradient(0.0, 0.0, w as f32, geo.s(3.0).max(2.0), pal.accent, pal.accent_alt);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1656,7 +1761,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
         let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { pal.ink } else { WHITE });
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1692,7 +1797,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
         c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        c.text(kx - kw / 2.0, tmid, kname, kf, pal.ink);
     }
 
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
@@ -1743,19 +1848,19 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let ink = if picked { pal.ink } else if *dim { pal.dim } else { WHITE };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), pal.sel_l, pal.sel_r);
                 } else {
                     c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), pal.accent_alt);
                 }
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                draw_control(&mut c, geo, pal, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
     }
@@ -1766,7 +1871,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let rest = format!("  /  {}", counter.1);
         c.text(geo.x(lx0), cy, &here, cf, WHITE);
         let hw = c.width(&here, cf);
-        c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        c.text(geo.x(lx0) + hw, cy, &rest, cf, pal.dim);
     }
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
@@ -1783,7 +1888,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    c.gradient(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + geo.s(2.0).max(line_t), pal.accent, pal.accent_alt);
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
@@ -1800,7 +1905,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), pal.accent, 0.95, true);
             }
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
             hy += 38.0;
@@ -1811,7 +1916,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         for note in &v.notes {
             // A line after a tab: plain help under the pink warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, pal.accent, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
                     if hy > 990.0 {
                         break;
@@ -1836,12 +1941,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, pal.accent);
     }
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, pal.modal, 1.0, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1849,7 +1954,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), pal.accent, mix_rgb(pal.accent_alt, pal.modal, 0.6));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
@@ -1959,6 +2064,7 @@ mod tests {
             ask_reset,
             see: 20,
             text: 1.0,
+            palette: PALETTE_KESTREL,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),

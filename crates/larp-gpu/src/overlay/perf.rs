@@ -530,16 +530,22 @@ mod sampler {
                     Tone::Value,
                 ));
             }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            // Process resident physical RAM (WorkingSetSize): intuitive and fast
+            // (one GetProcessMemoryInfo call 4x/s, matching what Task Manager shows
+            // for physical RAM instead of virtual Commit).
+            let ram_bytes = {
+                use windows_sys::Win32::System::ProcessStatus::{
+                    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+                };
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+                pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                let ok = unsafe {
+                    K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0
+                };
+                if ok { pmc.WorkingSetSize as u64 } else { crate::host::private_bytes() }
+            };
+            rows.push(line("RAM", format!("{:.1} GB", gb(ram_bytes)), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());

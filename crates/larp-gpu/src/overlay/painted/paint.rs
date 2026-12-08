@@ -12,12 +12,16 @@ pub(super) struct Snapshot {
     pub(super) generation: (u32, bool),
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
+    /// Dedicated GPU VRAM `(used_bytes, budget_bytes)` when known.
+    pub(super) vram: Option<(u64, u64)>,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+// Kestrel Vice Night palette (sRGB 0..255).
+pub(super) const O_WHITE: [u8; 3] = [245, 250, 255];
+pub(super) const O_LABEL: [u8; 3] = [152, 182, 212];
+pub(super) const O_CYAN: [u8; 3] = [56, 232, 216];
+pub(super) const O_AMBER: [u8; 3] = [255, 198, 92];
+pub(super) const O_CORAL: [u8; 3] = [255, 107, 138];

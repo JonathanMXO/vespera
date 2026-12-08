@@ -3,7 +3,7 @@
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
+use super::paint::{O_AMBER, O_CORAL, O_CYAN, O_LABEL, O_WHITE, Snapshot};
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -15,7 +15,7 @@ pub(super) fn scale(height: u32) -> f32 {
 }
 
 /// The small panel: one line in the medium panel's style, the frame rate (and with frame
-/// generation the rate shown), then unless hidden the frame time and the 1 % low.
+/// generation the rate shown), then unless hidden the frame time, 1 % low and compact VRAM.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
@@ -33,6 +33,22 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push(("1%".into(), 400, O_LABEL));
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
+        if let Some((used, budget)) = s.vram
+            && budget > 0
+        {
+            let gb = used as f64 / f64::from(1u32 << 30);
+            let ratio = used as f64 / budget as f64;
+            let colour = if ratio > 1.04 {
+                O_CORAL
+            } else if ratio > 0.94 {
+                O_AMBER
+            } else {
+                O_CYAN
+            };
+            parts.push(("VRAM".into(), 400, O_LABEL));
+            parts.push((format!("{gb:.1}"), 600, colour));
+            parts.push(("GB".into(), 400, O_LABEL));
+        }
     }
     let size = 18.0;
     let pad = 14.0;
@@ -42,10 +58,11 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         .map(|(i, p)| {
             if i == 0 {
                 0.0
+            } else if p.1 == 400 && matches!(p.0.as_str(), "FG" | "1%" | "VRAM") {
+                14.0
             } else if p.1 == 600
                 && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
+                && !matches!(parts[i - 1].0.as_str(), "FG" | "1%" | "VRAM")
             {
                 14.0
             } else {

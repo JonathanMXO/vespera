@@ -251,8 +251,10 @@ struct ScreenshotNotice {
 }
 
 impl ScreenshotNotice {
+    const TTL_MS: u64 = 1200;
+
     fn restart(&mut self, now: std::time::Instant) {
-        self.until = Some(now + std::time::Duration::from_millis(2500));
+        self.until = Some(now + std::time::Duration::from_millis(Self::TTL_MS));
     }
 
     fn active(&self, now: std::time::Instant) -> bool {
@@ -264,11 +266,11 @@ static SCREENSHOT_NOTICE: Mutex<ScreenshotNotice> = Mutex::new(ScreenshotNotice 
 
 /// Publish only after the PNG writer has closed the completed file.
 pub(crate) fn screenshot_saved(filename: &str) {
-    let label = if larp_core::i18n::language() == "es" { "Captura guardada" } else { "Screenshot saved" };
-    let text = format!("{label} (F12): {filename}");
+    let label = if larp_core::i18n::language() == "es" { "[F12] Captura" } else { "[F12] Saved" };
+    let text = format!("{label} · {filename}");
     let panel = Panel {
         columns: larp_core::i18n::display_width(&text) as u16,
-        rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Text }] }],
+        rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Value }] }],
     };
     // Serialize publication with expiry so an old timeout cannot hide a new confirmation.
     let mut notice = SCREENSHOT_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
@@ -337,22 +339,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [13, 19, 32];
+const BORDER: [u8; 3] = [56, 178, 176];
+const TITLE_BAND: [u8; 3] = [20, 30, 48];
+const SELECTED_BAND: [u8; 3] = [30, 56, 86];
+const RULE: [u8; 3] = [44, 62, 88];
+const MARK: [u8; 3] = [242, 248, 255];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [242, 248, 255],
+        Tone::Text => [216, 226, 238],
+        Tone::Dim => [136, 152, 174],
+        Tone::Value => [96, 228, 220],
+        Tone::Fixed => [255, 186, 98],
+        Tone::Now => [118, 224, 168],
+        Tone::Later => [255, 134, 158],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -1186,11 +1188,11 @@ mod tests {
         let mut notice = super::ScreenshotNotice::default();
         assert!(!notice.active(start));
         notice.restart(start);
-        assert!(notice.active(at(2499)));
-        assert!(!notice.active(at(2500)));
-        notice.restart(at(2000));
-        assert!(notice.active(at(4499)));
-        assert!(!notice.active(at(4500)));
+        assert!(notice.active(at(1199)));
+        assert!(!notice.active(at(1200)));
+        notice.restart(at(1000));
+        assert!(notice.active(at(2199)));
+        assert!(!notice.active(at(2200)));
     }
 
     #[test]
