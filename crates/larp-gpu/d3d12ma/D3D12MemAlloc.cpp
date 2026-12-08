@@ -5847,6 +5847,8 @@ public:
     void SetSpareBlocks(size_t count);
     // larp: the empty blocks held now.
     size_t GetEmptyBlockCount();
+    // larp: Pool::SortBlocksByFreeSize.
+    void SortBlocksFullestFirst();
 
 private:
     AllocatorPimpl* const m_hAllocator;
@@ -8924,6 +8926,12 @@ NormalBlock* BlockVector::OldestEmptyBlock() const
     return pOldest;
 }
 
+void BlockVector::SortBlocksFullestFirst()
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    SortByFreeSize();
+}
+
 size_t BlockVector::GetEmptyBlockCount()
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -10239,6 +10247,11 @@ LPCWSTR Pool::GetName() const
 void Pool::SetSpareBlocks(size_t Count)
 {
     m_Pimpl->GetBlockVector()->SetSpareBlocks(Count);
+}
+
+void Pool::SortBlocksByFreeSize()
+{
+    m_Pimpl->GetBlockVector()->SortBlocksFullestFirst();
 }
 
 size_t Pool::GetEmptyBlockCount()

@@ -29,6 +29,20 @@
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
+//!
+//! **The card's memory.** A host pipeline the driver made holds its code
+//! in the card's memory, in no pool of the layer's (`crate::hostmem`: "on
+//! the card and in no pool"). In an 84-minute run on a 6 GB card (Test #6)
+//! that memory grew from 696 MB to 1.1 GB with 17,951 pipelines made: a
+//! pipeline a draw asked for is kept while the title holds it, so the
+//! growth follows the pipelines first drawn. Those kept with nothing asking
+//! (drawn in an earlier run, or created during the world's load) are
+//! retention by guess: while the card's use is at nine tenths of its
+//! target or more on a card of 6.5 GiB or less, or past it on any
+//! (`crate::cardmem::card_pressed`), they are released once made, as with
+//! the retention off, and a draw makes them again from their blob
+//! ([`speculative_kept`]). The quad mask variants stay kept (released, they
+//! flicker until made again).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -178,7 +192,13 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let guessed_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let guessed_world =
+            !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // Kept by guess only while the card is not pressed (module comment,
+        // "The card's memory"); asked once a pipeline.
+        let pressed = (guessed_drawn || guessed_world) && card_pressed_now();
+        let keep_drawn = speculative_kept(guessed_drawn, pressed);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -189,9 +209,9 @@ impl Pending {
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let world = speculative_kept(guessed_world, pressed);
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let pressed_out = (guessed_drawn && !keep_drawn) || (guessed_world && !world);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -260,6 +280,9 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            if pressed_out {
+                PRESSED_RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
             drop(made);
         }
         {
@@ -538,8 +561,44 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
 
+/// Whether a graphics pipeline of `key` is one a guess keeps: drawn in an
+/// earlier run, with the retention on and the commit headroom there (the
+/// card's pressure is [`speculative_kept`]'s).
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// Whether a pipeline kept by guess (drawn in an earlier run, created in
+/// the world's load) and `wanted` is kept with the card `pressed`: not
+/// then (module comment, "The card's memory").
+fn speculative_kept(wanted: bool, pressed: bool) -> bool {
+    wanted && !pressed
+}
+
+/// Pipelines a guess would have kept that were released as the card was
+/// pressed ([`speculative_kept`]), counted; said the first time.
+static PRESSED_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// The card's memory presses now (`crate::cardmem::card_pressed`), said
+/// once when it first does.
+fn card_pressed_now() -> bool {
+    let pressed = crate::cardmem::card_pressed();
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if pressed && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "pipelines: the card's memory is near its target: pipelines kept by guess (drawn in earlier runs, the \
+             world's load) are released once made and made again from their blob at their first draw (said once)"
+        );
+    }
+    pressed
+}
+
+/// Host pipelines kept for draws (graphics) and kept (compute), released
+/// as soon as made because nothing had asked, and of those released as the
+/// card was pressed ([`speculative_kept`]): for the memory line
+/// (`crate::shadow::memory_line`).
+pub(crate) fn resident() -> [u64; 4] {
+    [&KEPT_FOR_DRAWS, &KEPT_COMPUTE, &RELEASED, &PRESSED_RELEASED].map(|c| c.load(Ordering::Relaxed))
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -2757,6 +2816,14 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn pipelines_kept_by_guess_are_released_while_the_card_is_pressed() {
+        assert!(speculative_kept(true, false));
+        assert!(!speculative_kept(true, true));
+        assert!(!speculative_kept(false, false));
+        assert!(!speculative_kept(false, true));
     }
 
     #[test]

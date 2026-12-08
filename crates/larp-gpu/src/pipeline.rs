@@ -598,6 +598,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines kept (graphics, compute), released once made, and of
+/// those released as the card was pressed (`make::resident`).
+pub(crate) fn resident() -> [u64; 4] {
+    make::resident()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

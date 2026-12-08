@@ -199,7 +199,20 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
+    if sorts_heaps(figures, frame) {
+        crate::texheap::sort_blocks();
+    }
     (figures, heaps)
+}
+
+/// Every how many frames the streamed textures' heaps are put in order,
+/// fullest first, while the use is past the target (`crate::texheap`,
+/// "Packing").
+const SORT_EVERY: u64 = 16;
+
+/// Whether the look of `frame` puts the heaps in order ([`SORT_EVERY`]).
+fn sorts_heaps(figures: Option<Figures>, frame: u64) -> bool {
+    figures.is_some_and(|f| f.used > f.target()) && frame.is_multiple_of(SORT_EVERY)
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -305,6 +318,109 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// How the card's memory presses on the copies of title memory held in it
+/// for speed ([`Class::Placeable`]), by [`copies_pressure_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CopiesPressure {
+    /// Room: a copy stays while its object lives.
+    None,
+    /// The use at nine tenths of the target or more on a small card
+    /// (`crate::texheap::SMALL_CARD`): idle copies go after
+    /// [`COPIES_IDLE_NEAR`].
+    Near,
+    /// The use past the target, on any card: idle copies go after
+    /// [`COPIES_IDLE_OVER`].
+    Over,
+}
+
+/// How long (milliseconds, frames) a buffer object's copy in the card's
+/// memory is asked for by nothing before it goes, near the target and past
+/// it ([`copies_idle_limit`]). Both are seconds: what a frame binds is
+/// asked for every frame, and a copy that goes is made again at its next
+/// use with its object's bytes uploaded whole, so one taken and made again
+/// every few seconds would cost more than it gives.
+pub(crate) const COPIES_IDLE_NEAR: (u64, u64) = (4_000, 60);
+pub(crate) const COPIES_IDLE_OVER: (u64, u64) = (2_000, 30);
+/// The same for a copy made in the PC's memory as cold
+/// ([`cold_copies_to_pc`]) once the pressure is gone: it goes so that its
+/// next use makes it in the card's memory again.
+pub(crate) const COPIES_IDLE_PC: (u64, u64) = (10_000, 120);
+
+/// The pressure on the copies with `figures` on a card that is `small` or
+/// not ([`CopiesPressure`]). Test #6 (84 minutes on a 6 GB card) held 712 MB
+/// of copies (6,173 buffer objects' copies of 115 KB each on average) in
+/// the card's memory at the 3 fps wall, a copy made on the card for each
+/// object at its first use and kept while the title held the object.
+pub(crate) fn copies_pressure_for(figures: Option<Figures>, small: bool) -> CopiesPressure {
+    let Some(f) = figures else { return CopiesPressure::None };
+    let target = f.target();
+    if f.used > target {
+        CopiesPressure::Over
+    } else if small && f.used >= near_target(target) {
+        CopiesPressure::Near
+    } else {
+        CopiesPressure::None
+    }
+}
+
+/// Nine tenths of `target`: where the copies' pressure begins on a small
+/// card, and from where a cold copy is made in the PC's memory.
+fn near_target(target: u64) -> u64 {
+    target / 10 * 9
+}
+
+/// The pressure on the copies now ([`copies_pressure_for`] with this
+/// frame's figures and the run's card), or none with `LARP_COPIES_EVICT=0`.
+pub(crate) fn copies_pressure() -> CopiesPressure {
+    if !copies_evict_on() {
+        return CopiesPressure::None;
+    }
+    copies_pressure_for(figures(), crate::texheap::policy().small)
+}
+
+/// Whether the card's memory presses now: [`copies_pressure_for`] says so
+/// with this frame's figures, whatever `LARP_COPIES_EVICT` says (for what
+/// else is kept by guess, `crate::pipeline` `make`).
+pub(crate) fn card_pressed() -> bool {
+    copies_pressure_for(figures(), crate::texheap::policy().small) != CopiesPressure::None
+}
+
+/// `LARP_COPIES_EVICT`: `0`/`off` keeps every buffer object's copy as
+/// before; anything else, or unset, lets idle ones go under the card's
+/// pressure ([`copies_pressure`]).
+fn copies_evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_copies_evict(std::env::var("LARP_COPIES_EVICT").ok().as_deref()))
+}
+
+fn parse_copies_evict(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// After how long idle (milliseconds, frames) a buffer object's copy goes
+/// under `pressure`: one in the card's memory near or past the target; one
+/// made in the PC's memory as cold (`in_pc`) only once the pressure is
+/// gone. `None`: it stays.
+pub(crate) fn copies_idle_limit(pressure: CopiesPressure, in_pc: bool) -> Option<(u64, u64)> {
+    match (pressure, in_pc) {
+        (CopiesPressure::None, true) => Some(COPIES_IDLE_PC),
+        (_, true) | (CopiesPressure::None, false) => None,
+        (CopiesPressure::Near, false) => Some(COPIES_IDLE_NEAR),
+        (CopiesPressure::Over, false) => Some(COPIES_IDLE_OVER),
+    }
+}
+
+/// Whether a copy known to be cold (its object's copy went idle before) is
+/// made in the PC's memory instead of the card's: with the use at nine
+/// tenths of the target or more, on any card (`LARP_COPIES_EVICT=0`: never).
+pub(crate) fn cold_copies_to_pc() -> bool {
+    copies_evict_on() && cold_to_pc_for(figures())
+}
+
+fn cold_to_pc_for(figures: Option<Figures>) -> bool {
+    figures.is_some_and(|f| f.used >= near_target(f.target()))
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
@@ -357,7 +473,17 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 pub(crate) const HEAPS_GIVEN_BACK: usize = 9;
 pub(crate) const HEAPS_GIVEN_BACK_BYTES: usize = 10;
 pub(crate) const SPARSE_DROPPED: usize = 11;
-const COUNTS: usize = 12;
+/// Streamed textures placed best fit in the fullest heaps, no heap being
+/// allowed for them (`crate::texheap`, "Packing").
+pub(crate) const PLACED_PACKED: usize = 12;
+/// Nearly empty heaps chosen to be emptied past the target, shown textures
+/// moved out of them into fuller heaps and their bytes, and moves with no
+/// room uphill (`crate::mips` `evacuate`).
+pub(crate) const EVACUATE_HEAPS: usize = 13;
+pub(crate) const EVACUATED: usize = 14;
+pub(crate) const EVACUATED_BYTES: usize = 15;
+pub(crate) const EVACUATE_NO_ROOM: usize = 16;
+const COUNTS: usize = 17;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -396,10 +522,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             if crate::texheap::release_on() {
                 format!(
                     "; since the last line {} heaps given back as kept textures alone held them ({} MB), {} kept \
-                     textures dropped first as their heaps were nearly empty",
+                     textures dropped first as their heaps were nearly empty; {} nearly empty heaps emptied by \
+                     moving {} shown textures ({} MB) into fuller ones, {} with no room there",
                     c[HEAPS_GIVEN_BACK],
                     mb(c[HEAPS_GIVEN_BACK_BYTES]),
-                    c[SPARSE_DROPPED]
+                    c[SPARSE_DROPPED],
+                    c[EVACUATE_HEAPS],
+                    c[EVACUATED],
+                    mb(c[EVACUATED_BYTES]),
+                    c[EVACUATE_NO_ROOM]
                 )
             } else {
                 String::new()
@@ -410,7 +541,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB, {} best fit in the fullest heaps",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -425,6 +556,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[PLACED_PACKED],
     )
 }
 
@@ -485,6 +617,64 @@ mod tests {
         assert_eq!(spare_blocks_for(figures(5152 << 20, target), 8, 2), 8);
         assert_eq!(spare_blocks_for(figures(5152 << 20, target + 1), 8, 2), 2);
         assert_eq!(spare_blocks_for(None, 8, 3), 3);
+    }
+
+    #[test]
+    fn the_copies_pressure_begins_at_nine_tenths_of_the_target_on_a_small_card_and_past_it_on_any() {
+        use super::{CopiesPressure as P, copies_pressure_for, near_target};
+        // A 6 GB card's budget as Test #6 saw it.
+        let budget = 5152 << 20;
+        let target = figures(budget, 0).unwrap().target();
+        let near = near_target(target);
+        assert_eq!(copies_pressure_for(figures(budget, near - 1), true), P::None);
+        assert_eq!(copies_pressure_for(figures(budget, near), true), P::Near);
+        assert_eq!(copies_pressure_for(figures(budget, target), true), P::Near);
+        assert_eq!(copies_pressure_for(figures(budget, target + 1), true), P::Over);
+        // A card with room only past the target.
+        assert_eq!(copies_pressure_for(figures(16 * GB, near_target(figures(16 * GB, 0).unwrap().target())), false), P::None);
+        assert_eq!(copies_pressure_for(figures(16 * GB, 16 * GB), false), P::Over);
+        assert_eq!(copies_pressure_for(None, true), P::None);
+    }
+
+    #[test]
+    fn idle_copies_go_sooner_the_harder_the_card_is_pressed_and_pc_ones_go_back_to_the_card_after() {
+        use super::{COPIES_IDLE_NEAR, COPIES_IDLE_OVER, COPIES_IDLE_PC, CopiesPressure as P, copies_idle_limit};
+        assert_eq!(copies_idle_limit(P::None, false), None, "with room a copy stays as before");
+        assert_eq!(copies_idle_limit(P::Near, false), Some(COPIES_IDLE_NEAR));
+        assert_eq!(copies_idle_limit(P::Over, false), Some(COPIES_IDLE_OVER));
+        assert!(COPIES_IDLE_OVER.0 < COPIES_IDLE_NEAR.0 && COPIES_IDLE_OVER.1 < COPIES_IDLE_NEAR.1);
+        // Seconds, not frames alone: no copy is taken and made again within
+        // a frame or two (no hitch from churn).
+        assert!(COPIES_IDLE_OVER.0 >= 2_000 && COPIES_IDLE_OVER.1 >= 30);
+        assert_eq!(copies_idle_limit(P::Near, true), None);
+        assert_eq!(copies_idle_limit(P::Over, true), None);
+        assert_eq!(copies_idle_limit(P::None, true), Some(COPIES_IDLE_PC));
+    }
+
+    #[test]
+    fn cold_copies_go_to_the_pcs_memory_from_nine_tenths_of_the_target() {
+        use super::{cold_to_pc_for, near_target, parse_copies_evict};
+        let budget = 5152 << 20;
+        let near = near_target(figures(budget, 0).unwrap().target());
+        assert!(!cold_to_pc_for(figures(budget, near - 1)));
+        assert!(cold_to_pc_for(figures(budget, near)));
+        assert!(!cold_to_pc_for(None));
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert!(!parse_copies_evict(Some(off)), "{off:?}");
+        }
+        assert!(parse_copies_evict(None));
+        assert!(parse_copies_evict(Some("1")));
+    }
+
+    #[test]
+    fn the_heaps_are_put_in_order_now_and_then_past_the_target_only() {
+        use super::{SORT_EVERY, sorts_heaps};
+        let target = figures(5152 << 20, 0).unwrap().target();
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), 0));
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7));
+        assert!(!sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7 + 1));
+        assert!(!sorts_heaps(figures(5152 << 20, target), 0));
+        assert!(!sorts_heaps(None, 0));
     }
 
     #[test]

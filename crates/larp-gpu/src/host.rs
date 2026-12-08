@@ -860,7 +860,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 }
 
 /// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
+/// names any more (copies of windows of title memory), and of buffer
+/// objects' copies the card's memory is pressed for.
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
@@ -877,6 +878,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::shadow::let_go_idle_objects();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
