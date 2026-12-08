@@ -1656,42 +1656,71 @@ static OBJECTS_IN_PC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What keeps a buffer object's copy at a look of [`let_go_idle_objects`]
 /// under the card's pressure ([`idle_verdict`]).
+///
+/// Recency is told first: a copy the frames in the air draw with is held by
+/// their lists until those are reset, so with the holders told first (as
+/// before) every copy in use was counted as held beside the table, and
+/// Test #8's 210 of 214 MB "held by a list or a staged view" could not say
+/// whether anything held an idle copy at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectKeep {
-    /// Something beside the table holds the copy: a list not yet reset, a
-    /// staged view (`crate::descriptor::stage`), an upload waiting for it.
-    Held,
-    /// Asked for within the idle time.
+    /// Asked for within the idle time, whatever holds it.
     Recent,
-    /// Idle, and its host buffer is held beside the copy: a slot of the
-    /// title's view heap that showed it keeps it while the title has not
-    /// written the slot again (`crate::descriptor::host` `HostHeap::kept`:
-    /// a shader that indexes the heap may still read it, and a freed
-    /// buffer read there is a page fault).
+    /// Idle; something beside the table holds the copy, and a slot of the
+    /// title's view heap its host buffer: the pass over the heap's buffer
+    /// views for shaders that index it (`crate::draw`'s `Picks`) keeps the
+    /// copy of each slot's view, and the slot keeps the buffer while the
+    /// title has not written it again (`crate::descriptor::host`
+    /// `HostHeap::kept`). A shader that indexes the heap may read it any
+    /// frame, and a freed buffer read there is a page fault: it stays.
+    HeldViewed,
+    /// Idle; something beside the table holds the copy and no slot its
+    /// buffer: a list not yet reset, a staged view
+    /// (`crate::descriptor::stage`), an upload waiting for it.
+    Held,
+    /// Idle; only its host buffer is held beside the copy, by a slot of the
+    /// title's view heap (as for [`ObjectKeep::HeldViewed`]).
     Viewed,
     /// Idle and held by nothing else: it may go.
     Idle,
 }
-const KEPT_BY: usize = 4;
+const KEPT_BY: usize = 5;
 
 /// Of the buffer objects' copies looked at by the last
 /// [`let_go_idle_objects`] that looked (under the card's pressure), the
 /// bytes each [`ObjectKeep`] kept (or, for [`ObjectKeep::Idle`], left free to go).
 static OBJECTS_KEPT_BY: [AtomicU64; KEPT_BY] = [const { AtomicU64::new(0) }; KEPT_BY];
 
-/// What keeps a copy that `strong` holders of its `Arc` hold, `idle` for the
-/// idle time or not, whose buffer has `references` (asked only if the rest
-/// leaves the copy free to go).
+/// What keeps a copy `idle` for the idle time or not, that `strong` holders
+/// of its `Arc` hold, whose buffer has `references` (a call into the buffer,
+/// asked of idle copies alone).
 fn idle_verdict(strong: usize, idle: bool, references: impl FnOnce() -> u32) -> ObjectKeep {
-    if strong > 1 {
-        ObjectKeep::Held
-    } else if !idle {
-        ObjectKeep::Recent
-    } else if references() > 1 {
-        ObjectKeep::Viewed
-    } else {
-        ObjectKeep::Idle
+    if !idle {
+        return ObjectKeep::Recent;
     }
+    match (strong > 1, references() > 1) {
+        (true, true) => ObjectKeep::HeldViewed,
+        (true, false) => ObjectKeep::Held,
+        (false, true) => ObjectKeep::Viewed,
+        (false, false) => ObjectKeep::Idle,
+    }
+}
+
+/// The memory line's words for [`OBJECTS_KEPT_BY`] (in MB, by
+/// [`ObjectKeep`]).
+fn kept_by_text(mb: [u64; KEPT_BY]) -> String {
+    let at = |k: ObjectKeep| mb[k as usize];
+    format!(
+        "at the last look under the pressure {} MB asked for lately (the lists of frames in the air hold those they \
+         draw with); idle: {} MB held beside the table with their buffer in a slot of the title's view heap (shaders \
+         that index the heap may read them: they stay), {} MB held beside the table alone (a list not yet reset, a \
+         staged view), {} MB held by a slot alone, {} MB free to go",
+        at(ObjectKeep::Recent),
+        at(ObjectKeep::HeldViewed),
+        at(ObjectKeep::Held),
+        at(ObjectKeep::Viewed),
+        at(ObjectKeep::Idle),
+    )
 }
 
 /// The most buffer objects' copies [`let_go_idle_objects`] lets go at one
@@ -1754,7 +1783,7 @@ pub(crate) fn let_go_idle_objects() {
             let used = s.used.load(Ordering::Relaxed);
             let bytes = s.len.next_multiple_of(1 << 16);
             // In this order: the cheap tests first, the reference count of
-            // the buffer (a call into it) only for what they leave.
+            // the buffer (a call into it) only for idle copies.
             let verdict = idle_verdict(Arc::strong_count(s), crate::host::long_ago(used, ms, frames), || {
                 crate::host::references(&s.buffer)
             });
@@ -1886,18 +1915,14 @@ pub(crate) fn memory_line() {
     let kept_by: [u64; KEPT_BY] = std::array::from_fn(|i| OBJECTS_KEPT_BY[i].load(Ordering::Relaxed) >> 20);
     tracing::info!(
         "  buffer objects' copies {} alive {} MB; let go idle under the card's pressure so far {} ({} MB); made in \
-         the PC's memory as cold so far {} ({} MB); at the last look under the pressure {} MB held by a list or a \
-         staged view, {} MB asked for lately, {} MB idle but held by a slot of the title's view heap, {} MB free to go",
+         the PC's memory as cold so far {} ({} MB); {}",
         uploaded[0],
         uploaded[1] >> 20,
         OBJECTS_LET_GO[0].load(Ordering::Relaxed),
         OBJECTS_LET_GO[1].load(Ordering::Relaxed) >> 20,
         OBJECTS_IN_PC[0].load(Ordering::Relaxed),
         OBJECTS_IN_PC[1].load(Ordering::Relaxed) >> 20,
-        kept_by[ObjectKeep::Held as usize],
-        kept_by[ObjectKeep::Recent as usize],
-        kept_by[ObjectKeep::Viewed as usize],
-        kept_by[ObjectKeep::Idle as usize],
+        kept_by_text(kept_by),
     );
     let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count();
     tracing::info!(
@@ -5406,7 +5431,7 @@ mod tests {
 
 #[cfg(test)]
 mod idle_object_tests {
-    use super::{CopiesByClass, ObjectKeep, copies_by_class_line, idle_verdict, mb_between, pick_idle};
+    use super::{CopiesByClass, ObjectKeep, copies_by_class_line, idle_verdict, kept_by_text, mb_between, pick_idle};
 
     const MB: u64 = 1 << 20;
 
@@ -5431,12 +5456,26 @@ mod idle_object_tests {
     }
 
     #[test]
-    fn what_keeps_a_copy_is_told_cheapest_test_first() {
-        let never = || -> u32 { panic!("the buffer's references are asked only of an idle copy held by nothing else") };
-        assert_eq!(idle_verdict(2, true, never), ObjectKeep::Held);
+    fn what_keeps_a_copy_is_told_recency_first() {
+        let never = || -> u32 { panic!("the buffer's references are asked only of an idle copy") };
+        // In use: the lists of frames in the air hold it, and that is not
+        // retention (Test #8 counted these as held).
+        assert_eq!(idle_verdict(2, false, never), ObjectKeep::Recent);
         assert_eq!(idle_verdict(1, false, never), ObjectKeep::Recent);
+        assert_eq!(idle_verdict(2, true, || 2), ObjectKeep::HeldViewed, "the heap's pass and a slot keep it");
+        assert_eq!(idle_verdict(3, true, || 1), ObjectKeep::Held, "held beside the table, no slot shows it");
         assert_eq!(idle_verdict(1, true, || 2), ObjectKeep::Viewed, "a slot of the title's view heap holds its buffer");
         assert_eq!(idle_verdict(1, true, || 1), ObjectKeep::Idle);
+    }
+
+    #[test]
+    fn the_line_tells_each_keeper_in_its_place() {
+        let text = kept_by_text([10, 150, 40, 3, 7]);
+        assert!(text.contains("10 MB asked for lately"), "{text}");
+        assert!(text.contains("150 MB held beside the table with their buffer in a slot"), "{text}");
+        assert!(text.contains("40 MB held beside the table alone"), "{text}");
+        assert!(text.contains("3 MB held by a slot alone"), "{text}");
+        assert!(text.contains("7 MB free to go"), "{text}");
     }
 
     #[test]
