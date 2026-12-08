@@ -764,13 +764,13 @@ namespace Larp
             AutoScaleMode = AutoScaleMode.None;
             Pull();
             string set = Recommended.ApplyIfNew(store);
-            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 22, "KESTREL", "Vice Noir · Optimizado 6 GB VRAM · Usa tu propia copia del juego");
+            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
+            Theme.Header(this, m, 24, "KESTREL", "Vice Noir · Optimizado 6 GB VRAM · Usa tu propia copia del juego");
             preset = Theme.Button("Perfil 6 GB (1080p)", ButtonKind.Secondary);
-            preset.SetBounds(m + full - 294, 26, 178, 32);
+            preset.SetBounds(m + full - 294, 28, 178, 32);
             preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = "Perfil de 6 GB aplicado."; };
             advanced = Theme.Button("Avanzado...", ButtonKind.Secondary);
-            advanced.SetBounds(m + full - 108, 26, 108, 32);
+            advanced.SetBounds(m + full - 108, 28, 108, 32);
             advanced.Click += delegate
             {
                 using (AdvancedForm d = new AdvancedForm(this, store, opts)) d.ShowDialog(this);
@@ -818,7 +818,8 @@ namespace Larp
             play.Click += delegate { Play(); };
             help.Place(m + leftW + gap, top, helpW, play.Top - gap - top);
             status = new Label();
-            status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
+            status.BackColor = Color.Transparent;
+            status.Font = Theme.Small; status.ForeColor = Theme.AccentSoft; status.UseMnemonic = false;
             status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
             logs.SetBounds(m + full - 150, pictureCard.Bottom + 8, 150, 30);
             captures.SetBounds(logs.Left - 138, logs.Top, 130, 30);

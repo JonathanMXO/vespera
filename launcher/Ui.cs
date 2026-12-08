@@ -7,6 +7,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -219,29 +220,8 @@ namespace Larp
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            Rectangle r = ClientRectangle;
-            if (r.Width < 2 || r.Height < 2) { base.OnPaintBackground(e); return; }
-            using (LinearGradientBrush bg = new LinearGradientBrush(r, Theme.Back, Theme.BackGlow, 35f))
-                g.FillRectangle(bg, r);
-            // Subtle Vice Noir ambient glow in the top-left behind the Kestrel mark.
-            int glowW = Math.Max(220, r.Width / 2);
-            int glowH = Math.Max(140, Theme.S(170));
-            using (GraphicsPath gp = new GraphicsPath())
-            {
-                gp.AddEllipse(-glowW / 3, -glowH / 2, glowW, glowH);
-                using (PathGradientBrush pgb = new PathGradientBrush(gp))
-                {
-                    pgb.CenterColor = Color.FromArgb(42, Theme.AccentPurple.R, Theme.AccentPurple.G, Theme.AccentPurple.B);
-                    pgb.SurroundColors = new Color[] { Color.FromArgb(0, Theme.Back.R, Theme.Back.G, Theme.Back.B) };
-                    g.FillPath(pgb, gp);
-                }
-            }
-            // Top neon ribbon: magenta-pink to electric purple.
-            int ribbonH = Math.Max(3, Theme.S(3));
-            Rectangle ribbon = new Rectangle(0, 0, r.Width, ribbonH);
-            using (LinearGradientBrush rb = new LinearGradientBrush(ribbon, Theme.Accent, Theme.AccentPurple, 0f))
-                g.FillRectangle(rb, ribbon);
+            if (ClientRectangle.Width < 2 || ClientRectangle.Height < 2) { base.OnPaintBackground(e); return; }
+            Theme.PaintFormBackdrop(e.Graphics, this, Point.Empty);
         }
     }
 
@@ -301,6 +281,93 @@ namespace Larp
                 (int)Math.Round(a.R + (b.R - a.R) * share),
                 (int)Math.Round(a.G + (b.G - a.G) * share),
                 (int)Math.Round(a.B + (b.B - a.B) * share));
+        }
+
+        static Image backdrop;
+        static bool backdropLoaded;
+
+        // Custom backdrop.jpg/png next to the launcher wins; otherwise the embedded Vice Noir art.
+        public static Image Backdrop()
+        {
+            if (backdropLoaded) return backdrop;
+            backdropLoaded = true;
+            try
+            {
+                foreach (string name in new string[] { "backdrop.jpg", "backdrop.png" })
+                {
+                    string p = Path.Combine(Store.Dir, name);
+                    if (File.Exists(p))
+                    {
+                        byte[] bytes = File.ReadAllBytes(p);
+                        backdrop = Image.FromStream(new MemoryStream(bytes));
+                        return backdrop;
+                    }
+                }
+                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("kestrel.backdrop.jpg"))
+                {
+                    if (s != null)
+                    {
+                        MemoryStream ms = new MemoryStream();
+                        s.CopyTo(ms);
+                        ms.Position = 0;
+                        backdrop = Image.FromStream(ms);
+                    }
+                }
+            }
+            catch (Exception) { backdrop = null; }
+            return backdrop;
+        }
+
+        // Paints the form's full Vice Noir backdrop (art + readability veil + top neon ribbon),
+        // shifted by `offset` so rounded child controls and translucent cards blend seamlessly.
+        public static void PaintFormBackdrop(Graphics g, Form form, Point offset)
+        {
+            Rectangle r = form != null ? form.ClientRectangle : new Rectangle(0, 0, 900, 620);
+            if (r.Width < 2 || r.Height < 2) return;
+            GraphicsState saved = g.Save();
+            if (!offset.IsEmpty) g.TranslateTransform(-offset.X, -offset.Y);
+            Image art = Backdrop();
+            if (art != null)
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                double scale = Math.Max((double)r.Width / art.Width, (double)r.Height / art.Height);
+                int dw = (int)Math.Ceiling(art.Width * scale);
+                int dh = (int)Math.Ceiling(art.Height * scale);
+                // Anchor slightly toward the top-right so the neon skyline and palms frame the header.
+                int dx = (r.Width - dw) / 2;
+                int dy = Math.Min(0, (r.Height - dh) / 3);
+                g.DrawImage(art, new Rectangle(dx, dy, dw, dh));
+                // Graduated readability veil: lighter on top so the skyline/palms shine, deeper obsidian below.
+                using (LinearGradientBrush veil = new LinearGradientBrush(r,
+                    Color.FromArgb(62, 10, 6, 18), Color.FromArgb(192, 8, 6, 12), 90f))
+                    g.FillRectangle(veil, r);
+                // Subtle left-side vignette behind the title and main options.
+                using (LinearGradientBrush side = new LinearGradientBrush(r,
+                    Color.FromArgb(90, 9, 7, 14), Color.FromArgb(0, 9, 7, 14), 0f))
+                    g.FillRectangle(side, r);
+            }
+            else
+            {
+                using (LinearGradientBrush bg = new LinearGradientBrush(r, Back, BackGlow, 35f))
+                    g.FillRectangle(bg, r);
+            }
+            int ribbonH = Math.Max(3, S(3));
+            Rectangle ribbon = new Rectangle(0, 0, r.Width, ribbonH);
+            using (LinearGradientBrush rb = new LinearGradientBrush(ribbon, Accent, AccentPurple, 0f))
+                g.FillRectangle(rb, ribbon);
+            g.Restore(saved);
+        }
+
+        // Paints whatever lies directly behind a custom-drawn child control (the form's art or its parent's solid colour).
+        public static void PaintBehind(Graphics g, Control c)
+        {
+            Form f = c.FindForm();
+            if (f != null && c.Parent == f)
+            {
+                PaintFormBackdrop(g, f, c.Location);
+                return;
+            }
+            g.Clear(Behind(c.Parent));
         }
 
         // The colour behind a control: its nearest parent's that is not see-through.
@@ -484,14 +551,14 @@ namespace Larp
         {
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
-            g.Clear(behind);
+            Theme.PaintBehind(g, this);
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
             int radius = Theme.S(kind == ButtonKind.Primary ? 8 : 6);
             Color ink;
             if (!Enabled)
             {
-                Color fill = kind == ButtonKind.Ghost ? behind : Theme.Mix(behind, Theme.Raised, 0.5);
-                Theme.FillRound(g, box, radius, fill, fill);
+                Color fill = kind == ButtonKind.Ghost ? Color.FromArgb(90, Theme.Surface) : Theme.Mix(behind, Theme.Raised, 0.5);
+                Theme.FillRound(g, box, radius, fill, Color.Empty);
                 ink = Theme.Faint;
             }
             else if (kind == ButtonKind.Primary)
@@ -502,7 +569,7 @@ namespace Larp
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (GraphicsPath p = Theme.Round(box, radius))
                 using (LinearGradientBrush grad = new LinearGradientBrush(box, c1, c2, 20f))
-                using (Pen rim = new Pen(hover ? Color.FromArgb(145, 255, 255, 255) : Color.FromArgb(70, 255, 255, 255), 1f))
+                using (Pen rim = new Pen(hover ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(85, 255, 255, 255), 1f))
                 {
                     g.FillPath(grad, p);
                     g.DrawPath(rim, p);
@@ -512,16 +579,16 @@ namespace Larp
             }
             else if (kind == ButtonKind.Secondary)
             {
-                Color fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.18) : Theme.Raised;
-                Color edge = hover ? Theme.BorderHot : Theme.Border;
+                Color fill = down ? Color.FromArgb(225, Theme.Panel) : hover ? Color.FromArgb(230, Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.24)) : Color.FromArgb(205, Theme.Raised);
+                Color edge = hover ? Theme.BorderHot : Color.FromArgb(180, Theme.Border);
                 Theme.FillRound(g, box, radius, fill, edge);
                 ink = Theme.Text;
             }
             else
             {
-                Color fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Surface, Theme.AccentPurple, 0.24) : behind;
-                Color edge = hover ? Theme.Mix(Theme.Border, Theme.Accent, 0.55) : behind;
-                Theme.FillRound(g, box, radius, fill, edge);
+                Color fill = down ? Color.FromArgb(210, Theme.Panel) : hover ? Color.FromArgb(185, Theme.Mix(Theme.Surface, Theme.AccentPurple, 0.28)) : Color.Empty;
+                Color edge = hover ? Theme.Mix(Theme.Border, Theme.Accent, 0.55) : Color.Empty;
+                if (!fill.IsEmpty) Theme.FillRound(g, box, radius, fill, edge);
                 ink = hover ? Theme.Text : Theme.Dim;
             }
             if (Focused && ShowFocusCues)
@@ -921,9 +988,11 @@ namespace Larp
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Theme.Behind(Parent));
+            Theme.PaintBehind(g, this);
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
-            Theme.FillRound(g, box, Theme.S(9), Theme.Surface, Theme.Border);
+            Color glass = Color.FromArgb(208, Theme.Surface.R, Theme.Surface.G, Theme.Surface.B);
+            Color edge = Color.FromArgb(175, Theme.Border.R + 28, Theme.Border.G + 14, Theme.Border.B + 36);
+            Theme.FillRound(g, box, Theme.S(9), glass, edge);
             if (!hasTitle) return;
             Rectangle pill = new Rectangle(Theme.S(16), Theme.S(14), Math.Max(3, Theme.S(3)), Theme.S(13));
             using (LinearGradientBrush b = new LinearGradientBrush(pill, Theme.Accent, Theme.AccentPurple, 90f))
@@ -988,6 +1057,7 @@ namespace Larp
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            Theme.PaintBehind(e.Graphics, this);
             int side = Math.Min(Width, Height);
             Theme.Logo(e.Graphics, new Rectangle(0, 0, side, side));
         }
