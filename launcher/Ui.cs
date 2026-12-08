@@ -131,7 +131,6 @@ namespace Larp
         public string[][] Presets;   // with Inis: the keys' texts for each of Values (a null entry: the keys are left alone)
         public string Env;      // the variable larp reads it from (null: none)
         public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
-        public string Disabled; // why the row is greyed out and not used (null: it is not)
         public Kind Kind;
         public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
         public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
@@ -917,7 +916,6 @@ namespace Larp
         readonly Dictionary<string, IPick> picks = new Dictionary<string, IPick>();
         bool filling;
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
-        readonly ToolTip tips = new ToolTip();
         public const int LabelWidth = 224, RowPitch = 32;
         readonly Action changed;
 
@@ -949,8 +947,6 @@ namespace Larp
                 };
                 c.MouseUp += reset;
                 l.MouseUp += reset;
-                // A greyed-out control shows no tooltip of its own: the label carries it.
-                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
                 Controls.Add(c);
                 picks[o.Key] = pick;
                 y += RowPitch;
