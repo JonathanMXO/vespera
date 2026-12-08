@@ -122,10 +122,27 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made ([`reserve_for`],
+    /// by the card's policy, `crate::texheap::policy`).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget, crate::texheap::policy().small)
+    }
+}
+
+/// The reserve of a budget of `budget` bytes: a sixteenth of it, between
+/// [`RESERVE_LEAST`] and [`RESERVE_MOST`]; on a small card
+/// (`crate::texheap::SMALL_CARD`) a forty-eighth, from [`RESERVE_LEAST_SMALL`].
+///
+/// On a card of 6 GB (a budget of about 5,152 MB) a sixteenth was 322 MB
+/// held free in the heaps past the target, which the use keeps; the least
+/// alone lowered would change nothing there. A forty-eighth is 107 MB, six
+/// or seven heaps of 16 MiB: heaps that small are made in no time when the
+/// reserve runs out.
+pub(crate) fn reserve_for(budget: u64, small: bool) -> u64 {
+    if small {
+        (budget / 48).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
 
@@ -134,6 +151,8 @@ const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+/// The least reserve on a small card ([`reserve_for`]).
+const RESERVE_LEAST_SMALL: u64 = 96 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -177,7 +196,39 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    crate::texheap::keep_spares(spare_blocks(figures));
+    (figures, heaps)
+}
+
+/// Empty heaps each of the streamed textures' pools keeps while the use is
+/// at or under the target: 64 of them, 4 GiB of a pool of 64 MiB heaps (a
+/// small card holds it to `crate::texheap::SMALL_CARD_ROOM_BYTES`).
+pub(crate) const SPARES_ROOM: usize = 64;
+/// The same while the use is over the target, or the system reports no
+/// figures (`LARP_TEXHEAP_SPARES` in its place, never fewer than one). Not
+/// none: a heap given back the moment its last texture went had a late
+/// read of the title's land in it, and the device was removed.
+pub(crate) const SPARES_TIGHT: usize = 2;
+
+/// How many empty heaps each of the streamed textures' pools keeps, by the
+/// card's memory: the room's count of the run's policy with the use at or
+/// under the target (the kept heaps are in the use, so they go as soon as
+/// it passes), else its tight count ([`spare_blocks_for`]). Said to the
+/// allocator at each look (`crate::texheap` `keep_spares`), the one place
+/// the layer reads the use against the target once a frame.
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    let p = crate::texheap::policy();
+    spare_blocks_for(figures, p.room_spares, p.tight_spares)
+}
+
+/// [`spare_blocks`] with the counts `room` and `tight`.
+pub(crate) fn spare_blocks_for(figures: Option<Figures>, room: usize, tight: usize) -> usize {
+    match figures {
+        Some(f) if f.used <= f.target() => room,
+        _ => tight,
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -300,7 +351,13 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Heaps of the streamed textures' that kept textures alone held, given
+/// back past the target (`crate::mips` `Store::give_back_heaps`), and their
+/// bytes; kept textures dropped first as their heaps had few bytes taken.
+pub(crate) const HEAPS_GIVEN_BACK: usize = 9;
+pub(crate) const HEAPS_GIVEN_BACK_BYTES: usize = 10;
+pub(crate) const SPARSE_DROPPED: usize = 11;
+const COUNTS: usize = 12;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -330,11 +387,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
+            "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one \
+             texture{}",
+            mb(crate::texheap::block()),
+            mb(all.saturating_sub(pooled)),
+            if crate::texheap::release_on() {
+                format!(
+                    "; since the last line {} heaps given back as kept textures alone held them ({} MB), {} kept \
+                     textures dropped first as their heaps were nearly empty",
+                    c[HEAPS_GIVEN_BACK],
+                    mb(c[HEAPS_GIVEN_BACK_BYTES]),
+                    c[SPARSE_DROPPED]
+                )
+            } else {
+                String::new()
+            }
         )
     });
     format!(
@@ -357,4 +426,72 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, RESERVE_LEAST_SMALL, SPARES_ROOM, SPARES_TIGHT, reserve_for, spare_blocks, spare_blocks_for};
+
+    const GB: u64 = 1 << 30;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn heaps_are_kept_while_the_use_is_under_the_target() {
+        let f = figures(16 * GB, 8 * GB);
+        assert!(8 * GB < f.unwrap().target());
+        assert_eq!(spare_blocks(f), SPARES_ROOM);
+    }
+
+    #[test]
+    fn heaps_are_kept_with_the_use_at_the_target() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_ROOM);
+    }
+
+    #[test]
+    fn few_heaps_are_kept_once_the_use_passes_the_target() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn the_count_drops_when_the_use_rises_and_returns_when_it_falls() {
+        let counts = [8 * GB, 15 * GB + GB / 2, 9 * GB].map(|used| spare_blocks(figures(16 * GB, used)));
+        assert_eq!(counts, [SPARES_ROOM, SPARES_TIGHT, SPARES_ROOM]);
+    }
+
+    #[test]
+    fn few_heaps_are_kept_with_no_figures() {
+        assert_eq!(spare_blocks(None), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn a_6_gb_cards_reserve_is_a_forty_eighth_of_its_budget_from_96_mib() {
+        let budget = 5152 << 20;
+        assert_eq!(reserve_for(budget, false), budget / 16);
+        assert_eq!(reserve_for(budget, true) >> 20, 107);
+        assert_eq!(reserve_for(3 * GB, true), RESERVE_LEAST_SMALL);
+        assert_eq!(reserve_for(3 * GB, false), 256 << 20);
+        assert!(reserve_for(budget, true) < reserve_for(budget, false));
+    }
+
+    #[test]
+    fn the_policys_counts_are_kept_under_and_past_the_target() {
+        let target = figures(5152 << 20, 0).unwrap().target();
+        assert_eq!(spare_blocks_for(figures(5152 << 20, target), 8, 2), 8);
+        assert_eq!(spare_blocks_for(figures(5152 << 20, target + 1), 8, 2), 2);
+        assert_eq!(spare_blocks_for(None, 8, 3), 3);
+    }
+
+    #[test]
+    fn a_small_card_follows_its_own_target() {
+        let f = figures(4 * GB, 3 * GB);
+        assert!(3 * GB < f.unwrap().target());
+        assert_eq!(spare_blocks(f), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
+    }
 }
