@@ -1043,6 +1043,12 @@ public:
     /** \brief larp: the completely empty blocks the pool holds now. */
     size_t GetEmptyBlockCount();
 
+    /** rief larp: orders the pool's blocks fullest first (least free space first), the order in
+    which an allocation looks at them: the allocator keeps that order only incrementally (one swap
+    per allocation or free), so a pool whose blocks were filled and emptied out of order looks at
+    nearly empty blocks before full ones. */
+    void SortBlocksByFreeSize();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.

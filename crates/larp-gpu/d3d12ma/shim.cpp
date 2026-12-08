@@ -24,6 +24,14 @@
 // of the bytes taken in each heap ("unit", below): a heap a pool cut the piece from, or the heap of
 // a texture's own. `larp_gpu::mips` asks for it to find the heaps that only textures it may drop still
 // hold, and drops those to give the heap back (`larp_d3d12ma_piece`, `larp_d3d12ma_live`).
+//
+// Past the card's target (`mode` below) a texture is placed best fit (`PACK`: the allocator's
+// STRATEGY_MIN_MEMORY, the smallest free range that holds it) in the heaps there are, looked at
+// fullest first (`larp_d3d12ma_sort`), so the free space of nearly empty heaps is the last taken
+// and those heaps can empty. A texture moved out of a nearly empty heap (`EVACUATE`,
+// `larp_gpu::mips`: a shown texture made again and copied on the card) is placed only in a heap
+// there is with more bytes taken than the heap it leaves: never that heap, never an empty one,
+// never a heap made for it; with no such room it is not placed at all.
 #include "D3D12MemAlloc.h"
 
 #include <atomic>
@@ -94,6 +102,23 @@ private:
     D3D12MA::Allocation* m_piece;
     UINT64 m_unit, m_bytes, m_size;
 };
+
+// `larp_d3d12ma_texture`'s `mode`: best fit in the heaps looked at fullest first; and a texture moved
+// out of a nearly empty heap (module comment).
+static const UINT32 PACK = 1;
+static const UINT32 EVACUATE = 2;
+
+// Whether `piece`, placed for a texture that leaves the unit `avoid` with `floor` bytes taken there,
+// lies uphill: in another unit with more than `floor` bytes taken (the piece's own not counted yet:
+// its holder counts it). Moving only uphill empties the heap left and fills one fuller than it.
+static bool uphill(D3D12MA::Allocation* piece, UINT64 avoid, UINT64 floor) {
+    ID3D12Heap* heap = piece->GetHeap();
+    const UINT64 unit = heap ? reinterpret_cast<UINT64>(heap) : 0;
+    if (unit == 0 || unit == avoid) return false;
+    std::lock_guard<std::mutex> lock(g_units_lock);
+    auto at = g_units.find(unit);
+    return at != g_units.end() && at->second > floor;
+}
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
@@ -166,16 +191,18 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
-// `larp_d3d12ma_texture`'s, without the 4.
+// `larp_d3d12ma_texture`'s, without the 4; `mode`, `avoid` and `floor` as its own.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     UINT32 mode, UINT64 avoid, UINT64 floor, ID3D12Resource** texture, UINT32* how) {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->block) {
+        // A texture moved is never given a heap of its own: that would take more than it frees.
+        if (mode & EVACUATE) return E_OUTOFMEMORY;
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -185,12 +212,19 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        const D3D12MA::ALLOCATION_FLAGS fit =
+            (mode & (PACK | EVACUATE)) ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
+        const bool never = !grow || (mode & EVACUATE);
+        in.Flags = fit | (never ? D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE : D3D12MA::ALLOCATION_FLAG_NONE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+        if (FAILED(hr) && !grow && !(mode & EVACUATE)) {
+            in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
+        }
+        if (SUCCEEDED(hr) && (mode & EVACUATE) && !uphill(piece, avoid, floor)) {
+            piece->Release();
+            return E_OUTOFMEMORY;
         }
     }
     if (FAILED(hr)) return hr;
@@ -224,9 +258,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
+// `mode`: `PACK`, best fit; `EVACUATE`, a texture moved out of the unit `avoid`, where `floor` bytes
+// are taken: placed uphill only (`uphill`), never in a heap made for it, else E_OUTOFMEMORY.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           D3D12_RESOURCE_STATES state, BOOL grow, UINT32 mode, UINT64 avoid,
+                                           UINT64 floor, ID3D12Resource** texture, UINT64* bytes, UINT32* how,
+                                           UINT64* saved) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -236,7 +273,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, mode, avoid, floor, texture, how))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -244,7 +281,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, mode, avoid, floor, texture, how);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -277,6 +314,12 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, 
 // the moment it empties had a late read of the title's land in its range.
 extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
     for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
+}
+
+// The pools' heaps are looked at fullest first from now on (`D3D12MA::Pool::SortBlocksByFreeSize`):
+// asked now and then while the card's use is past its target, as heaps fill and empty out of order.
+extern "C" void larp_d3d12ma_sort(Heaps* heaps) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->SortBlocksByFreeSize();
 }
 
 // The unit `texture`'s piece lies in, the piece's bytes and the unit's size (what goes back to the

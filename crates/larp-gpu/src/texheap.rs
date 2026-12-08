@@ -48,6 +48,21 @@
 //! it. A piece holds what the texture before it held: the levels a
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
+//!
+//! **Packing.** Where no heap may be made for a texture (the use near the
+//! target), it is placed best fit (D3D12 Memory Allocator's
+//! `STRATEGY_MIN_MEMORY`) in the heaps looked at fullest first
+//! ([`sort_blocks`]): the free space of nearly empty heaps is taken last,
+//! so those heaps can empty. A heap one shown texture holds keeps its whole
+//! size from the card (Test #6: 691 MB of the heaps' free space at the 3 fps
+//! wall, in heaps of 16 MiB held by a few shown textures each); with the
+//! allocator's default strategy and its one-swap ordering a new texture went
+//! as often into those heaps as into full ones.
+//!
+//! **Moving out.** A texture `crate::mips` moves out of a nearly empty heap
+//! ([`evacuating`], [`Policy::compact`]) is placed only in a heap there is
+//! with more bytes taken than the heap it leaves, never in a heap made for
+//! it: else none is made, and the texture stays where it is.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -65,6 +80,9 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        mode: u32,
+        avoid: u64,
+        floor: u64,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -73,6 +91,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
+    fn larp_d3d12ma_sort(heaps: *mut c_void);
     fn larp_d3d12ma_piece(texture: *mut c_void, unit: *mut u64, bytes: *mut u64, size: *mut u64) -> i32;
     fn larp_d3d12ma_live(units: *const u64, live: *mut u64, count: usize);
 }
@@ -102,6 +121,19 @@ pub(crate) const SMALL_CARD: u64 = 6656 << 20;
 /// would be 4 GiB a pool, more than such a card has.
 pub(crate) const SMALL_CARD_ROOM_BYTES: u64 = 128 << 20;
 
+/// The bytes a second of shown textures `crate::mips` moves out of nearly
+/// empty heaps on a small card by default ([`Policy::compact`]): a heap of
+/// 16 MiB a quarter or less taken holds 4 MiB at most, so this empties
+/// several such heaps a second, as card copies of a few MB a frame.
+pub(crate) const SMALL_CARD_COMPACT_MB: u64 = 96;
+
+/// The most `LARP_TEXHEAP_COMPACT_MB` takes.
+const COMPACT_MOST_MB: u64 = 1024;
+
+/// [`PACK`] and [`EVACUATE`]: the shim's placement modes (`d3d12ma/shim.cpp`).
+const PACK: u32 = 1;
+const EVACUATE: u32 = 2;
+
 /// How the heaps are cut, kept and given back, for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Policy {
@@ -118,6 +150,10 @@ pub(crate) struct Policy {
     /// under it (`crate::cardmem::spare_blocks`).
     pub(crate) tight_spares: usize,
     pub(crate) room_spares: usize,
+    /// Bytes a second of shown textures moved out of nearly empty heaps
+    /// into fuller ones while the use is past the target (`crate::mips`
+    /// `evacuate`); 0: none are moved.
+    pub(crate) compact: u64,
 }
 
 impl Default for Policy {
@@ -129,6 +165,7 @@ impl Default for Policy {
             release: false,
             tight_spares: crate::cardmem::SPARES_TIGHT,
             room_spares: crate::cardmem::SPARES_ROOM,
+            compact: 0,
         }
     }
 }
@@ -144,14 +181,18 @@ pub(crate) struct Asked<'a> {
     /// `LARP_TEXHEAP_SPARES`: empty heaps a pool keeps past the target, 1 to
     /// 64 (never none: a heap given back the moment it empties may be read).
     pub(crate) spares: Option<&'a str>,
+    /// `LARP_TEXHEAP_COMPACT_MB`: megabytes a second of shown textures moved
+    /// out of nearly empty heaps past the target, 0 (none) to 1024.
+    pub(crate) compact_mb: Option<&'a str>,
 }
 
 /// The policy for a card of `dedicated` bytes (0: not known) with what the
 /// launch asked. A small card ([`SMALL_CARD`] or less) gets
 /// [`SMALL_CARD_BLOCK`] heaps, the giving back, and its room's spares held
-/// to [`SMALL_CARD_ROOM_BYTES`] a pool; any other card the defaults as
-/// before. Past the target a pool keeps [`crate::cardmem::SPARES_TIGHT`]
-/// empty heaps either way.
+/// to [`SMALL_CARD_ROOM_BYTES`] a pool, and [`SMALL_CARD_COMPACT_MB`] a
+/// second of shown textures moved out of nearly empty heaps; any other card
+/// the defaults as before (nothing moved unless asked). Past the target a
+/// pool keeps [`crate::cardmem::SPARES_TIGHT`] empty heaps either way.
 pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
     let small = dedicated != 0 && dedicated <= SMALL_CARD;
     let block = asked
@@ -176,7 +217,14 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
     } else {
         crate::cardmem::SPARES_ROOM.max(tight_spares)
     };
-    Policy { small, block, release, tight_spares, room_spares }
+    let compact = asked
+        .compact_mb
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|mb| *mb <= COMPACT_MOST_MB)
+        .unwrap_or(if small { SMALL_CARD_COMPACT_MB } else { 0 })
+        << 20;
+    Policy { small, block, release, tight_spares, room_spares, compact }
 }
 
 /// The policy chosen at the allocator's making.
@@ -224,10 +272,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
                     let policy = *POLICY.get_or_init(|| {
-                        let (block_mb, release, spares) = (
+                        let (block_mb, release, spares, compact_mb) = (
                             std::env::var("LARP_TEXHEAP_BLOCK_MB").ok(),
                             std::env::var("LARP_TEXHEAP_RELEASE").ok(),
                             std::env::var("LARP_TEXHEAP_SPARES").ok(),
+                            std::env::var("LARP_TEXHEAP_COMPACT_MB").ok(),
                         );
                         policy_for(
                             dedicated,
@@ -235,6 +284,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                                 block_mb: block_mb.as_deref(),
                                 release: release.as_deref(),
                                 spares: spares.as_deref(),
+                                compact_mb: compact_mb.as_deref(),
                             },
                         )
                     });
@@ -245,12 +295,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         release = policy.release,
                         tight_spares = policy.tight_spares,
                         room_spares = policy.room_spares,
-                        "placed textures: heap policy (LARP_TEXHEAP_BLOCK_MB, LARP_TEXHEAP_RELEASE, LARP_TEXHEAP_SPARES; \
-                         a card of {} MB or less: {} MB heaps, giving back, {} MB of empty heaps a pool under the \
-                         target)",
+                        compact_mb_per_s = policy.compact >> 20,
+                        "placed textures: heap policy (LARP_TEXHEAP_BLOCK_MB, LARP_TEXHEAP_RELEASE, LARP_TEXHEAP_SPARES, \
+                         LARP_TEXHEAP_COMPACT_MB; a card of {} MB or less: {} MB heaps, giving back, {} MB of empty \
+                         heaps a pool under the target, {} MB/s of shown textures moved out of nearly empty heaps past \
+                         it)",
                         SMALL_CARD >> 20,
                         SMALL_CARD_BLOCK >> 20,
-                        SMALL_CARD_ROOM_BYTES >> 20
+                        SMALL_CARD_ROOM_BYTES >> 20,
+                        SMALL_CARD_COMPACT_MB
                     );
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), policy.block, &mut allocator).ok()?;
@@ -276,10 +329,44 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+thread_local! {
+    /// While a texture is moved out of a heap on this thread
+    /// ([`evacuating`]): that heap and the bytes taken in it.
+    static EVACUATING: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, whose host textures placed on this thread (through
+/// [`texture`]) are textures moved out of the heap `avoid`, which has
+/// `floor` bytes taken: each is placed only in a heap there is with more
+/// bytes taken, never in one made for it, else it is not made (module
+/// comment, "Moving out").
+pub(crate) fn evacuating<R>(avoid: u64, floor: u64, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<(u64, u64)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EVACUATING.with(|e| e.set(self.0));
+        }
+    }
+    let _reset = Reset(EVACUATING.with(|e| e.replace(Some((avoid, floor)))));
+    f()
+}
+
+/// The shim's placement mode, `avoid` and `floor` for a texture placed now:
+/// moved out of a heap ([`evacuating`]), or packed best fit where no heap
+/// may be made for it (`grow` false: the use near the target).
+fn placement(grow: bool, evacuating: Option<(u64, u64)>) -> (u32, u64, u64) {
+    match evacuating {
+        Some((avoid, floor)) => (EVACUATE, avoid, floor),
+        None if !grow => (PACK, 0, 0),
+        None => (0, 0, 0),
+    }
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// it; a texture moved out of a heap ([`evacuating`]) that finds no room
+/// is `None` with nothing said (counted by the mover).
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
@@ -289,7 +376,12 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block());
+    let moving = EVACUATING.with(std::cell::Cell::get);
+    let grow = moving.is_none() && crate::cardmem::may_grow(block());
+    let (mode, avoid, floor) = placement(grow, moving);
+    if mode == PACK {
+        crate::cardmem::add(crate::cardmem::PLACED_PACKED, 1);
+    }
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -299,12 +391,18 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            mode,
+            avoid,
+            floor,
             &mut texture,
             &mut bytes,
             &mut how,
             &mut saved,
         )
     };
+    if moving.is_some() && (made.is_err() || texture.is_null()) {
+        return None;
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -374,6 +472,16 @@ pub(crate) fn keep_spares(count: usize) {
     unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
 }
 
+/// The pools' heaps are looked at fullest first from now on (the shim's
+/// `larp_d3d12ma_sort`): the order a new texture's best fit and a moved
+/// texture go by. A pass over the heaps under the pools' locks: asked now
+/// and then past the target (`crate::mips` `evacuate`), not per texture.
+pub(crate) fn sort_blocks() {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_sort(allocator.0) };
+}
+
 /// Where a placed texture's memory lies ([`piece_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Piece {
@@ -418,7 +526,11 @@ mod policy_tests {
     const RTX_4050_LAPTOP: u64 = 5920 * MIB;
 
     fn ask<'a>(block_mb: Option<&'a str>, release: Option<&'a str>, spares: Option<&'a str>) -> Asked<'a> {
-        Asked { block_mb, release, spares }
+        Asked { block_mb, release, spares, compact_mb: None }
+    }
+
+    fn compact(dedicated: u64, value: Option<&str>) -> u64 {
+        policy_for(dedicated, Asked { compact_mb: value, ..Asked::default() }).compact >> 20
     }
 
     #[test]
@@ -432,7 +544,48 @@ mod policy_tests {
             assert_eq!(p.tight_spares, 2);
             // 128 MiB of empty heaps a pool under the target: 8 of 16 MiB.
             assert_eq!(p.room_spares, 8);
+            // Shown textures moved out of nearly empty heaps past the target.
+            assert_eq!(p.compact, SMALL_CARD_COMPACT_MB << 20);
         }
+    }
+
+    #[test]
+    fn moving_out_is_on_by_default_on_a_small_card_only_and_the_launch_says_its_rate() {
+        assert_eq!(compact(RTX_4050_LAPTOP, None), 96);
+        assert!((64..=128).contains(&SMALL_CARD_COMPACT_MB));
+        assert_eq!(compact(8188 * MIB, None), 0);
+        assert_eq!(compact(0, None), 0);
+        assert_eq!(compact(RTX_4050_LAPTOP, Some("0")), 0, "LARP_TEXHEAP_COMPACT_MB=0 opts out");
+        assert_eq!(compact(RTX_4050_LAPTOP, Some(" 128 ")), 128);
+        assert_eq!(compact(8188 * MIB, Some("64")), 64, "a larger card moves only when asked");
+        assert_eq!(compact(RTX_4050_LAPTOP, Some("1024")), 1024);
+        for bad in ["1025", "fast", "-1", ""] {
+            assert_eq!(compact(RTX_4050_LAPTOP, Some(bad)), 96, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_texture_is_packed_where_no_heap_may_be_made_and_a_moved_one_is_placed_uphill_only() {
+        assert_eq!(placement(true, None), (0, 0, 0));
+        assert_eq!(placement(false, None), (PACK, 0, 0));
+        // Moving out wins over packing, with the heap it leaves and its bytes.
+        assert_eq!(placement(false, Some((0xabc0, 3 * MIB))), (EVACUATE, 0xabc0, 3 * MIB));
+        assert_eq!(placement(true, Some((0xabc0, 0))), (EVACUATE, 0xabc0, 0));
+    }
+
+    #[test]
+    fn evacuating_is_scoped_to_the_call_and_nests() {
+        assert_eq!(EVACUATING.with(std::cell::Cell::get), None);
+        let seen = evacuating(1, 2, || {
+            let outer = EVACUATING.with(std::cell::Cell::get);
+            let inner = evacuating(3, 4, || EVACUATING.with(std::cell::Cell::get));
+            (outer, inner, EVACUATING.with(std::cell::Cell::get))
+        });
+        assert_eq!(seen, (Some((1, 2)), Some((3, 4)), Some((1, 2))));
+        assert_eq!(EVACUATING.with(std::cell::Cell::get), None);
+        // Reset on unwinding too.
+        let _ = std::panic::catch_unwind(|| evacuating(5, 6, || panic!("moved")));
+        assert_eq!(EVACUATING.with(std::cell::Cell::get), None);
     }
 
     #[test]

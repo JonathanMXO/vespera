@@ -199,7 +199,20 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
+    if sorts_heaps(figures, frame) {
+        crate::texheap::sort_blocks();
+    }
     (figures, heaps)
+}
+
+/// Every how many frames the streamed textures' heaps are put in order,
+/// fullest first, while the use is past the target (`crate::texheap`,
+/// "Packing").
+const SORT_EVERY: u64 = 16;
+
+/// Whether the look of `frame` puts the heaps in order ([`SORT_EVERY`]).
+fn sorts_heaps(figures: Option<Figures>, frame: u64) -> bool {
+    figures.is_some_and(|f| f.used > f.target()) && frame.is_multiple_of(SORT_EVERY)
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -357,7 +370,17 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 pub(crate) const HEAPS_GIVEN_BACK: usize = 9;
 pub(crate) const HEAPS_GIVEN_BACK_BYTES: usize = 10;
 pub(crate) const SPARSE_DROPPED: usize = 11;
-const COUNTS: usize = 12;
+/// Streamed textures placed best fit in the fullest heaps, no heap being
+/// allowed for them (`crate::texheap`, "Packing").
+pub(crate) const PLACED_PACKED: usize = 12;
+/// Nearly empty heaps chosen to be emptied past the target, shown textures
+/// moved out of them into fuller heaps and their bytes, and moves with no
+/// room uphill (`crate::mips` `evacuate`).
+pub(crate) const EVACUATE_HEAPS: usize = 13;
+pub(crate) const EVACUATED: usize = 14;
+pub(crate) const EVACUATED_BYTES: usize = 15;
+pub(crate) const EVACUATE_NO_ROOM: usize = 16;
+const COUNTS: usize = 17;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -396,10 +419,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             if crate::texheap::release_on() {
                 format!(
                     "; since the last line {} heaps given back as kept textures alone held them ({} MB), {} kept \
-                     textures dropped first as their heaps were nearly empty",
+                     textures dropped first as their heaps were nearly empty; {} nearly empty heaps emptied by \
+                     moving {} shown textures ({} MB) into fuller ones, {} with no room there",
                     c[HEAPS_GIVEN_BACK],
                     mb(c[HEAPS_GIVEN_BACK_BYTES]),
-                    c[SPARSE_DROPPED]
+                    c[SPARSE_DROPPED],
+                    c[EVACUATE_HEAPS],
+                    c[EVACUATED],
+                    mb(c[EVACUATED_BYTES]),
+                    c[EVACUATE_NO_ROOM]
                 )
             } else {
                 String::new()
@@ -410,7 +438,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB, {} best fit in the fullest heaps",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -425,6 +453,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[PLACED_PACKED],
     )
 }
 
@@ -485,6 +514,17 @@ mod tests {
         assert_eq!(spare_blocks_for(figures(5152 << 20, target), 8, 2), 8);
         assert_eq!(spare_blocks_for(figures(5152 << 20, target + 1), 8, 2), 2);
         assert_eq!(spare_blocks_for(None, 8, 3), 3);
+    }
+
+    #[test]
+    fn the_heaps_are_put_in_order_now_and_then_past_the_target_only() {
+        use super::{SORT_EVERY, sorts_heaps};
+        let target = figures(5152 << 20, 0).unwrap().target();
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), 0));
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7));
+        assert!(!sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7 + 1));
+        assert!(!sorts_heaps(figures(5152 << 20, target), 0));
+        assert!(!sorts_heaps(None, 0));
     }
 
     #[test]
