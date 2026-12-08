@@ -1470,6 +1470,78 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The preparing of submissions since the last logged frame line, by
+/// phase, in microseconds ([`prep_parts_line`]): the write watch asked
+/// once; the lists' steps (refreshes, preludes) and their batch; the
+/// snapshots of what shaders may write; uploads (pieces, buffer objects
+/// used under an open lock, taken buffers, the fed heap, tile mappings);
+/// the textures of the title's events with the mip handles' copies; the
+/// card's compare set up; and of those phases the waits for flights in
+/// the air, which the preparing figure leaves out. Apart, inside the
+/// textures': the mip handles' look at the card's memory and moves
+/// (`crate::mips::submission`). Test #7 had 27-41 ms of preparing a frame
+/// with nothing on the line to say where.
+static PREP_US: [std::sync::atomic::AtomicU64; PREP_PARTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS];
+const PREP_WATCH: usize = 0;
+const PREP_STEPS: usize = 1;
+const PREP_SNAPSHOTS: usize = 2;
+const PREP_UPLOADS: usize = 3;
+const PREP_TEXTURES: usize = 4;
+const PREP_MIPS: usize = 5;
+const PREP_CARD: usize = 6;
+const PREP_WAITS: usize = 7;
+const PREP_PARTS: usize = 8;
+
+/// The time from the last lap, added to a phase of [`PREP_US`].
+struct Laps(std::time::Instant);
+
+impl Laps {
+    fn lap(&mut self, part: usize) {
+        let now = std::time::Instant::now();
+        PREP_US[part].fetch_add(now.saturating_duration_since(self.0).as_micros() as u64, Ordering::Relaxed);
+        self.0 = now;
+    }
+}
+
+/// The frame line's breakdown of the preparing ([`PREP_US`], taken) over
+/// `frames` frames, in ms a frame.
+fn prep_parts_line(us: [u64; PREP_PARTS], frames: f64) -> String {
+    let ms = |part: usize| if frames > 0.0 { us[part] as f64 / 1e3 / frames } else { 0.0 };
+    format!(
+        "  preparing by phase, ms a frame: write watch {:.1}, steps {:.1}, snapshots {:.1}, uploads {:.1}, textures \
+         {:.1} (of it the mip handles' look and moves {:.1}), the card's compare {:.1}; of these, waits for flights in \
+         the air {:.1} (not in the preparing figure)",
+        ms(PREP_WATCH),
+        ms(PREP_STEPS),
+        ms(PREP_SNAPSHOTS),
+        ms(PREP_UPLOADS),
+        ms(PREP_TEXTURES),
+        ms(PREP_MIPS),
+        ms(PREP_CARD),
+        ms(PREP_WAITS),
+    )
+}
+
+#[cfg(test)]
+mod prep_parts_tests {
+    use super::{PREP_MIPS, PREP_PARTS, PREP_TEXTURES, PREP_WAITS, PREP_WATCH, prep_parts_line};
+
+    #[test]
+    fn the_phases_are_given_in_ms_a_frame_and_nothing_with_no_frames() {
+        let mut us = [0u64; PREP_PARTS];
+        us[PREP_WATCH] = 2_000;
+        us[PREP_TEXTURES] = 300_000;
+        us[PREP_MIPS] = 250_000;
+        us[PREP_WAITS] = 10_000;
+        let line = prep_parts_line(us, 10.0);
+        assert!(line.contains("write watch 0.2,"), "{line}");
+        assert!(line.contains("textures 30.0 (of it the mip handles' look and moves 25.0)"), "{line}");
+        assert!(line.contains("waits for flights in the air 1.0 "), "{line}");
+        assert!(prep_parts_line(us, 0.0).contains("textures 0.0"));
+    }
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -7805,8 +7877,11 @@ impl Host {
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-        // The kept textures' look at the card's memory, once a submission.
+        // The kept textures' look at the card's memory, once a submission
+        // (and the moves out of nearly empty heaps, once a frame).
+        let looked = std::time::Instant::now();
         crate::mips::submission();
+        PREP_US[PREP_MIPS].fetch_add(looked.elapsed().as_micros() as u64, Ordering::Relaxed);
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
@@ -10051,6 +10126,8 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // Where the preparing's time goes, by phase (`PREP_US`).
+        let mut laps = Laps(started);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -10147,6 +10224,7 @@ impl Host {
                 }
             });
         }
+        laps.lap(PREP_WATCH);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -10234,6 +10312,7 @@ impl Host {
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        laps.lap(PREP_STEPS);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -10247,6 +10326,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        laps.lap(PREP_SNAPSHOTS);
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -10265,8 +10345,10 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        laps.lap(PREP_UPLOADS);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        laps.lap(PREP_TEXTURES);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10324,6 +10406,7 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        laps.lap(PREP_UPLOADS);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -10331,6 +10414,8 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        laps.lap(PREP_CARD);
+        PREP_US[PREP_WAITS].fetch_add(settled.as_micros() as u64, Ordering::Relaxed);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -14009,6 +14094,12 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            // (After Reflex's: the card's memory alone comes between the
+            // frame line and it.)
+            tracing::info!(
+                "{}",
+                prep_parts_line(std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed)), line_frames)
+            );
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
