@@ -195,8 +195,8 @@
 //! `LARP_TEXHEAP_COMPACT_MB`, `0` turns it off). What the rule above leaves
 //! is heaps a few shown textures hold: at the 3 fps wall of an 84-minute
 //! run on a 6 GB card (Test #6) 691 MB of the heaps were free space in
-//! heaps of 16 MiB held that way. Past the target, once a submission
-//! ([`evacuate`]), such a heap (a quarter or less taken) whose bytes are
+//! heaps of 16 MiB held that way. Past the target, once a frame at the
+//! first submission of it ([`evacuate`]), such a heap (a quarter or less taken) whose bytes are
 //! all shown textures that can be moved and kept ones is emptied, the one
 //! with the fewest bytes taken first: its kept textures are dropped, and
 //! each shown one is moved as a change of the handle that keeps all its
@@ -217,7 +217,12 @@
 //! between the choice and the exchange (all checked again under the
 //! handles' lock); never a loaded handle's (resource objects at the handle
 //! name it) nor one the CPU reads. The bytes moved are dosed by the rate,
-//! at most [`MOVE_MOST`] textures a submission.
+//! at most [`MOVE_MOST`] textures a frame, and the pass is held to
+//! [`PASS_BUDGET_US`] of the submitting thread's time: it runs inside a
+//! submission's preparing (`Host::texture_send`), and once a submission it
+//! took that preparing from 6 to 27-41 ms (Test #7, a 6 GB card past its
+//! target for the whole session, a few thousand shown textures swept and
+//! summed again at every one of a frame's submissions).
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -2056,18 +2061,40 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`), and the shown textures moved out of nearly empty
-/// heaps then ([`evacuate`]).
+/// heaps at the first submission of a frame ([`evacuate`]).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
-    evacuate();
+    let frame = crate::frame::current();
+    if claims_pass(&EVACUATED_FRAME, frame) {
+        evacuate(frame);
+    }
+}
+
+/// The frame of the last pass of [`evacuate`], plus one (0: none yet).
+static EVACUATED_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the caller makes `frame`'s pass: the first to ask in a frame
+/// does, with no lock taken (a frame has tens of submissions; the pass
+/// sweeps and weighs every shown texture seen).
+fn claims_pass(last: &AtomicU64, frame: u64) -> bool {
+    let mark = frame.wrapping_add(1);
+    let was = last.load(Relaxed);
+    was != mark && last.compare_exchange(was, mark, Relaxed, Relaxed).is_ok()
 }
 
 /// Slots of handles looked at for where their texture lies, at most, a
-/// submission past the target ([`Mover::sweep`]).
-const SWEEP: usize = 512;
-/// Shown textures moved out of a heap at most a submission: each is a host
+/// frame past the target ([`Mover::sweep`]).
+const SWEEP: usize = 256;
+/// Shown textures moved out of a heap at most a frame: each is a host
 /// texture placed on the submitting thread.
-const MOVE_MOST: usize = 8;
+const MOVE_MOST: usize = 4;
+/// The submitting thread's time a pass may take, in microseconds: no more
+/// textures are placed past it ([`within_budget`]); what was planned and
+/// not placed goes back to the rate.
+const PASS_BUDGET_US: u64 = 500;
+/// Frames between two weighings of every heap seen for a new one to empty
+/// ([`Mover::choose`]); the heap being emptied is looked at every pass.
+const CHOOSE_EVERY: u64 = 8;
 /// Frames a heap a texture could not be moved out of is let be.
 const COOL_FRAMES: u64 = 120;
 /// The seconds of the rate a quiet stretch carries over ([`refill`]).
@@ -2131,10 +2158,11 @@ struct Move {
 struct Mover {
     /// The next slot index a sweep looks at.
     cursor: usize,
-    /// Where the shown textures seen lie, by slot index, and the slot
-    /// indices by heap.
+    /// Where the shown textures seen lie, by slot index, and by heap what
+    /// was seen in it ([`Seen`]'s, summed as they come and go: a pass
+    /// weighs the heaps with no walk over the textures).
     at: HashMap<u32, Seen>,
-    by_unit: HashMap<u64, BTreeSet<u32>>,
+    by_unit: HashMap<u64, UnitSeen>,
     /// The heap being emptied.
     current: Option<u64>,
     /// Heaps let be until a frame.
@@ -2142,6 +2170,18 @@ struct Mover {
     /// Bytes that may be moved now, and when they were last added to.
     tokens: u64,
     at_ms: Option<u64>,
+    /// The frame from which a new heap to empty may be chosen
+    /// ([`CHOOSE_EVERY`]).
+    choose_at: u64,
+}
+
+/// The shown textures seen in one heap: their slot indices, their bytes,
+/// and the heap's size.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct UnitSeen {
+    indices: BTreeSet<u32>,
+    shown: u64,
+    size: u64,
 }
 
 /// The shown texture of `r` and its shape and first level, if it may be
@@ -2164,19 +2204,28 @@ fn movable(store: &Store, r: &Record) -> Option<(Arc<Hosted>, Arc<Shape>, u32)> 
 
 impl Mover {
     fn forget(&mut self, index: u32) {
-        if let Some(seen) = self.at.remove(&index)
-            && let Some(set) = self.by_unit.get_mut(&seen.piece.unit)
-        {
-            set.remove(&index);
-            if set.is_empty() {
+        let Some(seen) = self.at.remove(&index) else { return };
+        if let Some(u) = self.by_unit.get_mut(&seen.piece.unit) {
+            u.indices.remove(&index);
+            u.shown = u.shown.saturating_sub(seen.piece.bytes);
+            if u.indices.is_empty() {
                 self.by_unit.remove(&seen.piece.unit);
             }
         }
     }
 
+    fn note(&mut self, index: u32, seen: Seen) {
+        self.forget(index);
+        self.at.insert(index, seen);
+        let u = self.by_unit.entry(seen.piece.unit).or_default();
+        u.indices.insert(index);
+        u.shown += seen.piece.bytes;
+        u.size = seen.piece.size;
+    }
+
     /// Looks at up to [`SWEEP`] slots from the cursor: where each movable
     /// shown texture lies (a texture's piece is asked once while it is
-    /// shown).
+    /// shown; one seen as before is left as it is).
     fn sweep(&mut self, slots: &[Slot], store: &Store) {
         if slots.is_empty() {
             return;
@@ -2188,72 +2237,81 @@ impl Mover {
             let index = self.cursor as u32;
             self.cursor += 1;
             let slot = &slots[index as usize];
-            let found = slot.record.as_ref().and_then(|r| movable(store, r)).and_then(|(hosted, ..)| {
-                let handle = handle_of(index, slot.generation);
-                let ptr = Arc::as_ptr(&hosted) as usize;
-                match self.at.get(&index) {
-                    Some(s) if s.handle == handle && s.hosted == ptr => Some(*s),
-                    _ => crate::texheap::piece_of(hosted.made()?).map(|piece| Seen { handle, hosted: ptr, piece }),
-                }
-            });
-            self.forget(index);
-            if let Some(seen) = found {
-                self.at.insert(index, seen);
-                self.by_unit.entry(seen.piece.unit).or_default().insert(index);
+            let handle = handle_of(index, slot.generation);
+            let Some(hosted) = slot.record.as_ref().and_then(|r| movable(store, r)).map(|(hosted, ..)| hosted) else {
+                self.forget(index);
+                continue;
+            };
+            let ptr = Arc::as_ptr(&hosted) as usize;
+            if self.at.get(&index).is_some_and(|s| s.handle == handle && s.hosted == ptr) {
+                continue;
+            }
+            match hosted.made().and_then(crate::texheap::piece_of) {
+                Some(piece) => self.note(index, Seen { handle, hosted: ptr, piece }),
+                None => self.forget(index),
             }
         }
     }
 
-    /// The heap to empty now: the one being emptied while it still holds
-    /// what can be moved, else a new one ([`heap_to_empty`]) of the heaps
+    /// The heap to empty now and its bytes taken: the one being emptied
+    /// while all it holds can still be moved, else, every
+    /// [`CHOOSE_EVERY`] frames, a new one ([`heap_to_empty`]) of the heaps
     /// seen, with the store's kept textures counted as movable.
     fn choose(&mut self, store: &Store, frame: u64) -> Option<(u64, u64)> {
+        if let Some(current) = self.current {
+            let shown = self.by_unit.get(&current).map_or(0, |u| u.shown);
+            let mut live = [0];
+            crate::texheap::live(&[current], &mut live);
+            if live[0] > 0 && shown >= live[0] {
+                return Some((current, live[0]));
+            }
+            self.current = None;
+        }
+        if frame < self.choose_at {
+            return None;
+        }
+        self.choose_at = frame + CHOOSE_EVERY;
         self.cool.retain(|_, until| *until > frame);
-        let kept = store.kept_units();
         let keys: Vec<u64> = self.by_unit.keys().copied().filter(|u| !self.cool.contains_key(u)).collect();
         if keys.is_empty() {
             return None;
         }
+        let kept = store.kept_units();
         let mut live = vec![0; keys.len()];
         crate::texheap::live(&keys, &mut live);
         let units: Vec<Sparse> = keys
             .iter()
             .zip(&live)
             .map(|(&unit, &live)| {
-                let indices = &self.by_unit[&unit];
-                let first = indices.iter().next().and_then(|i| self.at.get(i));
-                let shown: u64 = indices.iter().filter_map(|i| self.at.get(i)).map(|s| s.piece.bytes).sum();
-                Sparse {
-                    unit,
-                    size: first.map_or(0, |s| s.piece.size),
-                    live,
-                    movable: shown + kept.get(&unit).map_or(0, |k| k.kept),
-                }
+                let seen = &self.by_unit[&unit];
+                Sparse { unit, size: seen.size, live, movable: seen.shown + kept.get(&unit).map_or(0, |k| k.kept) }
             })
             .collect();
-        if let Some(current) = self.current
-            && let Some(u) = units.iter().find(|u| u.unit == current && u.live > 0 && u.movable >= u.live)
-        {
-            return Some((u.unit, u.live));
-        }
         let unit = heap_to_empty(&units, crate::texheap::block())?;
         let live = units.iter().find(|u| u.unit == unit).map_or(0, |u| u.live);
         Some((unit, live))
     }
 }
 
+/// Whether a pass begun at `began_us` may place another texture at `now_us`
+/// ([`PASS_BUDGET_US`]); the first is always placed, so a pass moves on.
+fn within_budget(began_us: u64, now_us: u64, placed: usize) -> bool {
+    placed == 0 || now_us.saturating_sub(began_us) < PASS_BUDGET_US
+}
+
 /// Past the target, moves shown textures out of a nearly empty heap into
 /// fuller ones (module comment, "Shown textures moved out"), with the
 /// rate's bytes: planned under the handles' lock, the new textures made
-/// with none held (the host's placement may take its own locks), the
-/// exchanges made under it again with each handle checked anew.
-fn evacuate() {
+/// with none held (the host's placement may take its own locks) while the
+/// pass is within [`PASS_BUDGET_US`], the exchanges made under it again
+/// with each handle checked anew. Once a frame ([`submission`]).
+fn evacuate(frame: u64) {
     let policy = crate::texheap::policy();
     if policy.compact == 0 {
         return;
     }
+    let began = crate::host::now_us();
     let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    let frame = crate::frame::current();
     let now = crate::host::now_ms();
     let mut moves = with_mips(|m| {
         let mover = &mut m.mover;
@@ -2266,7 +2324,6 @@ fn evacuate() {
         (mover.tokens, mover.at_ms) = (refill(mover.tokens, policy.compact, elapsed), Some(now));
         mover.sweep(&m.slots, &m.store);
         let Some((unit, live)) = mover.choose(&m.store, frame) else {
-            mover.current = None;
             return Vec::new();
         };
         if mover.current != Some(unit) {
@@ -2284,7 +2341,7 @@ fn evacuate() {
                 m.store.drop_kept(since, name, frame, false);
             }
         }
-        let indices: Vec<u32> = mover.by_unit.get(&unit).map(|s| s.iter().copied().collect()).unwrap_or_default();
+        let indices: Vec<u32> = mover.by_unit.get(&unit).map(|u| u.indices.iter().copied().collect()).unwrap_or_default();
         let mut moves = Vec::new();
         for index in indices {
             if moves.len() >= MOVE_MOST {
@@ -2312,23 +2369,33 @@ fn evacuate() {
         moves
     });
     if moves.is_empty() {
+        crate::cardmem::add(crate::cardmem::EVACUATE_US, crate::host::now_us().saturating_sub(began));
         return;
     }
     let _zone = larp_tracy::zone!("mips: shown textures moved out of a nearly empty heap");
-    // Made with no lock of the handles' held; a texture with no room for it
-    // is not made, and the heap is let be for a while.
-    let planned = moves.len();
+    // Made with no lock of the handles' held while the pass is within its
+    // time; a texture with no room for it is not made, and the heap is let
+    // be for a while. What is left unplaced goes back to the rate.
+    let (mut placed, mut no_room, mut unplaced) = (0usize, false, 0u64);
     moves.retain(|mv| {
-        let placed = crate::texheap::evacuating(mv.unit, mv.floor, || {
+        if no_room || !within_budget(began, crate::host::now_us(), placed) {
+            unplaced += mv.bytes;
+            return false;
+        }
+        let made = crate::texheap::evacuating(mv.unit, mv.floor, || {
             mv.new.texture(crate::texevents::Maker::Drain).is_some()
         });
-        if !placed {
+        if made {
+            placed += 1;
+        } else {
             crate::cardmem::add(crate::cardmem::EVACUATE_NO_ROOM, 1);
+            no_room = true;
+            unplaced += mv.bytes;
         }
-        placed
+        made
     });
-    let no_room = moves.len() < planned;
     with_mips(|m| {
+        m.mover.tokens = m.mover.tokens.saturating_add(unplaced);
         if no_room && let Some(unit) = m.mover.current.take() {
             m.mover.cool.insert(unit, frame + COOL_FRAMES);
         }
@@ -2340,6 +2407,7 @@ fn evacuate() {
             crate::cardmem::add(crate::cardmem::EVACUATED_BYTES, mv.bytes);
         }
     });
+    crate::cardmem::add(crate::cardmem::EVACUATE_US, crate::host::now_us().saturating_sub(began));
 }
 
 /// The moved texture `mv.new` (made) is its handle's from now on, after a
@@ -2379,7 +2447,10 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
 
 #[cfg(test)]
 mod mover_tests {
-    use super::{BURST_SECONDS, Sparse, heap_to_empty, refill};
+    use super::{
+        BURST_SECONDS, Mover, PASS_BUDGET_US, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, refill, within_budget,
+    };
+    use std::sync::atomic::AtomicU64;
 
     const MB: u64 = 1 << 20;
     const BLOCK: u64 = 16 * MB;
@@ -2426,6 +2497,53 @@ mod mover_tests {
         assert_eq!(refill(0, rate, 60_000), rate * BURST_SECONDS);
         assert_eq!(refill(rate, rate, 1000), rate * BURST_SECONDS);
         assert_eq!(refill(5, 0, 1000), 0, "a rate of 0 moves nothing");
+    }
+
+    #[test]
+    fn one_pass_a_frame_however_many_submissions_it_has() {
+        // Test #7: the pass at every submission of a frame took preparing
+        // from 6 to 27-41 ms.
+        let last = AtomicU64::new(0);
+        assert!(claims_pass(&last, 0), "frame 0 has its pass");
+        for _ in 0..40 {
+            assert!(!claims_pass(&last, 0));
+        }
+        assert!(claims_pass(&last, 1));
+        assert!(!claims_pass(&last, 1));
+        assert!(claims_pass(&last, 7), "frames skipped are no matter");
+        assert!(claims_pass(&last, u64::MAX), "no frame is taken for none");
+    }
+
+    #[test]
+    fn a_pass_places_no_more_once_its_time_is_spent_but_always_one() {
+        assert!(within_budget(1_000, 1_000, 0));
+        assert!(within_budget(1_000, 1_000 + PASS_BUDGET_US - 1, 3));
+        assert!(!within_budget(1_000, 1_000 + PASS_BUDGET_US, 1));
+        assert!(within_budget(1_000, 1_000 + 10 * PASS_BUDGET_US, 0), "the first moves the pass on");
+        assert!(within_budget(5_000, 1_000, 2), "a clock read out of order takes none of the time");
+    }
+
+    fn seen(handle: u64, unit: u64, bytes: u64) -> Seen {
+        Seen { handle, hosted: handle as usize, piece: crate::texheap::Piece { unit, bytes, size: BLOCK } }
+    }
+
+    #[test]
+    fn what_was_seen_in_a_heap_is_summed_as_it_comes_and_goes() {
+        let mut m = Mover::default();
+        m.note(1, seen(1, 10, MB));
+        m.note(2, seen(2, 10, 2 * MB));
+        m.note(3, seen(3, 20, MB));
+        assert_eq!(m.by_unit[&10], UnitSeen { indices: [1, 2].into(), shown: 3 * MB, size: BLOCK });
+        // Seen again elsewhere: it leaves the first heap.
+        m.note(2, seen(2, 20, 2 * MB));
+        assert_eq!(m.by_unit[&10].shown, MB);
+        assert_eq!(m.by_unit[&20].shown, 3 * MB);
+        m.forget(1);
+        assert!(!m.by_unit.contains_key(&10), "a heap with nothing seen goes");
+        m.forget(1);
+        m.forget(3);
+        m.forget(2);
+        assert!(m.by_unit.is_empty() && m.at.is_empty());
     }
 }
 
