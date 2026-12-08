@@ -620,4 +620,14 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
+
+    /// The two whole-wave programs taken from larp-dilih 1.2.3 (community patch): the deferred
+    /// lighting pass that writes the lit picture and the 64-lane trace pass of the ray-traced
+    /// local shadows. Without the rule each host wave of 32 lanes decided for its half of the
+    /// 8 x 8 tile, leaving flat 8 x 4-pixel blocks.
+    #[test]
+    fn the_lighting_and_local_shadow_trace_passes_run_wave_wide() {
+        assert_eq!(rule_of(0xf0c9_1b4d_2578_f5bf), Some(Rule::WaveWide));
+        assert_eq!(rule_of(0xeb9a_057a_81d1_8c42), Some(Rule::WaveWide));
+    }
 }
