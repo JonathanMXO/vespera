@@ -429,14 +429,16 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`), and the
+/// instant screenshot hotkey, F12 (`larp_gpu::capture::screenshot_key`).
+/// The title is not given either key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    // (The panel also reads the key itself now and then, for when the title does not poll.)
+    const F12: u8 = 0x7B;
+    // (Both also poll directly when the title is not polling keyboard input.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    larp_gpu::capture::screenshot_key(keys.iter().any(|k| k.virtual_key == F12));
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F12);
     keys
 }
 

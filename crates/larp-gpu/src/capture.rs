@@ -439,6 +439,198 @@ pub(crate) fn save_read_back(
     }
 }
 
+static SCREENSHOT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCREENSHOT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCREENSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the F12 screenshot hotkey state; each rising edge queues one full-resolution PNG.
+pub fn screenshot_key(down: bool) {
+    use std::sync::atomic::Ordering;
+    let was = SCREENSHOT_HELD.swap(down, Ordering::AcqRel);
+    if !was && down {
+        SCREENSHOT_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
+/// Polls F12 directly when our process owns the foreground window, so screenshots work even
+/// during loading screens, menus, or cutscenes when the title is not polling keyboard input.
+pub(crate) fn poll_screenshot_key() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const POLL_EVERY_MS: u64 = 40;
+    const VK_F12: i32 = 0x7B;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < POLL_EVERY_MS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of foreground window ownership and key state.
+    let ours = unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+    };
+    if ours {
+        // SAFETY: plain Win32 key state query.
+        screenshot_key(unsafe { GetAsyncKeyState(VK_F12) } as u16 & 0x8000 != 0);
+    } else {
+        SCREENSHOT_HELD.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Consumes a pending F12 screenshot request, if any.
+pub(crate) fn take_screenshot() -> bool {
+    SCREENSHOT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn resolve_screenshots_dir(
+    override_dir: Option<&std::ffi::OsStr>,
+    data_dir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(data) = data_dir.filter(|d| !d.is_empty()) {
+        let data_path = PathBuf::from(data);
+        if let Some(parent) = data_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return parent.join("screenshots");
+        }
+        return data_path.join("screenshots");
+    }
+    PathBuf::from("screenshots")
+}
+
+fn screenshots_dir() -> PathBuf {
+    resolve_screenshots_dir(
+        std::env::var_os("LARP_SCREENSHOTS_DIR").as_deref(),
+        std::env::var_os("LARP_DATA_DIR").as_deref(),
+    )
+}
+
+fn encode_full_res_raw(
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || pitch < w * 4 || rows.len() < pitch * h {
+        return None;
+    }
+    enum Mode {
+        Rgba8,
+        Bgra8,
+        Rgb10A2,
+    }
+    let mode = match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Mode::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Mode::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => Mode::Rgb10A2,
+        _ => return None,
+    };
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        let row = &rows[y * pitch..y * pitch + w * 4];
+        match mode {
+            Mode::Rgba8 => {
+                for p in row.chunks_exact(4) {
+                    raw.extend_from_slice(&p[..3]);
+                }
+            }
+            Mode::Bgra8 => {
+                for p in row.chunks_exact(4) {
+                    raw.extend([p[2], p[1], p[0]]);
+                }
+            }
+            Mode::Rgb10A2 => {
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let r = ((v & 0x3ff) >> 2) as u8;
+                    let g = (((v >> 10) & 0x3ff) >> 2) as u8;
+                    let b = (((v >> 20) & 0x3ff) >> 2) as u8;
+                    raw.extend([r, g, b]);
+                }
+            }
+        }
+    }
+    Some(raw)
+}
+
+/// Saves a full-resolution F12 screenshot from a completed backbuffer readback into `screenshots/`.
+pub(crate) fn save_screenshot_read_back(
+    frame: u64,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: GPU submission completed before this call; mapping covers footprint rows.
+    let raw = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let len = f.RowPitch as usize * f.Height as usize;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let raw = encode_full_res_raw(f.Format, f.Width, f.Height, f.RowPitch as usize, rows);
+        buffer.Unmap(0, None);
+        raw
+    };
+    let Some(raw) = raw else {
+        tracing::warn!(format = f.Format.0, "screenshot (F12): unsupported swapchain format");
+        return;
+    };
+    let dir = screenshots_dir();
+    let seq = SCREENSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: plain Win32 local-time query.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    let filename = format!(
+        "kestrel-{:04}{:02}{:02}-{:02}{:02}{:02}-f{frame}-{seq:02}.png",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    let path = dir.join(filename);
+    let (w, h) = (f.Width, f.Height);
+    let write = move || {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %e, dir = %dir.display(), "screenshot (F12): could not create folder");
+            return;
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::with_capacity(13);
+        header.extend(w.to_be_bytes());
+        header.extend(h.to_be_bytes());
+        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+        chunk(&mut png, b"IHDR", &header);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        chunk(&mut png, b"IDAT", idat);
+        chunk(&mut png, b"IEND", &[]);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::info!(path = %path.display(), width = w, height = h, "screenshot saved (F12)"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot (F12): write failed"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("kestrel-shot".into()).spawn(write) {
+        tracing::warn!(error = %e, "screenshot (F12): failed to spawn encoder thread");
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 /// Title textures a dumped frame ([`dumped`]) renders to or writes, in
 /// first-use order, saved
@@ -1652,5 +1844,58 @@ mod packed_bgr_tests {
                 "format {format}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn screenshots_dir_prefers_override_then_sibling_of_data_dir() {
+        assert_eq!(
+            resolve_screenshots_dir(Some(OsStr::new("custom/shots")), Some(OsStr::new("pkg/data"))),
+            PathBuf::from("custom/shots")
+        );
+        assert_eq!(
+            resolve_screenshots_dir(None, Some(OsStr::new("pkg/data"))),
+            PathBuf::from("pkg").join("screenshots")
+        );
+        assert_eq!(resolve_screenshots_dir(None, None), PathBuf::from("screenshots"));
+    }
+
+    #[test]
+    fn encode_full_res_raw_handles_rgba_bgra_and_rgb10a2() {
+        let rgba = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        assert_eq!(
+            encode_full_res_raw(DXGI_FORMAT_R8G8B8A8_UNORM, 2, 1, 8, &rgba),
+            Some(vec![0, 10, 20, 30, 40, 50, 60])
+        );
+        assert_eq!(
+            encode_full_res_raw(DXGI_FORMAT_B8G8R8A8_UNORM, 2, 1, 8, &rgba),
+            Some(vec![0, 30, 20, 10, 60, 50, 40])
+        );
+        // R=1023 -> 255, G=512 -> 128, B=256 -> 64
+        let packed = (1023u32) | (512u32 << 10) | (256u32 << 20) | (3u32 << 30);
+        assert_eq!(
+            encode_full_res_raw(DXGI_FORMAT_R10G10B10A2_UNORM, 1, 1, 4, &packed.to_le_bytes()),
+            Some(vec![0, 255, 128, 64])
+        );
+    }
+
+    #[test]
+    fn screenshot_key_triggers_once_per_press() {
+        screenshot_key(false);
+        let _ = take_screenshot();
+        screenshot_key(true);
+        assert!(take_screenshot());
+        // Holding F12 must not fire again until released.
+        screenshot_key(true);
+        assert!(!take_screenshot());
+        screenshot_key(false);
+        screenshot_key(true);
+        assert!(take_screenshot());
+        screenshot_key(false);
     }
 }
