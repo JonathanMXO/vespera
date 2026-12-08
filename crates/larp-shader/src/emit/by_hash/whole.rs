@@ -36,6 +36,24 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
+    // groups of 8 x 8: one console wave a tile). Found from a frame capture (community patch,
+    // nullpaste.org/rAgI_uV_eEkj): without a rule the picture had flat 8 x 4-pixel blocks (one
+    // host wave of 32 lanes, half the tile) left unlit in shadowed and lit places alike. Not read
+    // from its code: the rule is tried first, and the translation goes on as before if it does
+    // not take.
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // The one 64-lane program among the ray-traced local shadows' trace passes (its siblings
+    // 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355 and
+    // dbdbf36298727135 have replacements; e6ac855a4cddb16d is a 32-lane program). One console
+    // wave of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list): its lanes' ballots,
+    // reductions and first-lane reads decide for the tile, and it writes the tile's word of the
+    // per-light grid (11520 x 136, R32) the light passes read to take a flat value or an atlas
+    // slot. Without a rule it was taken last of all with each host wave on its own: each 8 x 4
+    // half decided for the tile, and the half that wrote last left the other half's pixels flat
+    // (8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low). Same
+    // source.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
