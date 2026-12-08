@@ -1480,7 +1480,13 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// the air, which the preparing figure leaves out. Apart, inside the
 /// textures': the mip handles' look at the card's memory and moves
 /// (`crate::mips::submission`). Test #7 had 27-41 ms of preparing a frame
-/// with nothing on the line to say where.
+/// with nothing on the line to say where. Apart, inside the uploads': the
+/// buffer objects a list used under an open write lock, each read whole
+/// from title memory and sent up at the submission
+/// (`crate::shadow::object_written`); and the tile mappings of reserved
+/// buffers (`crate::sparse::send`, `UpdateTileMappings` on the graphics
+/// queue). Test #8 had 6.0-9.6 ms of uploads a frame while driving with
+/// 0.3 MB of copies, and nothing to say which.
 static PREP_US: [std::sync::atomic::AtomicU64; PREP_PARTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS];
 const PREP_WATCH: usize = 0;
@@ -1491,7 +1497,22 @@ const PREP_TEXTURES: usize = 4;
 const PREP_MIPS: usize = 5;
 const PREP_CARD: usize = 6;
 const PREP_WAITS: usize = 7;
-const PREP_PARTS: usize = 8;
+const PREP_OPEN_USES: usize = 8;
+const PREP_TILES: usize = 9;
+const PREP_PARTS: usize = 10;
+
+/// Of [`PREP_OPEN_USES`]: the objects sent up at submissions and their
+/// bytes, since the last line.
+static PREP_OPEN_SENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `f`'s time added to phase `part` of [`PREP_US`] (a part inside another
+/// phase, whose lap counts it too).
+fn prep_inside<R>(part: usize, f: impl FnOnce() -> R) -> R {
+    let start = std::time::Instant::now();
+    let out = f();
+    PREP_US[part].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    out
+}
 
 /// The time from the last lap, added to a phase of [`PREP_US`].
 struct Laps(std::time::Instant);
@@ -1505,17 +1526,24 @@ impl Laps {
 }
 
 /// The frame line's breakdown of the preparing ([`PREP_US`], taken) over
-/// `frames` frames, in ms a frame.
-fn prep_parts_line(us: [u64; PREP_PARTS], frames: f64) -> String {
-    let ms = |part: usize| if frames > 0.0 { us[part] as f64 / 1e3 / frames } else { 0.0 };
+/// `frames` frames, in ms a frame, with the objects sent up for open write
+/// locks and their bytes (`open`, [`PREP_OPEN_SENT`] taken).
+fn prep_parts_line(us: [u64; PREP_PARTS], open: [u64; 2], frames: f64) -> String {
+    let per = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
+    let ms = |part: usize| per(us[part]) / 1e3;
     format!(
-        "  preparing by phase, ms a frame: write watch {:.1}, steps {:.1}, snapshots {:.1}, uploads {:.1}, textures \
+        "  preparing by phase, ms a frame: write watch {:.1}, steps {:.1}, snapshots {:.1}, uploads {:.1} (of it the \
+         objects used under an open write lock {:.1}, {:.0} of them {:.2} MB, and the tile mappings {:.1}), textures \
          {:.1} (of it the mip handles' look and moves {:.1}), the card's compare {:.1}; of these, waits for flights in \
          the air {:.1} (not in the preparing figure)",
         ms(PREP_WATCH),
         ms(PREP_STEPS),
         ms(PREP_SNAPSHOTS),
         ms(PREP_UPLOADS),
+        ms(PREP_OPEN_USES),
+        per(open[0]),
+        per(open[1]) / 1e6,
+        ms(PREP_TILES),
         ms(PREP_TEXTURES),
         ms(PREP_MIPS),
         ms(PREP_CARD),
@@ -1525,7 +1553,10 @@ fn prep_parts_line(us: [u64; PREP_PARTS], frames: f64) -> String {
 
 #[cfg(test)]
 mod prep_parts_tests {
-    use super::{PREP_MIPS, PREP_PARTS, PREP_TEXTURES, PREP_WAITS, PREP_WATCH, prep_parts_line};
+    use super::{
+        PREP_MIPS, PREP_OPEN_USES, PREP_PARTS, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
+        prep_parts_line,
+    };
 
     #[test]
     fn the_phases_are_given_in_ms_a_frame_and_nothing_with_no_frames() {
@@ -1534,11 +1565,28 @@ mod prep_parts_tests {
         us[PREP_TEXTURES] = 300_000;
         us[PREP_MIPS] = 250_000;
         us[PREP_WAITS] = 10_000;
-        let line = prep_parts_line(us, 10.0);
+        let line = prep_parts_line(us, [0, 0], 10.0);
         assert!(line.contains("write watch 0.2,"), "{line}");
         assert!(line.contains("textures 30.0 (of it the mip handles' look and moves 25.0)"), "{line}");
         assert!(line.contains("waits for flights in the air 1.0 "), "{line}");
-        assert!(prep_parts_line(us, 0.0).contains("textures 0.0"));
+        let none = prep_parts_line(us, [5, 5], 0.0);
+        assert!(none.contains("textures 0.0") && none.contains(", 0 of them 0.00 MB"), "{none}");
+    }
+
+    #[test]
+    fn the_uploads_tell_the_open_locks_and_the_tile_mappings_inside() {
+        let mut us = [0u64; PREP_PARTS];
+        us[PREP_UPLOADS] = 74_000;
+        us[PREP_OPEN_USES] = 50_000;
+        us[PREP_TILES] = 12_000;
+        let line = prep_parts_line(us, [1_200, 31_000_000], 10.0);
+        assert!(
+            line.contains(
+                "uploads 7.4 (of it the objects used under an open write lock 5.0, 120 of them 3.10 MB, and the tile \
+                 mappings 1.2)"
+            ),
+            "{line}"
+        );
     }
 }
 
@@ -7276,7 +7324,7 @@ impl Host {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
-                crate::sparse::send(self);
+                prep_inside(PREP_TILES, || crate::sparse::send(self));
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
@@ -7699,7 +7747,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        crate::sparse::send(self);
+        prep_inside(PREP_TILES, || crate::sparse::send(self));
         self.copies_behind_tiles();
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
@@ -10359,27 +10407,36 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
+        prep_inside(PREP_OPEN_USES, || {
+            let mut sent_objects = std::collections::HashSet::new();
+            let [mut sent, mut sent_bytes] = [0u64; 2];
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                        sent += 1;
+                        sent_bytes += object.len as u64;
+                    }
                 }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
                 }
             }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
+            if sent > 0 {
+                PREP_OPEN_SENT[0].fetch_add(sent, Ordering::Relaxed);
+                PREP_OPEN_SENT[1].fetch_add(sent_bytes, Ordering::Relaxed);
             }
-        }
+        });
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -10405,7 +10462,7 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        prep_inside(PREP_TILES, || crate::sparse::send(self));
         laps.lap(PREP_UPLOADS);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
@@ -14098,7 +14155,11 @@ impl Meter {
             // frame line and it.)
             tracing::info!(
                 "{}",
-                prep_parts_line(std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed)), line_frames)
+                prep_parts_line(
+                    std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed)),
+                    std::array::from_fn(|i| PREP_OPEN_SENT[i].swap(0, Ordering::Relaxed)),
+                    line_frames
+                )
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
