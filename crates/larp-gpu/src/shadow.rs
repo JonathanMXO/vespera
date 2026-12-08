@@ -1838,6 +1838,26 @@ pub(crate) fn memory_line() {
         OBJECTS_IN_PC[0].load(Ordering::Relaxed),
         OBJECTS_IN_PC[1].load(Ordering::Relaxed) >> 20,
     );
+    // The card's memory no pool names beside the host pipelines kept: what
+    // grows with the pipelines first drawn (`crate::pipeline` `make`, "The
+    // card's memory"), against the first line's.
+    static FIRST: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let [graphics, compute, released, pressed] = crate::pipeline::resident();
+    if let Some(no_pool) = crate::hostmem::in_no_pool() {
+        let (first_no_pool, first_kept) = *FIRST.get_or_init(|| (no_pool, graphics + compute));
+        tracing::info!(
+            "  the card's memory in no pool {} MB ({:+} MB since the first line); host pipelines kept {} graphics, {}              compute ({} since the first line{}), {} released once made ({} of them as the card was pressed)",
+            no_pool >> 20,
+            (no_pool as i64 - first_no_pool as i64) / (1 << 20),
+            graphics,
+            compute,
+            (graphics + compute).saturating_sub(first_kept),
+            crate::hostmem::per_pipeline([first_no_pool, no_pool], [first_kept, graphics + compute])
+                .map_or(String::new(), |b| format!(", {} KB more in no pool each", b >> 10)),
+            released,
+            pressed,
+        );
+    }
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
          none lately, {} held by nothing else let go so far {} MB",

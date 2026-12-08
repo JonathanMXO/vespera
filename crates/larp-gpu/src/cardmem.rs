@@ -378,6 +378,13 @@ pub(crate) fn copies_pressure() -> CopiesPressure {
     copies_pressure_for(figures(), crate::texheap::policy().small)
 }
 
+/// Whether the card's memory presses now: [`copies_pressure_for`] says so
+/// with this frame's figures, whatever `LARP_COPIES_EVICT` says (for what
+/// else is kept by guess, `crate::pipeline` `make`).
+pub(crate) fn card_pressed() -> bool {
+    copies_pressure_for(figures(), crate::texheap::policy().small) != CopiesPressure::None
+}
+
 /// `LARP_COPIES_EVICT`: `0`/`off` keeps every buffer object's copy as
 /// before; anything else, or unset, lets idle ones go under the card's
 /// pressure ([`copies_pressure`]).

@@ -342,6 +342,50 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// The card's memory in use by the system's count that no pool names (the
+/// runtime's and the driver's own: pipelines' code, DLSS's, the swap chain,
+/// descriptor and query heaps), in bytes; `None` with no host or figures.
+/// Asks the system: for a line, not a frame.
+pub(crate) fn in_no_pool() -> Option<u64> {
+    let [own, _] = crate::host::host_if_initialized()?.video_memory_groups()?;
+    Some(no_pool(own[1], now().total(Place::Card)))
+}
+
+/// What of `used` (the system's count) `named` (the pools and the layer's
+/// heaps' free space on the card) leaves.
+fn no_pool(used: u64, named: u64) -> u64 {
+    used.saturating_sub(named)
+}
+
+/// Of the growth of the memory in no pool between two looks, the bytes per
+/// host pipeline made and kept between them (`None`: none was).
+pub(crate) fn per_pipeline(no_pool: [u64; 2], kept: [u64; 2]) -> Option<u64> {
+    let made = kept[1].checked_sub(kept[0]).filter(|&n| n > 0)?;
+    Some(no_pool[1].saturating_sub(no_pool[0]) / made)
+}
+
+#[cfg(test)]
+mod no_pool_tests {
+    use super::{no_pool, per_pipeline};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn what_no_pool_names_is_the_use_less_the_pools_never_below_zero() {
+        assert_eq!(no_pool(5900 * MB, 4800 * MB), 1100 * MB);
+        assert_eq!(no_pool(100 * MB, 200 * MB), 0);
+    }
+
+    #[test]
+    fn the_growth_is_divided_by_the_pipelines_kept_meanwhile() {
+        // Test #6's figures: 696 MB to 1.1 GB; a growth of 404 MB over,
+        // say, 5,000 pipelines first drawn in the session is 82 KB each.
+        assert_eq!(per_pipeline([696 * MB, 1100 * MB], [12_951, 17_951]), Some(404 * MB / 5_000));
+        assert_eq!(per_pipeline([696 * MB, 1100 * MB], [100, 100]), None);
+        assert_eq!(per_pipeline([900 * MB, 800 * MB], [0, 10]), Some(0), "a fall is no growth");
+    }
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
