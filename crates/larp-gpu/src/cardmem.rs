@@ -199,7 +199,8 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
-    if sorts_heaps(figures, frame) {
+    if sorts_heaps(figures, frame, SORTED.load(Relaxed)) {
+        SORTED.store(frame.wrapping_add(1), Relaxed);
         crate::texheap::sort_blocks();
     }
     (figures, heaps)
@@ -210,9 +211,15 @@ fn look() -> (Option<Figures>, u64) {
 /// "Packing").
 const SORT_EVERY: u64 = 16;
 
-/// Whether the look of `frame` puts the heaps in order ([`SORT_EVERY`]).
-fn sorts_heaps(figures: Option<Figures>, frame: u64) -> bool {
-    figures.is_some_and(|f| f.used > f.target()) && frame.is_multiple_of(SORT_EVERY)
+/// The frame the heaps were last put in order at, plus one (0: never).
+static SORTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the look of `frame` puts the heaps in order ([`SORT_EVERY`]),
+/// `sorted` the frame they were last put in order at plus one: once that
+/// frame, however many looks it has (a look is made again in a frame that
+/// lasts past [`HELD`], and at 20 fps every frame does).
+fn sorts_heaps(figures: Option<Figures>, frame: u64, sorted: u64) -> bool {
+    figures.is_some_and(|f| f.used > f.target()) && frame.is_multiple_of(SORT_EVERY) && sorted != frame.wrapping_add(1)
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
@@ -483,7 +490,11 @@ pub(crate) const EVACUATE_HEAPS: usize = 13;
 pub(crate) const EVACUATED: usize = 14;
 pub(crate) const EVACUATED_BYTES: usize = 15;
 pub(crate) const EVACUATE_NO_ROOM: usize = 16;
-const COUNTS: usize = 17;
+/// Microseconds of the submitting thread those passes took, all of them
+/// (one a frame past the target, each held to `crate::mips`
+/// `PASS_BUDGET_US` of placing).
+pub(crate) const EVACUATE_US: usize = 17;
+const COUNTS: usize = 18;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -523,14 +534,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
                 format!(
                     "; since the last line {} heaps given back as kept textures alone held them ({} MB), {} kept \
                      textures dropped first as their heaps were nearly empty; {} nearly empty heaps emptied by \
-                     moving {} shown textures ({} MB) into fuller ones, {} with no room there",
+                     moving {} shown textures ({} MB) into fuller ones, {} with no room there, the passes {:.1} ms \
+                     of the submitting thread",
                     c[HEAPS_GIVEN_BACK],
                     mb(c[HEAPS_GIVEN_BACK_BYTES]),
                     c[SPARSE_DROPPED],
                     c[EVACUATE_HEAPS],
                     c[EVACUATED],
                     mb(c[EVACUATED_BYTES]),
-                    c[EVACUATE_NO_ROOM]
+                    c[EVACUATE_NO_ROOM],
+                    c[EVACUATE_US] as f64 / 1e3
                 )
             } else {
                 String::new()
@@ -670,11 +683,21 @@ mod tests {
     fn the_heaps_are_put_in_order_now_and_then_past_the_target_only() {
         use super::{SORT_EVERY, sorts_heaps};
         let target = figures(5152 << 20, 0).unwrap().target();
-        assert!(sorts_heaps(figures(5152 << 20, target + 1), 0));
-        assert!(sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7));
-        assert!(!sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7 + 1));
-        assert!(!sorts_heaps(figures(5152 << 20, target), 0));
-        assert!(!sorts_heaps(None, 0));
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), 0, 0));
+        assert!(sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7, 0));
+        assert!(!sorts_heaps(figures(5152 << 20, target + 1), SORT_EVERY * 7 + 1, 0));
+        assert!(!sorts_heaps(figures(5152 << 20, target), 0, 0));
+        assert!(!sorts_heaps(None, 0, 0));
+    }
+
+    #[test]
+    fn the_heaps_are_put_in_order_once_a_frame_however_many_looks_it_has() {
+        use super::{SORT_EVERY, sorts_heaps};
+        let over = figures(5152 << 20, 5152 << 20);
+        let frame = SORT_EVERY * 3;
+        assert!(sorts_heaps(over, frame, 0));
+        assert!(!sorts_heaps(over, frame, frame + 1), "a second look of the same frame");
+        assert!(sorts_heaps(over, frame + SORT_EVERY, frame + 1), "the next frame due");
     }
 
     #[test]

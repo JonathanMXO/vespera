@@ -1468,6 +1468,11 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Copies of the title's graphics heap fed (`crate::heapfeed`,
+/// [`Shadow::fed_copy`]): how many, and their buffers' bytes in the card's
+/// memory (Test #7: one of 174 MB from the first minute).
+static FED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// For the buffer objects' lines and the memory line: [`UPLOADED_LIVE`].
 pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
@@ -1490,6 +1495,8 @@ impl Drop for Shadow {
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
+            FED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+            FED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -1647,6 +1654,46 @@ pub(crate) fn let_go_idle() {
 static OBJECTS_LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static OBJECTS_IN_PC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// What keeps a buffer object's copy at a look of [`let_go_idle_objects`]
+/// under the card's pressure ([`idle_verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectKeep {
+    /// Something beside the table holds the copy: a list not yet reset, a
+    /// staged view (`crate::descriptor::stage`), an upload waiting for it.
+    Held,
+    /// Asked for within the idle time.
+    Recent,
+    /// Idle, and its host buffer is held beside the copy: a slot of the
+    /// title's view heap that showed it keeps it while the title has not
+    /// written the slot again (`crate::descriptor::host` `HostHeap::kept`:
+    /// a shader that indexes the heap may still read it, and a freed
+    /// buffer read there is a page fault).
+    Viewed,
+    /// Idle and held by nothing else: it may go.
+    Idle,
+}
+const KEPT_BY: usize = 4;
+
+/// Of the buffer objects' copies looked at by the last
+/// [`let_go_idle_objects`] that looked (under the card's pressure), the
+/// bytes each [`ObjectKeep`] kept (or, for [`ObjectKeep::Idle`], left free to go).
+static OBJECTS_KEPT_BY: [AtomicU64; KEPT_BY] = [const { AtomicU64::new(0) }; KEPT_BY];
+
+/// What keeps a copy that `strong` holders of its `Arc` hold, `idle` for the
+/// idle time or not, whose buffer has `references` (asked only if the rest
+/// leaves the copy free to go).
+fn idle_verdict(strong: usize, idle: bool, references: impl FnOnce() -> u32) -> ObjectKeep {
+    if strong > 1 {
+        ObjectKeep::Held
+    } else if !idle {
+        ObjectKeep::Recent
+    } else if references() > 1 {
+        ObjectKeep::Viewed
+    } else {
+        ObjectKeep::Idle
+    }
+}
+
 /// The most buffer objects' copies [`let_go_idle_objects`] lets go at one
 /// sweep (once a second), and their bytes: the next use of each makes it
 /// again and uploads its object whole, which is spread out so.
@@ -1696,21 +1743,29 @@ pub(crate) fn let_go_idle_objects() {
     let pressure = crate::cardmem::copies_pressure();
     let picked: Vec<((u64, usize), usize)> = {
         let map = buffers();
-        let idle: Vec<(u64, ((u64, usize), usize), u64)> = map
-            .iter()
-            .filter_map(|(key, e)| {
-                let s = e.shadow.as_ref()?;
-                if s.uploaded.is_none() || !e.object.as_ref().is_some_and(|o| o.in_class()) {
-                    return None;
-                }
-                let (ms, frames) = crate::cardmem::copies_idle_limit(pressure, s.in_pc)?;
-                let used = s.used.load(Ordering::Relaxed);
-                (Arc::strong_count(s) == 1
-                    && crate::host::long_ago(used, ms, frames)
-                    && crate::host::references(&s.buffer) == 1)
-                    .then(|| (used, (*key, Arc::as_ptr(s) as usize), s.len.next_multiple_of(1 << 16)))
-            })
-            .collect();
+        let mut looked = [0u64; KEPT_BY];
+        let mut idle: Vec<(u64, ((u64, usize), usize), u64)> = Vec::new();
+        for (key, e) in map.iter() {
+            let Some(s) = e.shadow.as_ref() else { continue };
+            if s.uploaded.is_none() || !e.object.as_ref().is_some_and(|o| o.in_class()) {
+                continue;
+            }
+            let Some((ms, frames)) = crate::cardmem::copies_idle_limit(pressure, s.in_pc) else { continue };
+            let used = s.used.load(Ordering::Relaxed);
+            let bytes = s.len.next_multiple_of(1 << 16);
+            // In this order: the cheap tests first, the reference count of
+            // the buffer (a call into it) only for what they leave.
+            let verdict = idle_verdict(Arc::strong_count(s), crate::host::long_ago(used, ms, frames), || {
+                crate::host::references(&s.buffer)
+            });
+            looked[verdict as usize] += bytes;
+            if verdict == ObjectKeep::Idle {
+                idle.push((used, (*key, Arc::as_ptr(s) as usize), bytes));
+            }
+        }
+        for (i, bytes) in looked.into_iter().enumerate() {
+            OBJECTS_KEPT_BY[i].store(bytes, Ordering::Relaxed);
+        }
         if idle.is_empty() {
             return;
         }
@@ -1828,34 +1883,57 @@ pub(crate) fn memory_line() {
         LET_GO[1].load(Ordering::Relaxed) >> 20,
     );
     let uploaded = uploaded_copies();
+    let kept_by: [u64; KEPT_BY] = std::array::from_fn(|i| OBJECTS_KEPT_BY[i].load(Ordering::Relaxed) >> 20);
     tracing::info!(
         "  buffer objects' copies {} alive {} MB; let go idle under the card's pressure so far {} ({} MB); made in \
-         the PC's memory as cold so far {} ({} MB)",
+         the PC's memory as cold so far {} ({} MB); at the last look under the pressure {} MB held by a list or a \
+         staged view, {} MB asked for lately, {} MB idle but held by a slot of the title's view heap, {} MB free to go",
         uploaded[0],
         uploaded[1] >> 20,
         OBJECTS_LET_GO[0].load(Ordering::Relaxed),
         OBJECTS_LET_GO[1].load(Ordering::Relaxed) >> 20,
         OBJECTS_IN_PC[0].load(Ordering::Relaxed),
         OBJECTS_IN_PC[1].load(Ordering::Relaxed) >> 20,
+        kept_by[ObjectKeep::Held as usize],
+        kept_by[ObjectKeep::Recent as usize],
+        kept_by[ObjectKeep::Viewed as usize],
+        kept_by[ObjectKeep::Idle as usize],
     );
-    // The card's memory no pool names beside the host pipelines kept: what
-    // grows with the pipelines first drawn (`crate::pipeline` `make`, "The
-    // card's memory"), against the first line's.
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count();
+    tracing::info!(
+        "{}",
+        copies_by_class_line(CopiesByClass {
+            all: LIVE[0].load(Ordering::Relaxed),
+            fed: std::array::from_fn(|i| FED_LIVE[i].load(Ordering::Relaxed)),
+            objects: uploaded,
+            owned: std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed)),
+            taken: TAKEN_LIVE[0].load(Ordering::Relaxed),
+            carded: [carded as u64, CARD_BYTES[0].load(Ordering::Relaxed)],
+            small: SMALL[0].load(Ordering::Relaxed),
+            windows: windows[0],
+        })
+    );
+    // The card's memory no pool names, beside the host pipelines kept, each
+    // against the first line's and the last one's: Test #7 had no pool grow
+    // 461 MB in the minute the world came in with 4 pipelines more kept
+    // (the DLSS feature, the title's first frames), and nothing tied to
+    // the pipelines before or after.
     static FIRST: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    static LAST: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     let [graphics, compute, released, pressed] = crate::pipeline::resident();
     if let Some(no_pool) = crate::hostmem::in_no_pool() {
-        let (first_no_pool, first_kept) = *FIRST.get_or_init(|| (no_pool, graphics + compute));
+        let kept = graphics + compute;
+        let first = *FIRST.get_or_init(|| (no_pool, kept));
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((no_pool, kept)).unwrap_or(first);
         tracing::info!(
-            "  the card's memory in no pool {} MB ({:+} MB since the first line); host pipelines kept {} graphics, {}              compute ({} since the first line{}), {} released once made ({} of them as the card was pressed)",
+            "  the card's memory in no pool {} MB ({:+} MB since the first line, {:+} MB since the last); host \
+             pipelines kept {graphics} graphics, {compute} compute ({:+} since the first line, {:+} since the last), \
+             {released} released once made ({pressed} of them as the card was pressed)",
             no_pool >> 20,
-            (no_pool as i64 - first_no_pool as i64) / (1 << 20),
-            graphics,
-            compute,
-            (graphics + compute).saturating_sub(first_kept),
-            crate::hostmem::per_pipeline([first_no_pool, no_pool], [first_kept, graphics + compute])
-                .map_or(String::new(), |b| format!(", {} KB more in no pool each", b >> 10)),
-            released,
-            pressed,
+            mb_between(first.0, no_pool),
+            mb_between(last.0, no_pool),
+            kept as i64 - first.1 as i64,
+            kept as i64 - last.1 as i64,
         );
     }
     tracing::info!(
@@ -1868,6 +1946,61 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+}
+
+/// `to` less `from`, in whole MB either way.
+fn mb_between(from: u64, to: u64) -> i64 {
+    (to as i64 - from as i64) / (1 << 20)
+}
+
+/// The host copies alive, by class, for the memory line (each class's
+/// count, and its bytes on the card where it has a side there): Test #7's
+/// line said 6,122 copies of 788 MB and nothing of what they were beside
+/// the buffer objects' 2,701.
+struct CopiesByClass {
+    /// Every copy counted alive ([`LIVE`]).
+    all: u64,
+    /// The title's graphics heap fed ([`FED_LIVE`]).
+    fed: [u64; 2],
+    /// Buffer objects' ([`UPLOADED_LIVE`]; those of cold objects in the PC's
+    /// memory among them).
+    objects: [u64; 2],
+    /// Memory the GPU owns ([`OWNED_LIVE`]: count, bytes, windows among
+    /// them), and of them taken buffers ([`TAKEN_LIVE`]).
+    owned: [u64; 3],
+    taken: u64,
+    /// Title buffers mirrored with a side in the card's memory, and its
+    /// bytes ([`card_for`]); small ones in the PC's memory alone ([`SMALL`]).
+    carded: [u64; 2],
+    small: u64,
+    /// Windows of memory outside buffers (those of memory the GPU owns
+    /// among them).
+    windows: u64,
+}
+
+fn copies_by_class_line(c: CopiesByClass) -> String {
+    let mb = |b: u64| b >> 20;
+    let windows = c.windows.saturating_sub(c.owned[2]);
+    let named = c.fed[0] + c.objects[0] + c.owned[0] + c.carded[0] + c.small + windows;
+    format!(
+        "  host copies by class: the title's graphics heap fed {} ({} MB on the card); buffer objects' {} ({} MB); \
+         of memory the GPU owns {} ({} MB on the card, the only holder of its bytes: {} taken buffers, {} windows); \
+         title buffers mirrored with a side on the card {} ({} MB there); small title buffers' in the PC's memory \
+         alone {}; windows of the title's memory {}; others (mirrored in the PC's memory alone) {}",
+        c.fed[0],
+        mb(c.fed[1]),
+        c.objects[0],
+        mb(c.objects[1]),
+        c.owned[0],
+        mb(c.owned[1]),
+        c.taken,
+        c.owned[2],
+        c.carded[0],
+        mb(c.carded[1]),
+        c.small,
+        windows,
+        c.all.saturating_sub(named),
+    )
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -2245,6 +2378,8 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        FED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        FED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -3575,7 +3710,7 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more.
+    // ([`ObjectKeep`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -3609,7 +3744,7 @@ struct Kept {
     copy: std::rc::Rc<Arc<Shadow>>,
 }
 
-/// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
+/// A copy [`found`] gives. One a thread's kept answer gives ([`ObjectKeep`]) is
 /// counted on that thread alone: taking it and letting it go write nothing
 /// the other recording threads read, where a count on the copy itself is
 /// one line of memory all of them write at every view made and every
@@ -4341,7 +4476,7 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 
 /// [`holding`], with the span of addresses whose asks ending at or below
 /// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
+/// ([`ObjectKeep`]): from the start of the first buffer at or below `address`, or
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
@@ -5271,7 +5406,7 @@ mod tests {
 
 #[cfg(test)]
 mod idle_object_tests {
-    use super::pick_idle;
+    use super::{CopiesByClass, ObjectKeep, copies_by_class_line, idle_verdict, mb_between, pick_idle};
 
     const MB: u64 = 1 << 20;
 
@@ -5293,6 +5428,41 @@ mod idle_object_tests {
         assert_eq!(pick_idle(idle.clone(), 2, 1 << 40), vec![0, 1]);
         assert!(pick_idle(idle, 8, 29 * MB).is_empty());
         assert!(pick_idle(Vec::<(u64, u8, u64)>::new(), 8, 96 * MB).is_empty());
+    }
+
+    #[test]
+    fn what_keeps_a_copy_is_told_cheapest_test_first() {
+        let never = || -> u32 { panic!("the buffer's references are asked only of an idle copy held by nothing else") };
+        assert_eq!(idle_verdict(2, true, never), ObjectKeep::Held);
+        assert_eq!(idle_verdict(1, false, never), ObjectKeep::Recent);
+        assert_eq!(idle_verdict(1, true, || 2), ObjectKeep::Viewed, "a slot of the title's view heap holds its buffer");
+        assert_eq!(idle_verdict(1, true, || 1), ObjectKeep::Idle);
+    }
+
+    #[test]
+    fn the_copies_are_told_by_class_and_the_rest_counted() {
+        // Test #7's last line: 6,122 copies, one the fed heap of 174 MB, 2,701
+        // buffer objects'.
+        let line = copies_by_class_line(CopiesByClass {
+            all: 6122,
+            fed: [1, 174 * MB],
+            objects: [2701, 218 * MB],
+            owned: [2000, 300 * MB, 5],
+            taken: 40,
+            carded: [20, 90 * MB],
+            small: 1300,
+            windows: 5,
+        });
+        assert!(line.contains("graphics heap fed 1 (174 MB on the card)"), "{line}");
+        assert!(line.contains("owns 2000 (300 MB on the card, the only holder of its bytes: 40 taken buffers, 5 windows)"));
+        assert!(line.contains("windows of the title's memory 0;"), "owned windows are not told twice: {line}");
+        assert!(line.ends_with("alone) 100"), "6122 - 1 - 2701 - 2000 - 20 - 1300: {line}");
+    }
+
+    #[test]
+    fn a_change_in_mb_is_signed() {
+        assert_eq!(mb_between(122 * MB, 583 * MB), 461);
+        assert_eq!(mb_between(664 * MB, 600 * MB), -64);
     }
 }
 
