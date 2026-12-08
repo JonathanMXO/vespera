@@ -7,22 +7,25 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, w};
+use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-// Constrained-before-quiesced delivery (ported). A desktop host
+// Port of VIctory's constrained-before-quiesced delivery. A desktop host
 // does not deliver the constrained notification on a title window close.
 type Registration = (usize, Routine, usize);
 struct Subscribers {
@@ -84,6 +87,35 @@ fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications) 
     suspend.notify();
 }
 
+#[cfg(test)]
+mod suspend_tests {
+    use super::*;
+
+    #[test]
+    fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
+        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
+        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
+            // SAFETY: these callbacks run on this test's thread while the state lives.
+            let s = unsafe { &*ctx.cast::<State>() };
+            s.calls.lock().unwrap().push(flag);
+            s.suspend.unregister(s.cancel);
+        }
+        extern "system" fn save(flag: u8, ctx: *mut c_void) {
+            // SAFETY: same caller-owned test context as `prepare`.
+            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
+        }
+        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
+        let ctx = std::ptr::from_mut(&mut s).cast();
+        let constrained = Notifications::new();
+        let mut id = 0;
+        assert_eq!(constrained.register(Some(prepare), ctx, &mut id), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut s.cancel), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
+        constrain_then_suspend(&constrained, &s.suspend);
+        assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
+    }
+}
+
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -111,8 +143,13 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     CONSTRAINED.unregister(registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// The window procedure each subclassed title window had before ours, keyed by
+/// `hwnd as usize`. Kept in process-local storage rather than a Win32 window
+/// property (`SetPropW`), because `SetPropW` allocates a global atom and fails
+/// with `ERROR_NOT_ENOUGH_MEMORY` when the session's global atom table is
+/// exhausted (#2155).
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -208,13 +245,41 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // recorded before installing `window_proc`, so every forwarded message
+    // reaches it without relying on Win32 window properties (`SetPropW`).
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return;
+        }
+        TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd as usize, previous);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd as usize));
+            tracing::warn!(
+                hwnd = hwnd as usize,
+                error = %std::io::Error::last_os_error(),
+                "title window: failed to install window procedure; leaving original intact"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != previous && replaced != ours {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hwnd as usize, replaced);
+        }
     }
+    super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
 
@@ -264,24 +329,37 @@ extern "system" fn window_proc(
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
+    if message == wm::WM_SETTINGCHANGE {
+        super::theme::apply_for_setting(hwnd, lparam);
+    }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
-    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
-        return handled;
+    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+        return 0;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    };
+    // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
+    // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
+    // calling `CallWindowProcW(NULL, ...)`.
+    unsafe {
+        match title.filter(|&p| p != 0) {
+            Some(proc) => {
+                let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
+                wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+            }
+            None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 }
 
@@ -376,6 +454,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Release any stiff DualSense triggers and stop pad rumble before terminating.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -401,30 +481,114 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod suspend_tests {
+mod wndproc_tests {
     use super::*;
+    use std::ffi::CString;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, GetUpdateRect, InvalidateRect, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows_sys::core::w;
+
+    const CUSTOM_MSG: u32 = wm::WM_APP + 0x42;
+    static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CUSTOM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn ansi_title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_PAINT {
+            PAINT_COUNT.fetch_add(1, Ordering::SeqCst);
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: valid HWND inside WM_PAINT.
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+            }
+            return 0;
+        }
+        if message == CUSTOM_MSG {
+            CUSTOM_COUNT.fetch_add(1, Ordering::SeqCst);
+            return 0x1234;
+        }
+        // SAFETY: forwarding unhandled messages to the ANSI default procedure.
+        unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
 
     #[test]
-    fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
-        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
-        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
-            // SAFETY: these callbacks run on this test's thread while the state lives.
-            let s = unsafe { &*ctx.cast::<State>() };
-            s.calls.lock().unwrap().push(flag);
-            s.suspend.unregister(s.cancel);
+    fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        PAINT_COUNT.store(0, Ordering::SeqCst);
+        CUSTOM_COUNT.store(0, Ordering::SeqCst);
+
+        let class_name = CString::new(format!("larp_lifecycle_test_{}", std::process::id())).unwrap();
+        // SAFETY: registering a temporary ANSI window class for this test process.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(ansi_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            ..Default::default()
+        };
+        let atom = unsafe { wm::RegisterClassA(&wc) };
+        assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
+
+        // CreateWindowExA hooks the window via `hook(hwnd)` and produces a
+        // Win32 ANSI->Unicode call-proc handle from `GetWindowLongPtrW`.
+        let hwnd = CreateWindowExA(
+            0,
+            class_name.as_ptr().cast(),
+            c"larp-test".as_ptr().cast(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null(), "CreateWindowExA failed: {}", std::io::Error::last_os_error());
+
+        // Must not depend on `SetPropW(hwnd, L"larp.wndproc", ...)`.
+        // SAFETY: querying property on a live HWND we own.
+        assert!(unsafe { wm::GetPropW(hwnd, w!("larp.wndproc")) }.is_null());
+
+        // Invalidate and dispatch WM_PAINT: must reach `ansi_title_proc` and
+        // clear the pending update region.
+        // SAFETY: valid HWND we own.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
         }
-        extern "system" fn save(flag: u8, ctx: *mut c_void) {
-            // SAFETY: same caller-owned test context as `prepare`.
-            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
-        }
-        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
-        let ctx = std::ptr::from_mut(&mut s).cast();
-        let constrained = Notifications::new();
-        let mut id = 0;
-        assert_eq!(constrained.register(Some(prepare), ctx, &mut id), 0);
-        assert_eq!(s.suspend.register(Some(save), ctx, &mut s.cancel), 0);
-        assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
-        constrain_then_suspend(&constrained, &s.suspend);
-        assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
+        assert_eq!(PAINT_COUNT.load(Ordering::SeqCst), 1);
+        let mut rect = RECT::default();
+        // SAFETY: valid HWND we own.
+        assert_eq!(unsafe { GetUpdateRect(hwnd, &mut rect, 0) }, 0, "update region must be validated");
+
+        // Custom message reaches the original ANSI procedure.
+        // SAFETY: valid HWND we own.
+        assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+        assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
+
+        // Hooking the same window a second time must be a no-op (no recursion).
+        hook(hwnd);
+        // SAFETY: valid HWND we own.
+        assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+        assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
+
+        // Destroying the window removes its entry on WM_NCDESTROY.
+        // SAFETY: valid HWND we own.
+        assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
+        assert!(
+            !TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize)),
+            "WM_NCDESTROY must remove the TITLE_PROCS entry"
+        );
+
+        // SAFETY: unregistering our test class after its window is destroyed.
+        unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
     }
 }

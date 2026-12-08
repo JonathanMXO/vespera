@@ -54,10 +54,9 @@
 //! holds the card at its highest clock whatever the load) by the layer's
 //! settings, at the start and from its menu while the title runs. What is
 //! asked for is given to the driver by the title's thread that next comes
-//! to a tick, an origin event or a present, so these calls are first made
-//! where the host device is sure to be there. Under Proton NVAPI is not
-//! loaded at all while the mode stays off; on Windows the driver profile
-//! has loaded it before the device (`crate::nvprofile`).
+//! to a tick, an origin event or a present, so NVAPI is first called where
+//! the host device is sure to be there, and is not loaded at all while the
+//! mode stays off.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -99,7 +98,7 @@ struct Marker {
 const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
 
 /// A structure's version word: its size, and version 1 above it.
-pub(crate) const fn version<T>() -> u32 {
+const fn version<T>() -> u32 {
     size_of::<T>() as u32 | 1 << 16
 }
 
@@ -116,6 +115,9 @@ enum Kind {
 }
 
 struct Api {
+    /// Through Streamline (`crate::slfg`, whose frame generation needs its
+    /// Reflex): the NVAPI fields are not used.
+    streamline: bool,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -138,7 +140,7 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
@@ -150,53 +152,34 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+        return larp_core::i18n::text("status.reflex_next_frame").to_owned();
     }
     match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
+        Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
+        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
+            larp_core::i18n::text("status.reflex_refused").to_owned()
+        }
         _ => String::new(),
     }
 }
 
-/// Where the calls go: Streamline's where it is set up
-/// (`crate::streamline`: DLSS frame generation needs Reflex to go through
-/// it), else NVAPI's.
-#[derive(Clone, Copy)]
-enum Backend {
-    Nvapi(&'static Api),
-    Streamline,
-    /// Streamline's Reflex and PCL as Skodar loaded them (`crate::skodar`).
-    Skodar,
-}
-
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
-fn api() -> Option<Backend> {
+/// The mode asked for; at least on while Streamline generates frames,
+/// which needs Reflex.
+fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
+fn api() -> Option<&'static Api> {
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
-    if !ACTIVE.load(Relaxed) {
-        return None;
-    }
-    if crate::streamline::active() {
-        return Some(Backend::Streamline);
-    }
-    if crate::skodar::reflex_ready() {
-        return Some(Backend::Skodar);
-    }
-    API.get()?.as_ref().ok().map(Backend::Nvapi)
-}
-
-/// The frame the present being made carries (0: none), for its constants
-/// (`crate::dlssfg`, with Streamline).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn presenting_frame() -> u64 {
-    PRESENTING.load(Relaxed)
+    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
@@ -208,39 +191,6 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted != Mode::Off as u8;
-    if crate::streamline::active() {
-        // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
-        if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
-            );
-        } else {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
-        }
-        ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
-        return;
-    }
-    if crate::skodar::reflex_ready() {
-        // Through Skodar's Streamline, whose frame generation sees only its
-        // own sleep and markers: given with the mode off too.
-        let status = crate::skodar::reflex_mode(u32::from(wanted));
-        let given = status == 0;
-        if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Skodar's Streamline; the update thread sleeps before each game tick as it says"
-            );
-        } else {
-            tracing::warn!(status, "Reflex: Skodar's Streamline refused the mode (slReflexSetOptions); no sleep and no markers");
-        }
-        ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
-        return;
-    }
     // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
@@ -265,7 +215,11 @@ fn give(wanted: u8) {
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let status = if api.streamline {
+                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+            } else {
+                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+            };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -285,57 +239,44 @@ fn give(wanted: u8) {
     GIVEN.store(wanted, Relaxed);
 }
 
-/// NVAPI's one export, which takes a function's number and returns the
-/// function or null.
-pub(crate) type Query = unsafe extern "C" fn(u32) -> *mut c_void;
-
-/// NVAPI (`nvapi64.dll`), loaded and initialised: its export, for this
-/// module's calls and the driver profile's (`crate::nvprofile`). `Err`
-/// where the library or its driver is not there.
-pub(crate) fn interface() -> Result<Query, String> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    QUERY
-        .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-            let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            // SAFETY: a terminated name.
-            let module = unsafe { LoadLibraryW(name.as_ptr()) };
-            if module.is_null() {
-                return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
-            }
-            // SAFETY: a loaded module and a terminated name.
-            let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-                .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
-            // SAFETY: the export is of that signature.
-            let query: Query = unsafe { std::mem::transmute(query) };
-            // SAFETY: as above.
-            let initialize = unsafe { query(INITIALIZE) };
-            if initialize.is_null() {
-                return Err("NVAPI has no NvAPI_Initialize".into());
-            }
-            // SAFETY: NVAPI's initialisation, which takes nothing.
-            let status = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
-            if status != 0 {
-                return Err(format!("NvAPI_Initialize: status {status}"));
-            }
-            Ok(query)
-        })
-        .clone()
-}
-
 fn load() -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    crate::vendor::nvidia_only()?;
-    let query = interface()?;
+    if crate::slfg::reflex_ready() {
+        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+            -1
+        }
+        tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
+        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+    }
+    let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+    // SAFETY: a terminated name.
+    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    if module.is_null() {
+        return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
+    }
+    // SAFETY: a loaded module and a terminated name.
+    let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
+        .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
+    // SAFETY: NVAPI's one export, which takes a function's number and
+    // returns the function or null.
+    let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
     let find = |id: u32, name: &str| {
-        // SAFETY: NVAPI's export ([`Query`]).
+        // SAFETY: as above.
         let f = unsafe { query(id) };
         if f.is_null() { Err(format!("NVAPI has no {name}")) } else { Ok(f) }
     };
     // SAFETY: each is NVAPI's function of that number, with its signature
     // from NVAPI's header.
-    let (set_sleep_mode, sleep, marker) = unsafe {
+    let (initialize, set_sleep_mode, sleep, marker) = unsafe {
         (
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(find(INITIALIZE, "NvAPI_Initialize")?),
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
                 SET_SLEEP_MODE,
                 "NvAPI_D3D_SetSleepMode",
@@ -347,7 +288,12 @@ fn load() -> Result<Api, String> {
             )?),
         )
     };
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    // SAFETY: NVAPI's initialisation, which takes nothing.
+    let status = unsafe { initialize() };
+    if status != 0 {
+        return Err(format!("NvAPI_Initialize: status {status}"));
+    }
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -400,46 +346,70 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn mark(api: Backend, frame: u64, kind: Kind) {
-    let given = match api {
-        Backend::Streamline => crate::streamline::marker(kind as u32, frame),
-        Backend::Skodar => crate::skodar::reflex_marker(kind as u32, frame) == 0,
-        Backend::Nvapi(api) => {
-            let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
-            // SAFETY: the host device and a structure of the version it names.
-            unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
+fn mark(api: &Api, frame: u64, kind: Kind) {
+    if api.streamline {
+        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+            REFUSED.fetch_add(1, Relaxed);
         }
-    };
-    if !given {
+        return;
+    }
+    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
+    // SAFETY: the host device and a structure of the version it names.
+    if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
         REFUSED.fetch_add(1, Relaxed);
     }
+}
+
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
+/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
+/// allowing one queued frame ahead so copy-queue work can overlap with graphics
+/// work instead of waiting behind the pre-tick sleep.
+fn sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+            );
+        }
+        on
+    })
 }
 
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let slept_ok = match api {
-            Backend::Streamline => crate::streamline::reflex_sleep(frame),
-            Backend::Skodar => crate::skodar::reflex_sleep(frame) == 0,
+        let refused = if api.streamline {
+            crate::slfg::reflex_sleep(frame) != 0
+        } else {
             // SAFETY: the host device.
-            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
         };
-        if !slept_ok {
+        if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        let slept = before.elapsed().as_micros() as u64;
-        SLEEPS.fetch_add(1, Relaxed);
-        SLEPT_US.fetch_add(slept, Relaxed);
-        LONGEST_US.fetch_max(slept, Relaxed);
+        slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// Counts a sleep before a game tick of `us` microseconds, for [`line`].
+fn slept(us: u64) {
+    SLEEPS.fetch_add(1, Relaxed);
+    SLEPT_US.fetch_add(us, Relaxed);
+    LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -509,9 +479,16 @@ pub(crate) fn present_begin() -> u64 {
     frame
 }
 
+/// The number of the frame being presented (0: none, Reflex inactive), for
+/// Streamline's tags of it (`crate::slfg`).
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn presenting() -> u64 {
+    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+}
+
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
-    PRESENTING.store(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
     {
@@ -519,22 +496,87 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
-/// The log's line of what was counted since the last, while the mode is on.
+/// The log's lines of what was counted since the last, while the mode is
+/// on, right after the frame line (`crate::host`'s meter): the sleeps for a
+/// release build too, indented as that line's continuation, where there
+/// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
+    // Taken while the mode is off too: sleeps from before it went off are
+    // not of the time since the last line once it is on again.
+    let sleeps = SLEEPS.swap(0, Relaxed);
+    let slept = SLEPT_US.swap(0, Relaxed);
+    let longest = LONGEST_US.swap(0, Relaxed);
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let sleeps = SLEEPS.swap(0, Relaxed);
-    let slept = SLEPT_US.swap(0, Relaxed);
+    if sleeps != 0 {
+        tracing::info!(
+            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            sleeps,
+            slept as f64 / 1e3 / sleeps as f64,
+            longest as f64 / 1e3,
+        );
+    }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        longest as f64 / 1e3,
         OF_A_TICK.swap(0, Relaxed),
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+/// For tests of [`line`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the mode and the counts are
+/// process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
+
+    /// The mode on, as if the driver had taken it, until dropped; then off
+    /// with no sleeps counted.
+    pub(crate) struct On;
+
+    impl On {
+        pub(crate) fn new() -> Self {
+            ACTIVE.store(true, Relaxed);
+            On
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Relaxed);
+            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
+                count.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// A sleep before a game tick of `us` microseconds, counted as
+    /// `tick_begin` counts the driver's.
+    pub(crate) fn slept(us: u64) {
+        super::slept(us);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sleep_enabled;
+
+    #[test]
+    fn reflex_sleep_defaults_on_and_honors_disable_values() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(parse_sleep_enabled(Some("true")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some("off")));
+        assert!(!parse_sleep_enabled(Some("FALSE")));
+        assert!(!parse_sleep_enabled(Some(" no ")));
+    }
 }

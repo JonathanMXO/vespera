@@ -15,8 +15,8 @@
   - Mantener `LICENSE` (GPL-3.0-or-later) íntegro.
   - Acreditar explícitamente en `README.md` y `CREDITS.md` a:
     - **VIctory** (Marvisak y colaboradores) — base original del runtime.
-    - **larp** original (`larpcity/larp`, CNF) y **`larp-dilih 1.2.3`** / **DropItLikeItsHot (DILIH)** / **GIMZZY v3.0.0** / **Skodar** — base actual del runtime, wave32 exacto, audio, rendimiento y base del launcher nativo.
-    - **larp Community Enhanced Fork** (`gamingwithhomie/larp`, `v1.1.11`–`v1.2.x` y colaboradores) — `#1071` (`output_mode`), conducción KBM y prompts PC.
+    - **LarpCity (`larpcity/larp`, hasta `v1.2.4`)** y **`larp` original (`CNF`)** — base actual del runtime, 42 traducciones wave32, `output_mode`, `drawn-pipelines.txt`, `LARP_KEPT_MIPS_MB`, conducción KBM, `ClipCursor` 1×1 y UI multilingüe `F9`/`F10`.
+    - **`larp-dilih 1.2.3`** / **DropItLikeItsHot (DILIH)** / **GIMZZY v3.0.0** / **OceanDrive** — base del launcher nativo C#, BCPack AVX2, hashes wave32 extra y referencias de VRAM.
     - **Darner** (`TrustNo1` y colaboradores) — soporte KBM, DualSense, HDR10, audio y `nv-profile`.
     - **XCL** (`ivall` y colaboradores) — referencia de comportamiento.
     - Todas las librerías de terceros (SDL3, Agility SDK, DLSS/Streamline/FSR descargadas por el usuario desde repositorios oficiales).

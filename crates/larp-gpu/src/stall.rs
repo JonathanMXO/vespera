@@ -241,71 +241,34 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
+    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
 }
 
-/// Whether a thread of ours is in one of the layer's own waits now: any slot
-/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`]. For
-/// the title's watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`,
-/// cnf-extras): relaxed loads of at most [`SLOTS`] words, once a second.
-pub fn our_wait_open() -> bool {
-    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+/// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
+/// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
+/// cmd keeps the space, and a padded `0` must still turn the watcher off.
+fn parse_stall_s(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
-/// Every thread's stack and every noted wait now, under `why` (for a bound
-/// that ends the run, `LARP_CARD_WAIT`): the stall report's lines, then the
-/// stacks even if a stall printed them once before.
-pub(crate) fn stall_stacks_now(why: &str) {
-    say(why);
-    let Some(dump) = STACKS.get() else {
-        tracing::warn!("stall: {why}; no stack printer registered");
-        return;
-    };
-    tracing::warn!("stall: {why}; every thread's stack follows");
-    dump();
-}
+#[cfg(test)]
+mod tests {
+    use super::parse_stall_s;
 
-/// The layer's end-of-run summary lines ([`on_exit`]; cnf-extras).
-static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
-
-/// Adds `f` to the end-of-run summaries ([`exit_summaries`]); callers add
-/// theirs once.
-pub(crate) fn on_exit(f: fn()) {
-    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
-}
-
-/// Every end-of-run summary ([`on_exit`]), once a run; later calls do
-/// nothing. Each under `catch_unwind`.
-pub(crate) fn exit_summaries() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, Relaxed) {
-        return;
+    #[test]
+    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
+        assert_eq!(parse_stall_s(None), 20);
+        assert_eq!(parse_stall_s(Some("30")), 30);
+        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
+        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
+        assert_eq!(parse_stall_s(Some("soon")), 20);
+        assert_eq!(parse_stall_s(Some("-1")), 20);
     }
-    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for f in fns {
-        let _ = std::panic::catch_unwind(f);
-    }
-}
-
-/// At the C runtime's exit: registered at the first frame, after the
-/// loader's own exit function (which ends every other thread), so it runs
-/// before that one, with every thread still there.
-extern "C" fn at_crt_exit() {
-    let _ = std::panic::catch_unwind(exit_summaries);
 }
 
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    static EXIT: std::sync::Once = std::sync::Once::new();
-    EXIT.call_once(|| {
-        unsafe extern "C" {
-            fn atexit(f: extern "C" fn()) -> i32;
-        }
-        // SAFETY: registers a function of ours with the C runtime.
-        unsafe { atexit(at_crt_exit) };
-    });
     if after_s() == 0 {
         return;
     }
@@ -361,7 +324,7 @@ fn stacks(why: &str) {
         return;
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    crate::cpusample::alone(*dump);
+    dump();
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

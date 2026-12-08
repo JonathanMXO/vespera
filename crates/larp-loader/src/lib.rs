@@ -21,13 +21,14 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
-pub mod callhook;
 mod console_insn;
 mod crash;
 mod detour;
 mod hooks;
 pub mod prepare;
+pub mod ps5_rumble;
 mod after;
+pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -37,6 +38,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{

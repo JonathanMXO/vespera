@@ -30,18 +30,14 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
-/// Panic catch around our part of a hook (cnf-extras; used by `recguard`).
-pub mod hookguard;
+pub mod mousehook;
 pub mod modules;
-pub mod mouselook;
+pub mod inputnames;
 mod registry;
 pub mod rainrange;
-/// `LARP_RECSET_GUARD=report|1` (cnf-extras): the record-set 16-bit overflow guard.
-pub mod recguard;
 pub mod runtime;
+pub mod mapmouse;
 pub mod settings;
-/// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
-pub mod stallfeed;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -51,16 +47,15 @@ pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
+pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
+pub use larp_gpu::slfg;
 pub use larp_gpu::console;
-pub use larp_gpu::cpus;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
-pub use larp_gpu::nvprofile;
-pub use larp_gpu::vendor;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

@@ -101,48 +101,39 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`.
+
+/// FSR's optional automatic exposure adjustment.
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
-/// `LARP_FSR_AUTO_EXPOSURE=0`: the upscaler made without the title's auto
-/// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; lobomfz's xmem fork
-/// PR #442, homie amd-test e576f3f25). Off unless asked.
-fn without_auto_exposure() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("LARP_FSR_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "0"))
-}
+static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
+static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
 
-/// `LARP_FSR_PRE_EXPOSURE=<number above 0>`: the pre-exposure each dispatch
-/// gives, in place of the title's (`0.25` with `LARP_FSR_AUTO_EXPOSURE=0`
-/// for FSR 4's dark shadows).
-fn pre_exposure() -> Option<f32> {
-    static PRE: OnceLock<Option<f32>> = OnceLock::new();
-    *PRE.get_or_init(|| {
-        let set = std::env::var("LARP_FSR_PRE_EXPOSURE").ok()?;
-        let pre = set.trim().parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0);
-        if pre.is_none() {
-            tracing::warn!(value = %set, "LARP_FSR_PRE_EXPOSURE ignored: not a number above 0");
-        }
-        pre
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
     })
 }
 
-/// `LARP_FSR_VERSION=<version or its start>` (`3`, `3.1`, `4.0.2`): the
-/// first of the runtime's upscalers whose version name it starts, in place of
-/// the newest (FSR 3.1 on an RDNA 4 card, say; homie amd-test 63a8adf4b).
-fn override_version() -> Option<ffx::OverrideVersion> {
-    let want = std::env::var("LARP_FSR_VERSION").ok()?;
-    let want = want.trim();
-    if want.is_empty() {
-        return None;
-    }
-    let versions = ffx::versions(ffx::Library::Amd, ffx::CREATE_UPSCALE);
-    let Some((id, name)) = versions.iter().find(|(_, name)| name == want || name.starts_with(&format!("{want}."))) else {
-        tracing::warn!(asked = want, have = ?versions, "LARP_FSR_VERSION: no such upscaler in AMD's runtime; the newest used");
-        return None;
-    };
-    tracing::info!(asked = want, taken = %name, id = format_args!("{id:#x}"), "FSR: upscaler version (LARP_FSR_VERSION)");
-    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: *id })
+fn without_auto_exposure() -> bool {
+    *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
+        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
+    })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    *PRE_EXPOSURE
+        .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
@@ -285,20 +276,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = if library == ffx::Library::Amd { override_version() } else { None };
-    // The chain: backend, then the title's version, then the override.
-    let mut last = &mut backend.header;
     if version.is_some() {
-        last.next = &mut version_desc.header;
-        last = &mut version_desc.header;
+        backend.header.next = &mut version_desc.header;
     }
-    if let Some(o) = &mut override_desc {
-        last.next = &mut o.header;
-    }
-    let flags = if without_auto_exposure() { title.flags & !AUTO_EXPOSURE } else { title.flags };
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags,
+        flags: if library == ffx::Library::Amd && without_auto_exposure() {
+            title.flags & !AUTO_EXPOSURE
+        } else {
+            title.flags
+        },
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -322,7 +309,14 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
+        title_flags = format_args!("{:#x}", title.flags),
+        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
+        pre_exposure = if library == ffx::Library::Amd {
+            pre_exposure_override()
+        } else {
+            None
+        },
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -387,6 +381,15 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// What the card's time in a dispatch of `library`'s upscaler goes under
+/// (`crate::cardzones`).
+pub(crate) fn card_name(library: ffx::Library) -> &'static str {
+    match library {
+        ffx::Library::Amd => "layer: FSR upscaling",
+        ffx::Library::Ditto => "layer: DittoSR upscaling",
+    }
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -438,11 +441,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if let Some(pre) = pre_exposure() {
-                d.pre_exposure = pre;
+            if runtime.library == ffx::Library::Amd {
+                if let Some(pre_exposure) = pre_exposure_override() {
+                    d.pre_exposure = pre_exposure;
+                }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
@@ -469,6 +475,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
@@ -493,6 +500,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
@@ -514,4 +522,34 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn auto_exposure_override_only_disables_explicitly() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(!parse_without_auto_exposure(Some(" true ")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" off ")));
+        assert!(parse_without_auto_exposure(Some("FALSE")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_override_accepts_only_positive_finite_floats() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
 }

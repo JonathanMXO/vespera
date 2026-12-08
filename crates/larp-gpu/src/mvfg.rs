@@ -1,6 +1,6 @@
 //! The layer's own frame generation from the title's motion vectors and depth: the third of [`crate::dlssfg`]'s
 //! generators, beside NVIDIA's and AMD's. It needs neither vendor's runtime, so it runs on any card, and it generates
-//! one, two or three frames to each of the title's (2x to 4x).
+//! one to five frames to each of the title's (2x to 6x).
 //!
 //! Ported from the frame generator written for the PS5 version of the same title (`mvfg.hlsl` says where from). Its
 //! rules were tuned there against real frames: B's texels are carried to the time being generated (the nearest wins a
@@ -31,7 +31,7 @@ use crate::host::transition;
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
-pub(crate) const MOST: u32 = 3;
+pub(crate) const MOST: u32 = 5;
 
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
@@ -62,36 +62,6 @@ const PASSES: usize = 8;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
-const F_PQ: u32 = 512;
-
-fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
-    read_format(format) == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
-}
-
-fn pq(format: DXGI_FORMAT) -> bool {
-    pq_with(format, crate::hdr::hdr_active())
-}
-
-#[cfg(test)]
-mod hdr_tests {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-
-    use super::*;
-
-    #[test]
-    fn pq_tracks_active_r10g10b10a2_and_passes_compile_with_fxc() {
-        assert!(pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
-        assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
-        assert!(!pq_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
-        assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
-
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
-        }
-    }
-}
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -320,6 +290,7 @@ fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what:
         .map_err(|e| format!("{what} could not be made ({e})"))?;
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
+    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
     Ok(made)
 }
 
@@ -468,8 +439,6 @@ impl Context {
         }
         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
             flags |= F_HDR;
-        } else if pq(f.format) {
-            flags |= F_PQ;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -650,8 +619,6 @@ pub(crate) fn interface(
     let mut flags = 0;
     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= F_HDR;
-    } else if pq(format) {
-        flags |= F_PQ;
     }
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.

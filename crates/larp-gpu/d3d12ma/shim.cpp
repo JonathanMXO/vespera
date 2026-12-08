@@ -20,16 +20,8 @@
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
-// the texture, whoever held it last. It is held there by a `Holder` of ours, which also keeps the count
-// of the bytes taken in each heap ("unit", below): a heap a pool cut the piece from, or the heap of
-// a texture's own. `larp_gpu::mips` asks for it to find the heaps that only textures it may drop still
-// hold, and drops those to give the heap back (`larp_d3d12ma_piece`, `larp_d3d12ma_live`).
+// the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
-
-#include <atomic>
-#include <new>
-#include <mutex>
-#include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -39,60 +31,6 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
-};
-
-// The bytes taken in each unit, by the unit's address (its heap's, or the piece's where the allocator
-// names no heap). A unit's entry goes when its last piece does: a heap made later at the same address
-// starts a new one.
-static std::mutex g_units_lock;
-static std::unordered_map<UINT64, UINT64> g_units;
-
-// The private data that holds a texture's piece: gives the piece back, and takes its bytes off its
-// unit, when the host destroys the texture.
-class Holder final : public IUnknown {
-public:
-    Holder(D3D12MA::Allocation* piece, UINT64 unit, UINT64 bytes, UINT64 size)
-        : m_refs(1), m_piece(piece), m_unit(unit), m_bytes(bytes), m_size(size) {
-        m_piece->AddRef();
-        std::lock_guard<std::mutex> lock(g_units_lock);
-        g_units[m_unit] += m_bytes;
-    }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
-        if (!out) return E_POINTER;
-        if (riid == __uuidof(IUnknown)) {
-            *out = static_cast<IUnknown*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG left = --m_refs;
-        if (left == 0) delete this;
-        return left;
-    }
-    UINT64 unit() const { return m_unit; }
-    UINT64 bytes() const { return m_bytes; }
-    UINT64 size() const { return m_size; }
-
-private:
-    ~Holder() {
-        {
-            std::lock_guard<std::mutex> lock(g_units_lock);
-            auto at = g_units.find(m_unit);
-            if (at != g_units.end()) {
-                at->second = at->second > m_bytes ? at->second - m_bytes : 0;
-                if (at->second == 0) g_units.erase(at);
-            }
-        }
-        // After the count: the allocator may release the heap with it.
-        m_piece->Release();
-    }
-    std::atomic<ULONG> m_refs;
-    D3D12MA::Allocation* m_piece;
-    UINT64 m_unit, m_bytes, m_size;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -132,6 +70,16 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
 
+// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
+#endif
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
@@ -144,7 +92,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -185,21 +133,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) {
-        // The unit the piece lies in: a pool's heap (all of its `block` bytes go back with its last
-        // piece), or a heap of the texture's own (its bytes).
-        ID3D12Heap* heap = piece->GetHeap();
-        const bool own = *how == 2;
-        const UINT64 unit = heap ? reinterpret_cast<UINT64>(heap) : reinterpret_cast<UINT64>(piece);
-        Holder* holder = new (std::nothrow) Holder(piece, unit, piece->GetSize(), own ? piece->GetSize() : heaps->block);
-        if (!holder) {
-            hr = E_OUTOFMEMORY;
-        } else {
-            hr = (*texture)->SetPrivateDataInterface(PIECE, holder);
-            holder->Release();
-        }
-    }
-    // The texture holds the piece now (through its holder); where it does not, this gives the piece back.
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
@@ -221,7 +156,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
@@ -246,53 +181,15 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
-// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
-// of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
+// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
     *count = 0;
     *bytes = 0;
-    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
-        *spare += pool->GetEmptyBlockCount();
-    }
-}
-
-// How many empty heaps each pool keeps instead of giving them back to the driver (the number is
-// `crate::cardmem`'s word); the empty heaps of a pool past `count` go back now. A heap given back
-// the moment it empties had a late read of the title's land in its range.
-extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
-    for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
-}
-
-// The unit `texture`'s piece lies in, the piece's bytes and the unit's size (what goes back to the
-// system with its last piece); false for a texture these heaps did not place.
-extern "C" int larp_d3d12ma_piece(ID3D12Resource* texture, UINT64* unit, UINT64* bytes, UINT64* size) {
-    *unit = 0;
-    *bytes = 0;
-    *size = 0;
-    IUnknown* held = nullptr;
-    UINT length = sizeof(held);
-    if (!texture || FAILED(texture->GetPrivateData(PIECE, &length, &held)) || length != sizeof(held) || !held)
-        return 0;
-    // Only a `Holder` is set under `PIECE`; the host gave a reference with it.
-    const Holder* holder = static_cast<Holder*>(held);
-    *unit = holder->unit();
-    *bytes = holder->bytes();
-    *size = holder->size();
-    held->Release();
-    return 1;
-}
-
-// The bytes taken now in each of `count` units (0 for a unit with no piece left).
-extern "C" void larp_d3d12ma_live(const UINT64* units, UINT64* live, size_t count) {
-    std::lock_guard<std::mutex> lock(g_units_lock);
-    for (size_t i = 0; i < count; ++i) {
-        auto at = g_units.find(units[i]);
-        live[i] = at == g_units.end() ? 0 : at->second;
     }
 }

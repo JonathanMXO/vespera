@@ -24,19 +24,14 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
-pub mod nvprofile;
 mod pix;
-mod posfetch;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-mod drivercache;
-mod memline;
-#[cfg(not(feature = "diagnostics"))]
-mod heapcount;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -56,14 +51,16 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-mod gbuffer;
-mod rrdecode;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
+pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod mvfg;
 pub mod capture;
 pub mod console;
-pub mod cpus;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -71,7 +68,10 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
-mod cpusample;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -81,21 +81,12 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
-// cnf-extras (GPL-3.0-or-later): `LARP_COPY_SLABS=0|report|verify|1` (on by default),
-// `LARP_ONE_MAKER=0|report|1` (on by default) (small host copies from standing heaps; one maker
-// per new copy), `LARP_BUFFER_AHEAD=report|1` (buffer host copies made by a
-// worker at the title's view write), and the thread roles they count by.
-mod copyslab;
-mod bufahead;
-mod hoststall;
 mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
-mod host;
 pub(crate) mod hudless;
-mod mvfg;
-mod hostcaps;
+mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -110,10 +101,8 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
-pub mod skodar;
-pub mod streamline;
-pub mod vendor;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -122,7 +111,6 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
-mod postfx;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -133,8 +121,6 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
-/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
-mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -153,9 +139,8 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use stall::our_wait_open;
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
-pub use output_mode::set_present_size;
+pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -223,11 +208,5 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
-
-/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
-/// switches, on by default).
-pub(crate) fn switch_on(name: &str) -> bool {
-    std::env::var(name).map_or(true, |v| v.trim() != "0")
-}
 
 pub mod hud_layout;

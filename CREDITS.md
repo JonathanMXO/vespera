@@ -9,13 +9,12 @@ Este repositorio **no contiene archivos, código, binarios ni recursos de GAME T
 Kestrel se construye sobre el trabajo previo de la comunidad de código abierto:
 
 1. **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak y colaboradores, `GPL-3.0-or-later`): base fundacional de la capa de compatibilidad, HLE y traducción gráfica D3D12.
-2. **`larp` original (`larpcity/larp`)** (CNF y colaboradores, `GPL-3.0-or-later`): gestión de memoria UMA, `heapfeed`, recursos tiled (`sparse.rs`), `texheap`, compilación de pipelines respaldada en disco y traducciones wave32 exactas.
-3. **`larp-dilih` (`1.2.3`, commit `7c3d00a2f`)** y **DropItLikeItsHot (DILIH)** (`GPL-3.0-or-later`): base directa actual de Kestrel, incluyendo traducciones wave32 exactas de sombras/iluminación, `LARP_FILLED_LEVELS`, `LARP_CULL_FIRST`, `LARP_PLACED_PADDING`, BCPack AVX2, fixes de audio XMA/Opus, Skodar Streamline FG, Ray Reconstruction NGX, base del launcher nativo ligero en C# (`launcher/`) e integración de mejoras de rendimiento de `GIMZZY` (`v3.0.0`) y `cnf-extras`.
-4. **[larp Community Enhanced Fork](https://github.com/gamingwithhomie/larp)** (`v1.1.11`–`v1.2.x` y colaboradores, `GPL-3.0-or-later`): cap de swapchain UI 4K (`#1071` / `output_mode`), `drawn-pipelines.txt`, conducción con teclado en vehículos, prompts PC y localización.
-5. **[Darner](https://git.gtahub.st/TrustNo1/Darner)** (`TrustNo1` y colaboradores, `GPL-3.0-or-later`): soporte de cámara directa 1:1 con ratón, mapas/menús con ratón, DualSense HID, audio Opus/XMA2, HDR10 y `nv-profile`.
-6. **[XCL](https://github.com/ivall/xcl)** (`ivall` y colaboradores, `GPL-2.0-only`): referencia de comportamiento del runtime.
-
-Para la lista detallada de cada commit, autor individual y parche comunitario integrado en la base `larp-dilih 1.2.3`, consultar **[CREDITS_LARP_DILIH.md](CREDITS_LARP_DILIH.md)**.
+2. **`larp` original** (CNF, `1c2a608`, `GPL-3.0-or-later`): gestión de memoria UMA, `heapfeed`, recursos tiled (`sparse.rs`), `texheap` y compilación de pipelines respaldada en disco.
+3. **[LarpCity (`larpcity/larp`, hasta `v1.2.4`)](https://github.com/larpcity/larp)** y sus colaboradores (`GPL-3.0-or-later`): base directa actual de Kestrel, incluyendo 42 traducciones wave32 exactas, 86 shaders de reemplazo `.hlsl`, `LARP_KEPT_MIPS_MB`, `drawn-pipelines.txt`, cap de swapchain 1080p (`#1071` / `output_mode`), `ClipCursor` 1×1 centrado, conducción KBM para autos/botes/motos/aviones, audio XMA/Opus, panel `F9` multilingüe con contador minimalista y menú `F10` con pestañas y editor de controles.
+4. **`larp-dilih` (`1.2.3`, commit `7c3d00a2f`)** y **DropItLikeItsHot (DILIH)** (`GPL-3.0-or-later`): base del launcher nativo ligero en C# (`launcher/`), BCPack AVX2, parches comunitarios wave32 adicionales (`0xf0c9`, `0xeb9a`), `LARP_FILLED_LEVELS` y `LARP_PLACED_PADDING`. Ver [CREDITS_LARP_DILIH.md](CREDITS_LARP_DILIH.md) para atribución individual completa.
+5. **[Darner](https://github.com/tyr0nsur/Darner)** (`TrustNo1` y colaboradores, `GPL-3.0-or-later`): soporte de cámara directa 1:1 con ratón, mapas/menús con ratón, DualSense HID, audio Opus/XMA2, HDR10 y `nv-profile`.
+6. **[OceanDrive](https://oceanport.site/)** / **VIctory-xmem** (`GPL-3.0-or-later`) y **GIMZZY** (`v3.0.0`, `GPL-3.0-or-later`): referencias técnicas de gestión de presión de VRAM y compactación de bloques.
+7. **[XCL](https://github.com/ivall/xcl)** (`ivall` y colaboradores, `GPL-2.0-only`): referencia de comportamiento del runtime.
 
 ## Componentes de terceros
 - **D3D12 Memory Allocator (AMD, MIT)**, **NVIDIA Image Scaling (MIT)**, **AMD FidelityFX CAS (MIT)**, **SDL3**, **Direct3D 12 Agility SDK**, y librerías opcionales de escalado/generación de cuadros (**NVIDIA DLSS**, **NVIDIA Streamline**, **AMD FidelityFX SDK**) obtenidas desde sus distribuciones oficiales.

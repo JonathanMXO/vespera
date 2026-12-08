@@ -173,20 +173,14 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
-    conservative: bool,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
-    }
-    // `LARP_HOST_MIN_WAVE=32` with it: a host whose waves are all of 32 lanes (NVIDIA), where
-    // `--conservative` leaves the wave-size pin out.
-    if let Some(n) = std::env::var("LARP_HOST_MIN_WAVE").ok().and_then(|v| v.parse().ok()) {
-        larp_shader::emit::set_host_min_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -238,11 +232,7 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            if conservative {
-                                emit::conservatively(|| translate(job, entry.path(), &seen, &mut t, &mut checks));
-                            } else {
-                                translate(job, entry.path(), &seen, &mut t, &mut checks);
-                            }
+                            translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }
                         lock(&total).merge(t);
                     });
@@ -829,4 +819,29 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,
+/// as other LARP switches do.
+fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod host_max_wave_tests {
+    use super::host_max_wave_from_env;
+
+    #[test]
+    fn host_max_wave_accepts_shell_whitespace() {
+        assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
+        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
+        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
+    }
+
+    #[test]
+    fn host_max_wave_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
+    }
 }

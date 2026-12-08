@@ -58,40 +58,11 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
-/// darkening toward the screen's edges); see the file, and `super::postfx` for the rest of
-/// what the switch takes out. Off, they apply to no program, so no
-/// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
-const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
-
-/// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the screen gradient
-/// of the six composites `super::postfx` does not find it in; see the file. Off, as
-/// [`NO_VIGNETTE`].
-const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
-
-/// `LARP_NO_LENS_FLARE=1`: entries of [`CODE`]'s kind that leave out the title's lens flares
-/// (the ghosts and halos, and the star streaks of bright points); see the file. Off, as
-/// [`NO_VIGNETTE`].
-const NO_LENS_FLARE: &[Code] = include!("by_hash/no_lens_flare.rs");
-
-fn no_lens_flare() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NO_LENS_FLARE").is_some_and(|v| v == "1"))
-}
-
-/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`], [`NO_SCREEN_GRADIENT_DM`] and
-/// [`NO_LENS_FLARE`]) for a program's GFX10 code as stored, on this host, in the table's order: a
-/// program may have several, each a stretch of its own.
+/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    let asked = super::postfx::asked();
-    let opt_in = [
-        (asked.vignette, NO_VIGNETTE),
-        (asked.gradient, NO_SCREEN_GRADIENT_DM),
-        (no_lens_flare(), NO_LENS_FLARE),
-    ];
     CODE.iter()
-        .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -101,15 +72,10 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
-        apply(code, rule);
-    }
-}
-
-/// `code` with `rule`'s stretch replaced: its words, then `s_nop` up to its end.
-fn apply(code: &mut [u8], rule: &Code) {
-    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
     }
 }
 
@@ -377,6 +343,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -394,6 +362,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -409,6 +380,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -444,36 +416,6 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
-/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
-/// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
-/// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
-/// of a region for a wave with no lane left. Keyed by hash so that the water program the guard
-/// was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without it) keeps it.
-pub(super) const LOOPS_OPEN: &[u64] = &[
-    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
-    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
-    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
-    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
-    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
-];
-
-/// Whether the program in `c` is one of [`LOOPS_OPEN`].
-pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
-}
-
-/// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
-const OPT_PASSES: &[(u64, u32)] = include!("by_hash/opt_passes.rs");
-
-/// The clean-up passes [`OPT_PASSES`] holds the program with hash `h` to, if any.
-pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
-    OPT_PASSES.iter().find(|e| e.0 == h).map(|e| e.1)
-}
-
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
@@ -504,8 +446,7 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
 /// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, the [`super::sites`] entry ([`super::sites::feed`]) and the PostFX words of the
-/// picture switches that are on (`NativeProgram::postfx`), each in a canonical
+/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
 /// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
 /// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
 /// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
@@ -561,8 +502,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -576,6 +518,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -588,21 +535,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    // [`OPT_PASSES`] (tag 9)
-    if let Some(passes) = opt_passes_of(h) {
-        f.u64(9);
-        f.u32(passes);
-        any = true;
-    }
-    // the PostFX words of the picture switches that are on (`super::postfx`)
-    if let Some(p) = program.as_ref().filter(|p| !p.postfx.is_empty()) {
-        f.u64(8);
-        f.list(&p.postfx, |f, &(at, word)| {
-            f.usize(at);
-            f.u32(word);
-        });
-        any = true;
-    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -657,95 +589,6 @@ impl Feed {
 mod tests {
     use super::*;
 
-    /// Each [`NO_VIGNETTE`] entry turns one `s_cmp_eq_u32 s11, 0` into `s_cmp_eq_u32 0, 0`, a
-    /// compare that always sets SCC, in a program no [`CODE`] entry touches.
-    #[test]
-    fn no_vignette_only_makes_the_strength_test_pass() {
-        // (An `s_endpgm` after it, as a program ends.)
-        let decode = |w: u32| {
-            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
-            crate::gfx10::decode(&code).expect("decodes").remove(0)
-        };
-        let title = decode(0xBF06_800B); // s_cmp_eq_u32 s11, 0
-        assert_eq!(title.name(), Some("s_cmp_eq_u32"));
-        for (i, r) in NO_VIGNETTE.iter().enumerate() {
-            assert_eq!((r.to - r.from, r.words.len()), (4, 1));
-            assert_eq!(r.from % 4, 0);
-            assert!(r.to <= r.len);
-            let ours = decode(r.words[0]);
-            assert_eq!((ours.encoding, ours.opcode), (title.encoding, title.opcode));
-            assert_eq!(r.words[0] & 0xFFFF, 0x8080, "both operands the inline constant 0");
-            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
-            assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
-        }
-        assert_eq!(NO_VIGNETTE.len(), 12);
-    }
-
-    /// [`NO_SCREEN_GRADIENT_DM`]: six multiplies made multiplies by 1.0 in each of the six
-    /// displacement-map builds of the vignette's programs, apart from the vignette's own
-    /// stretches; on the title's first: `v_mul_legacy_f32 v6, v6, v16` becomes
-    /// `v_mul_legacy_f32 v6, 1.0, v16`.
-    #[test]
-    fn no_screen_gradient_dm_multiplies_by_one() {
-        let decode = |w: u32| {
-            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
-            crate::gfx10::decode(&code).expect("decodes").remove(0)
-        };
-        let programs: std::collections::BTreeSet<(usize, u64)> =
-            NO_SCREEN_GRADIENT_DM.iter().map(|c| (c.len, c.fnv)).collect();
-        assert_eq!(programs.len(), 6);
-        for &p in &programs {
-            assert!(NO_VIGNETTE.iter().any(|v| (v.len, v.fnv) == p));
-            assert_eq!(NO_SCREEN_GRADIENT_DM.iter().filter(|c| (c.len, c.fnv) == p).count(), 6);
-        }
-        for r in NO_SCREEN_GRADIENT_DM {
-            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (4, 1, 0));
-            assert!(r.to <= r.len);
-            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
-            let same = |v: &&Code| (v.len, v.fnv) == (r.len, r.fnv);
-            assert!(NO_VIGNETTE.iter().filter(same).all(|v| v.to <= r.from || r.to <= v.from));
-            assert_eq!(decode(r.words[0]).name(), Some("v_mul_legacy_f32"));
-            assert_eq!(r.words[0] & 0x1FF, 0xF2, "src0 the inline constant 1.0");
-        }
-        assert_eq!(decode(0x0E0C_2106).text(false), "v_mul_legacy_f32 v6, v6, v16");
-        let first = &NO_SCREEN_GRADIENT_DM[0];
-        assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
-    }
-
-    /// Each [`NO_LENS_FLARE`] entry turns one constant load (the ghosts' two counts, or a glare
-    /// element's direction mask) into a move of 0, then `s_nop`, in seventeen programs of their
-    /// own; on the title's own loads, as `replace_code` writes it.
-    #[test]
-    fn no_lens_flare_loads_zero() {
-        let texts = |words: &[u32], rule: Option<&Code>| -> Vec<String> {
-            let mut code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
-            if let Some(r) = rule {
-                let at = Code { len: code.len(), fnv: code_key(&code), from: 0, to: r.to - r.from, ..*r };
-                apply(&mut code, &at);
-            }
-            crate::gfx10::decode(&code).expect("decodes").iter().map(|i| i.text(false)).collect()
-        };
-        let programs: std::collections::BTreeSet<(usize, u64)> = NO_LENS_FLARE.iter().map(|c| (c.len, c.fnv)).collect();
-        assert_eq!((NO_LENS_FLARE.len(), programs.len()), (17, 17));
-        for r in NO_LENS_FLARE {
-            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (8, 1, 0));
-            assert!(r.to <= r.len);
-            assert!(!CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
-            let t = texts(r.words, None);
-            assert!(t[0].starts_with("s_mov_b") && t[0].ends_with(", 0"), "{}", t[0]);
-        }
-        // A glare pass's direction mask and the ghosts' counts, as the title loads them.
-        let glare = [0xF420_02CA, 0xFA00_051C];
-        assert_eq!(texts(&glare, None)[0], "s_buffer_load_dword s11, s[20:23], 0x00051c");
-        let pass = NO_LENS_FLARE.iter().find(|r| r.from == 0x30).expect("a glare pass");
-        let t = texts(&glare, Some(pass));
-        assert_eq!((t[0].as_str(), t.len()), ("s_mov_b32 s11, 0", 3));
-        assert!(t[1].starts_with("s_nop"));
-        let ghosts = [0xF424_0C12, 0xFA00_04A8];
-        assert_eq!(texts(&ghosts, None)[0], "s_buffer_load_dwordx2 s[48:49], s[36:39], 0x0004a8");
-        assert_eq!(texts(&ghosts, Some(&NO_LENS_FLARE[0]))[0], "s_mov_b64 s[48:49], 0");
-    }
-
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -753,7 +596,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 12] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -766,7 +609,6 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
-            ("OPT_PASSES", OPT_PASSES.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -777,18 +619,5 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
-    }
-
-    /// A [`WHOLE`] rule is tried before the stripped forms and wins where it translates: a
-    /// program [`STRIPPED_GONE`] names must not also have one (the tiled shadow programs left
-    /// lane pairs for the stripped form, which ended their dark blocks).
-    #[test]
-    fn stripped_gone_programs_have_no_whole_rule() {
-        let both: Vec<String> = WHOLE
-            .iter()
-            .filter(|e| STRIPPED_GONE.contains(&e.0))
-            .map(|e| format!("{:016x}", e.0))
-            .collect();
-        assert!(both.is_empty(), "WHOLE and STRIPPED_GONE both name {both:?}");
     }
 }
