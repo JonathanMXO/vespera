@@ -46,29 +46,10 @@ namespace Larp
             return s;
         }
 
-        static string Git(string repo, string arguments)
-        {
-            try
-            {
-                ProcessStartInfo i = new ProcessStartInfo("git", arguments);
-                i.WorkingDirectory = repo; i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true; i.RedirectStandardError = true;
-                using (Process p = Process.Start(i))
-                {
-                    string said = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit();
-                    return p.ExitCode == 0 ? said : "";
-                }
-            }
-            catch (Exception) { return ""; }
-        }
-
-        // Every row offers what larp takes: the texts of its settings.ini key's choices, a variable larp reads.
-        // larp is this tree's, and for a row another branch brings (until it is merged here) that branch's.
+        // Validate built-in options against this checkout, including releases without Git refs.
         static void Rows(Opt[] opts, string repo)
         {
-            string[] branches = { "origin/feat/larp-screenfx", "origin/port/community-features", "origin/feat/larp-mfg" };
-            List<string> settings = new List<string>(new string[] { File.ReadAllText(Path.Combine(repo, @"crates\larp-game\src\settings.rs")) });
-            foreach (string b in branches) settings.Add(Git(repo, "show " + b + ":crates/larp-game/src/settings.rs"));
+            string settings = File.ReadAllText(Path.Combine(repo, @"crates\larp-game\src\settings.rs"));
             StringBuilder rust = new StringBuilder();
             foreach (string dir in new string[] { "crates", "apps" })
                 foreach (string f in Directory.GetFiles(Path.Combine(repo, dir), "*.rs", SearchOption.AllDirectories)) rust.Append(File.ReadAllText(f));
@@ -81,21 +62,17 @@ namespace Larp
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
                 if (o.Ini == null && o.Inis == null && o.Env == null)
-                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "rr", "close_on_play", "stream_budget" }, o.Key) >= 0).ToString(), "True");
-                // These two switches are part of the Kestrel runtime interface across package versions.
-                if (o.Env != null && o.Env != "LARP_LANGUAGE" && o.Env != "LARP_TEXHEAP_BLOCK_MB" && !all.Contains("\"" + o.Env + "\""))
-                {
-                    string on = Array.Find(branches, b => Git(repo, "grep -l -w " + o.Env + " " + b + " -- crates apps").Length > 0);
-                    Same(o.Key + ": larp reads " + o.Env, (on != null).ToString(), "True");
-                    Console.WriteLine("note " + o.Key + ": " + o.Env + " is read on " + on + ", not in this tree yet");
-                }
+                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "close_on_play", "stream_budget" }, o.Key) >= 0).ToString(), "True");
+                // The texture heap override is supplied by Kestrel's separate GPU port.
+                if (o.Env != null && o.Env != "LARP_TEXHEAP_BLOCK_MB")
+                    Same(o.Key + ": runtime reads " + o.Env, all.Contains("\"" + o.Env + "\"").ToString(), "True");
                 if (o.Inis != null)
                 {
                     Same(o.Key + ": texts for every value", o.Presets.Length.ToString(), o.Values.Length.ToString());
                     for (int k = 0; k < o.Inis.Length; k++)
                     {
-                        Match m = Regex.Match(settings[0], "untested\\(\"" + o.Inis[k] + "\",[^\n]*?Kind::\\w+, (\\w+), When");
-                        string list = Regex.Match(settings[0], "const " + m.Groups[1].Value + ": &\\[Choice\\] = &\\[(.*?)\\];").Groups[1].Value;
+                        Match m = Regex.Match(settings, "untested\\(\"" + o.Inis[k] + "\",[^\n]*?Kind::\\w+, (\\w+), When");
+                        string list = Regex.Match(settings, "const " + m.Groups[1].Value + ": &\\[Choice\\] = &\\[(.*?)\\];").Groups[1].Value;
                         Same(o.Key + ": settings.ini has " + o.Inis[k], (m.Success && list.Length > 0).ToString(), "True");
                         foreach (string[] texts in o.Presets)
                             if (texts != null) Same(o.Key + ": " + o.Inis[k] + " takes " + texts[k], (texts[k] == "default" || list.Contains("c(\"" + texts[k] + "\"")).ToString(), "True");
@@ -103,22 +80,16 @@ namespace Larp
                 }
                 if (o.Ini == null) continue;
                 List<string> takes = new List<string>(new string[] { "default" });
-                for (int n = 0; n < settings.Count; n++)
-                {
-                    Match m = Regex.Match(settings[n], "key: \"" + o.Ini + "\",.*?choices: (SWITCH|&\\[(.*?)\\]),\\s*when:", RegexOptions.Singleline);
-                    if (!m.Success) continue;
-                    if (takes.Count == 1 && n > 0) Console.WriteLine("note " + o.Key + ": settings.ini has " + o.Ini + " on " + branches[n - 1] + ", not in this tree yet");
-                    if (m.Groups[1].Value == "SWITCH") takes.AddRange(new string[] { "off", "on" });
-                    foreach (Match c in Regex.Matches(m.Groups[2].Value, "c\\(\"([^\"]*)\"")) takes.Add(c.Groups[1].Value);
-                }
+                Match choice = Regex.Match(settings, "key: \"" + o.Ini + "\",.*?choices: (SWITCH|&\\[(.*?)\\]),\\s*when:", RegexOptions.Singleline);
+                if (choice.Groups[1].Value == "SWITCH") takes.AddRange(new string[] { "off", "on" });
+                foreach (Match c in Regex.Matches(choice.Groups[2].Value, "c\\(\"([^\"]*)\"")) takes.Add(c.Groups[1].Value);
                 Same(o.Key + ": settings.ini has " + o.Ini, (takes.Count > 1).ToString(), "True");
                 foreach (string v in o.Values) Same(o.Key + ": " + o.Ini + " takes " + v, takes.Contains(v).ToString(), "True");
             }
             Same("--console takes series-x and series-s", all.Contains("SeriesX,").ToString() + all.Contains("SeriesS,").ToString(), "TrueTrue");
-            // The sizes: larp's own list, or (a monitor's own) wider than 16:9.
-            string sizes = string.Join("", settings.ToArray());
+            // The output-size parser accepts only listed choices.
             foreach (string v in Array.Find(opts, o => o.Key == "resolution").Values)
-                Same("resolution: larp takes " + v, (sizes.Contains("c(\"" + v + "\"") || Settings.Shape(v) != null).ToString(), "True");
+                Same("resolution: larp takes " + v, settings.Contains("c(\"" + v + "\"").ToString(), "True");
         }
 
         static void KestrelPackage(Opt[] options, string dir)
@@ -136,19 +107,22 @@ namespace Larp
             File.WriteAllText(Path.Combine(dir, "kestrel.exe"), "");
             Same("Kestrel beside launcher first", Settings.FindRuntime(dir), Path.Combine(dir, "kestrel.exe"));
             Store preset = new Store();
+            preset.Set("close_on_play", "off");
             Settings.Apply6GB(preset);
             Same("close on play by default", Settings.Value(preset, options, "close_on_play"), "on");
             Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2400 --execute -- -skipToIIS");
             var env = Settings.Environment_(preset, options, runtime);
             Same("6 GB environment", string.Join("|", new string[] { env["LARP_RESOLUTION"], env["LARP_REFLEX"],
                 env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"], env["LARP_LANGUAGE"] }), "1920x1080|on|1|keys|es");
-            Same("heap auto", env.ContainsKey("LARP_TEXHEAP_BLOCK_MB").ToString(), "False");
+            Same("6 GB memory switches", env["LARP_TEXHEAP_BLOCK_MB"] + "|" + env["LARP_KEPT_MIPS_MB"] + "|" + env["LARP_AUDIO_LOCK"], "16|160|1");
+            Same("heap auto", Settings.Environment_(new Store(), options, runtime).ContainsKey("LARP_TEXHEAP_BLOCK_MB").ToString(), "False");
             Same("cache", env["LARP_CACHE_DIR"], Path.Combine(dir, "cache"));
             Same("data", env["LARP_DATA_DIR"], Path.Combine(dir, "data"));
             string ini = Path.Combine(dir, "preset.ini");
             Settings.Push(preset, options, ini);
             var picture = GameIni.Read(ini);
             Same("6 GB picture", picture["upscaler"] + "|" + picture["upscaler_mode"] + "|" + picture["frame_rate"], "dlss|balanced|60");
+            Same("6 GB texture, sharpness and FG", picture["texture_detail"] + "|" + picture["upscaler_sharpening"] + "|" + picture["frame_generation"], "1 level down|0.3|off");
             preset.Set("keyboard_driving", "off");
             foreach (string size in new string[] { "16", "32", "64" })
             {
@@ -168,6 +142,7 @@ namespace Larp
                 if (!parent.WaitForExit(15000)) { parent.Kill(); parent.WaitForExit(); throw new Exception("Play did not close the launcher"); }
                 if (parent.ExitCode != 0) throw new Exception("Detached parent failed");
             }
+            Same("preload uses the runtime run command", File.ReadAllText(Path.Combine(dir, "preloaded")), "2400");
             File.WriteAllText(Path.Combine(dir, "released"), "");
             if (!System.Threading.SpinWait.SpinUntil(() => File.Exists(Path.Combine(dir, "done")), 10000))
                 throw new Exception("Detached child did not finish after parent exit");
@@ -202,8 +177,7 @@ namespace Larp
                 bool follow = args[0] == "--test-follow";
                 if (follow) fixture.Set("close_on_play", "off");
                 fixture.Set("game_exe", "fixture-launcher.exe");
-                fixture.Set("heap_checked", "1");
-                fixture.Set("precompile", "off");
+                fixture.Set("precompile", follow ? "off" : "on");
                 fixture.Save();
                 using (MainForm form = new MainForm())
                 {
@@ -216,6 +190,11 @@ namespace Larp
             }
             if (args.Length > 0 && args[0] == "run")
             {
+                if (Environment.GetEnvironmentVariable("LARP_PRELOAD") == "1")
+                {
+                    File.WriteAllText("preloaded", args[Array.IndexOf(args, "--stream-budget") + 1]);
+                    return 0;
+                }
                 File.WriteAllText("ready", "");
                 if (!System.Threading.SpinWait.SpinUntil(() => File.Exists("released"), 10000)) return 1;
                 Console.WriteLine(args[Array.IndexOf(args, "--console") + 1] + "|" +
@@ -246,35 +225,27 @@ namespace Larp
 
             // The variables: nothing chosen, every row changed, a stored value no list has (the default runs, as
             // the list shows), Further switches.
-            Same("env, nothing chosen", Env(new Store(), opts), "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("env, every row changed", Env(Stored("resolution", "1280x720", "vignette", "on", "lumasharpen", "0.65", "vibrance", "-0.3", "sharpen_mode", "cas", "log", "warn"), opts),
-                "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
-            Same("env, values no list has", Env(Stored("resolution", "7680x4320", "lumasharpen", "off", "vignette", "menu"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_RESOLUTION=2560x1440";
+            Same("env defaults", Env(new Store(), opts), defaults);
+            Same("unsupported stored choices fall back", Env(Stored("kept_mips", "invalid", "audio_lock", "bad"), opts), defaults);
+            Same("decoded UI text", Array.Find(opts, o => o.Key == "heap_block").Label, "Tama\u00f1o de bloques VRAM");
+            Same("Spanish name", Array.Find(opts, o => o.Key == "language").Names[1], "Espa\u00f1ol");
             Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=My Games\\x\n# c=1\nreflex=boost")),
                 "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
-                "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_RESOLUTION=3440x1440 LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
-            Same("env, the mouse rows", Env(Stored("mouse_mode", "stick", "mouse_sens", "2", "mouse_invert", "on", "vehicle_auto_center", "off"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_MOUSE_INVERT_Y=1 LARP_MOUSE_MODE=stick LARP_MOUSE_SENS=2 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VEHICLE_AUTO_CENTER=off LARP_VIBRANCE=0");
+                "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_REFLEX=boost LARP_RESOLUTION=1920x1080");
+            Same("runtime switches", Env(Stored("fg_backend", "ngx", "mouse_mode", "stick", "audio_lock", "off", "shadow_replace", "od", "kept_mips", "256"), opts),
+                "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=2560x1440");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
-            Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
-            Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "DLAA 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
+            Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "Native 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
+            Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "Native 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
             Same("shapes", Settings.Shape("2560x1440") + "," + Settings.Shape("3440x1440") + "," + Settings.Shape("2560x1080") + "," + Settings.Shape("5120x1440"), ",21:9,21:9,32:9");
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
-            Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "dlaa", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
-                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "native", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
+                defaults);
             Same("arguments", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
-
-            // The first Play's shader heap step: over once set, not needed, or asked (also when cancelled).
-            Same("heap: set / nothing to do / failed before asking / not run",
-                "" + MainForm.HeapSettled(0, false) + MainForm.HeapSettled(3, false) + MainForm.HeapSettled(1, false) + MainForm.HeapSettled(-1, false), "TrueTrueFalseFalse");
-            Same("heap: asked, then No / Windows' question cancelled / failed / set",
-                "" + MainForm.HeapSettled(2, true) + MainForm.HeapSettled(-1, true) + MainForm.HeapSettled(1, true) + MainForm.HeapSettled(0, true), "TrueTrueTrueTrue");
 
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
             string dir = Path.Combine(Path.GetTempPath(), "larp-launcher-test-" + Guid.NewGuid().ToString("N"));
@@ -289,26 +260,19 @@ namespace Larp
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
-                Same("pulled", s.Get("upscaler", "") + "," + s.Get("rr", "") + "," + s.Get("upscaler_mode", "") + "," + s.Get("fps", "") + "," + s.Get("textures", "-"), "dlss,on,quality,40,-");
+                Same("pulled", s.Get("upscaler", "") + "," + s.Get("upscaler_mode", "") + "," + s.Get("fps", "") + "," + s.Get("textures", "-"), "dlss,quality,40,-");
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
-                    "; larp's settings|[picture]|frame_generator = default|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|upscaler = dlss-rr ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
+                    "; larp's settings|[picture]|frame_generator = default|hud_scale = 100%|hud_placement = centered|exposure = 0.0|upscaler_sharpening = off|first_person = off|frame_generation = 2x|upscaler = dlss ; mine|upscaler_mode = quality|frame_rate = 40|gamma = 12|texture_detail = full|[untested]|water_quality = high|");
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
-                // Ray Reconstruction is its own row; settings.ini keeps it as upscaler = dlss-rr.
-                Func<string, string, string> rrPush = (upscaler, rr) => { File.WriteAllText(ini, "[picture]\nupscaler = dlss\n"); Settings.Push(Stored("synced", "1", "upscaler", upscaler, "rr", rr), opts, ini); return GameIni.Read(ini)["upscaler"]; };
-                Same("rr on with dlss", rrPush("dlss", "on"), "dlss-rr");
-                Same("rr off with dlss", rrPush("dlss", "off"), "dlss");
-                Same("rr on with fsr", rrPush("fsr", "on"), "fsr");
-                Store old = Stored("synced", "1", "upscaler", "dlss-rr");
-                File.WriteAllText(ini, "[picture]\nupscaler_mode = quality\n");
+                Store old = Stored("synced", "1", "upscaler", "dlss-rr", "fg_backend", "native", "framegen_by", "skodar");
+                File.WriteAllText(ini, "[picture]\nupscaler_mode = dlaa\n");
                 Settings.Pull(old, opts, ini);
-                Same("an older store's dlss-rr", old.Get("upscaler", "") + "," + old.Get("rr", ""), "dlss,on");
-                File.WriteAllText(ini, "[picture]\nupscaler = dlss\n");
-                Settings.Pull(old, opts, ini);
-                Same("F10 turned rr off", old.Get("upscaler", "") + "," + old.Get("rr", ""), "dlss,off");
+                Same("legacy choices", old.Get("upscaler", "") + "|" + old.Get("upscaler_mode", "") + "|" + old.Get("fg_backend", "")
+                    + "|" + Settings.Value(old, opts, "framegen_by"), "dlss|native|ngx|default");
                 // An older launcher's store (variables: the file never had its choices): its choices win once.
                 File.WriteAllText(ini, "[picture]\nupscaler = fsr\nupscaler_mode = default\nframe_rate = 40\n");
                 s = Stored("upscaler", "dlss", "upscaler_mode", "0.5", "textures", "1", "framegen", "dlss-3x", "sharpening", "menu");
@@ -361,7 +325,7 @@ namespace Larp
                     OptionsPanel window = new OptionsPanel(live, new HelpPane(), 500, rows, delegate { Settings.Push(live, opts, shared); });
                     foreach (Opt o in rows)
                     {
-                        if ((o.Ini == null && o.Inis == null) || o.Disabled != null) continue;
+                        if (o.Ini == null && o.Inis == null) continue;
                         // MVFG for the generator; else a value that is not the one shown (not Custom).
                         int at = o.Key == "framegen_by" ? Array.IndexOf(o.Values, "mvfg") : window.Picked(o.Key) == 0 ? 1 : 0;
                         window.Pick(o.Key, at);

@@ -2082,26 +2082,52 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, GetClipCursor, GetForegroundWindow};
     unsafe {
-        let mut rc = RECT::default();
-        if GetClientRect(hwnd, &mut rc) == 0 {
+        if hwnd.is_null() || GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
-        };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let mut center = POINT { x: (rc.left + rc.right) / 2, y: (rc.top + rc.bottom) / 2 };
+        if ClientToScreen(hwnd, &mut center) == 0 {
+            return;
+        }
+        let expected = [center.x, center.y, center.x + 1, center.y + 1];
+        let mut current = RECT::default();
+        let actual = (GetClipCursor(&mut current) != 0)
+            .then_some([current.left, current.top, current.right, current.bottom]);
+        if clip_needs_repair(actual, expected) {
+            // Windows moves the cursor inside the new clip, including after a DPI change.
+            ClipCursor(&RECT { left: expected[0], top: expected[1], right: expected[2], bottom: expected[3] });
+        }
     }
+}
+
+#[cfg(windows)]
+fn clip_needs_repair(actual: Option<[i32; 4]>, expected: [i32; 4]) -> bool {
+    actual != Some(expected)
+}
+
+#[cfg(windows)]
+fn check_capture_clip(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, now: u64) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    static LAST_CHECK_US: AtomicU64 = AtomicU64::new(0);
+    match message {
+        wm::WM_INPUT | wm::WM_MOUSEMOVE => {
+            // High polling-rate mice may send thousands of packets per second.
+            if now.saturating_sub(LAST_CHECK_US.load(Ordering::Relaxed)) < 8_000 {
+                return;
+            }
+        }
+        wm::WM_SETFOCUS | wm::WM_EXITSIZEMOVE | wm::WM_DPICHANGED | wm::WM_SIZE | wm::WM_MOVE => {}
+        wm::WM_ACTIVATE if wparam & 0xffff != 0 => {}
+        _ => return,
+    }
+    LAST_CHECK_US.store(now, Ordering::Relaxed);
+    clip_cursor_to_client_center(hwnd);
 }
 
 #[cfg(windows)]
@@ -2200,9 +2226,10 @@ pub fn handle_window_message(
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
     // when the 8 ms poll recently confirmed the map is closed.
+    let now = super::now();
     let hint_fresh = {
         let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
-        last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
+        last != 0 && now.saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
     let on_map = if message == wm::WM_INPUT
         && CAPTURED.load(Ordering::Relaxed)
@@ -2243,13 +2270,11 @@ pub fn handle_window_message(
         set_capture(hwnd, true);
     }
 
+    if !menu_open && !on_map && CAPTURED.load(Ordering::Relaxed) {
+        check_capture_clip(hwnd, message, wparam, now);
+    }
+
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
-            if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
-            }
-            false
-        }
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -2263,8 +2288,6 @@ pub fn handle_window_message(
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
-            } else if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
             }
             false
         }
@@ -2517,6 +2540,10 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+
+fn keyboard_right_stick(on: impl Fn(u8) -> f32) -> (f32, f32) {
+    normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'))
+}
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
@@ -2954,7 +2981,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = keyboard_right_stick(on);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -2982,6 +3009,35 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn clip_recovery_compares_position_and_extent_in_screen_coordinates() {
+        let center = [-960, 540, -959, 541];
+        assert!(!clip_needs_repair(Some(center), center));
+        for lost in [None, Some([-1920, 0, 1920, 1080]), Some([-959, 540, -958, 541]),
+                     Some([-960, 540, -958, 541]), Some([-960, 540, -959, 540])] {
+            assert!(clip_needs_repair(lost, center));
+        }
+    }
+
+    #[test]
+    fn kestrel_controls_match_the_default_pad_layout() {
+        let ini = parse_ini_text(include_str!("../../../../../docs/kestrel/controls.ini"));
+        assert_eq!(ini["keyboard_driving"], "1");
+        let cfg = build_bindings(&ini);
+        assert_eq!(cfg.move_up, [b'W']);
+        assert_eq!(cfg.move_down, [b'S']);
+        let press = |key, driving| eval_buttons(&cfg, &[ks(key)], 0, driving, false, false);
+        assert_eq!(press(0x0d, false), A);
+        assert_eq!(press(0xa0, false), LEFT_STICK);
+        assert_eq!(press(0x20, true), A);
+        for (key, expected) in [(b'I', (0., 1.)), (b'J', (-1., 0.)), (b'K', (0., -1.)), (b'L', (1., 0.))] {
+            assert_eq!(keyboard_right_stick(|vk| u8::from(vk == key) as f32), expected);
+        }
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(bound.iter().find(|(c, _)| *c == larp_core::pad::PadControl::A).unwrap().1[0], 0x0d);
+    }
 
     #[test]
     #[cfg(windows)]
