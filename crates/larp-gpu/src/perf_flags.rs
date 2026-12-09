@@ -45,6 +45,16 @@ pub(crate) fn opt_fed_in_place() -> bool {
     env_bool(&ON, "LARP_FED_IN_PLACE", "fed graphics heap written in place (GPU upload heap)")
 }
 
+/// The fed graphics heap's in-place writes made with the feed's lock let go
+/// (`crate::heapfeed`, `write_unlocked`): announcements of other bytes do
+/// not wait for them. `LARP_FED_UNLOCKED=0` writes under the lock as
+/// before, for A/B.
+#[inline]
+pub(crate) fn opt_fed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FED_UNLOCKED", "fed graphics heap written with its lock let go")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
