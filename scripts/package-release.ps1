@@ -29,6 +29,7 @@ $files = [ordered]@{
     'bin/kestrel.exe' = $RuntimePath
     'kestrel-launcher.exe' = $LauncherPath
     'README.md' = Join-Path $repo 'README.md'
+    'README.es.md' = Join-Path $repo 'README.es.md'
     'CREDITS.md' = Join-Path $repo 'CREDITS.md'
     'CREDITS_LARP_DILIH.md' = Join-Path $repo 'CREDITS_LARP_DILIH.md'
     'LICENSE' = Join-Path $repo 'LICENSE'

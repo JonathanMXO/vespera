@@ -1,3 +1,8 @@
 /target
 **/*.rs.bk
 
+
+# Local-only working notes (kept on disk, not published)
+/AGENTS_COORDINATION.md
+/HANDOFF_CLAUDE.md
+/RELEASE_TODO.md

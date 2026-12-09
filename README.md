@@ -1,29 +1,62 @@
-# Kestrel para Windows x64
+# Kestrel for Windows x64
 
-Kestrel es una compilación portable de la capa de compatibilidad LarpCity v1.2.4 para ejecutar **GAME TITLE** con una copia aportada por el usuario. Se distribuye bajo GPL-3.0-or-later. La base procede de LarpCity, del `larp` original de CNF y de VIctory (Marvisak y colaboradores), con aportaciones de larp-dilih 1.2.3 / DropItLikeItsHot, GIMZZY v3.0.0, OceanDrive y Darner (TrustNo1 y colaboradores). XCL (ivall y colaboradores) sirvió de referencia de comportamiento. [Créditos](CREDITS.md) · [Licencia](LICENSE)
+**English** · [Español](README.es.md)
 
-## Primer inicio
+Kestrel is a portable build of the LarpCity v1.2.4 compatibility layer that runs **GAME TITLE** from a copy the user supplies. It is tuned for mid/low-end PCs, specifically **6 GB VRAM GPUs with 16 GB RAM**, and for full keyboard-and-mouse play. It is distributed under GPL-3.0-or-later. The base comes from LarpCity, CNF's original `larp` and VIctory (Marvisak and contributors), with contributions from larp-dilih 1.2.3 / DropItLikeItsHot, GIMZZY v3.0.0, OceanDrive and Darner (TrustNo1 and contributors). XCL (ivall and contributors) served as a behavioral reference. [Credits](CREDITS.md) · [License](LICENSE)
 
-1. Extrae **todo** el ZIP en una carpeta con permiso de escritura. Abre **`kestrel-launcher.exe`** y selecciona tu ejecutable de GAME TITLE. El runtime está en `bin/kestrel.exe`.
-2. Para conservar sombras y reflejos RT, coloca los reemplazos de shaders compilados de **esta misma revisión** en `bin/shader-replace/`. En una compilación del proyecto se generan en `target/shader-replace/`. El ZIP de binarios los excluye. Sin una carpeta válida, el runtime detiene el arranque. Para una prueba explícita con los shaders traducidos, establece `LARP_SHADER_REPLACE=0` en **Further switches** del launcher; este modo pierde efectos RT.
-3. Elige el perfil de consola y los controles. Para una GPU de 6 GB está disponible **6 GB VRAM (Series S 1080p)**. Pulsa **Play**. El launcher puede cerrarse al iniciar. Cuando termina la compilación inicial de pipelines, Kestrel avanza por la pantalla inicial automáticamente. Para hacerlo manualmente con **Enter**, establece `LARP_AUTO_START=0`.
-4. El paquete guarda caché, datos, registros y capturas en `cache/`, `data/`, `logs/` y `screenshots/`. Puedes elegir otra carpeta para caché y datos en el launcher. Para usar un perfil por lotes, ejecuta primero `1-Select-Game-Folder.bat` y después el archivo `Play` correspondiente a Series S/X y a tu dispositivo. Las bibliotecas opcionales se obtienen de sus proveedores. [Componentes y descargas](CREDITS.md#bibliotecas-de-ejecución)
+**This repository contains no game files, code or assets.** You need your own copy of the game. Kestrel is not affiliated with or endorsed by the game's developer or publisher.
 
-## Controles rápidos
+## What Kestrel changes
 
-| Acción | Control del perfil Kestrel |
+Reference hardware: Ryzen 5 7535HS · RTX 4050 Laptop 6 GB · 16 GB RAM · 1080p, Series S profile, DLSS Balanced + NIS 0.4 + DLSS-FG 2×, ray tracing on. Full A/B history in [BENCHMARKS.md](BENCHMARKS.md).
+
+- **CPU frame preparation:** median `preparing` time went from 27–41 ms (Test #7) to **5.2–5.4 ms** (Tests #11–#12). The fed heap is written in place in a `GPU_UPLOAD` heap with no copies (`fed heap` copy calls 7,678 → 0 per frame) and without holding the feed lock (3.5 ms → 0.01 ms).
+- **VRAM on 6 GB cards:** 16 MiB texture heaps with live compaction, an adaptive "hurry" mode that evacuates nearly empty heaps after fast zone changes, eviction of idle copies and early mip textures. Typical use is **5.4–5.5 GB** with heaps' free space held at **~250–400 MB**; process private RAM is **~4.7 GB**.
+- **Result:** **40–61 FPS** indoors and **32–40 FPS** driving with frame generation, 0 crashes and 0 visual glitches across 18–47 minute test sessions.
+- **Keyboard and mouse:** progressive throttle/steering ramps, cruise with `W + Ctrl`, direct `M` map shortcut, `Q + E`/scroll radio wheel, phone back with `Ctrl` in cars, and 360° `WASD` for the car dual-stick (hot-wire) minigames.
+- **UX:** native C# launcher (Kestrel "Vice Noir" theme, 6 GB VRAM profile, folder pickers), redesigned `F9` overlay with RAM/VRAM, `F10` menu with live theme switcher and **Quit Game**, auto-advance past the blank startup screen once pipelines are ready, and per-session screenshot folders with an on-screen `F12` toast.
+- **Packaging:** a manifest-driven portable ZIP (`scripts/package-release.ps1`) that ships only the runtime, launcher, docs and notices, with SHA-256 verification.
+
+Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED`, `LARP_DRAIN_ONCE`, …) that default to the new behavior and are documented in their commit messages.
+
+## First run
+
+1. Extract the **whole** ZIP into a folder you can write to. Open **`kestrel-launcher.exe`** and select your GAME TITLE executable. The runtime is `bin/kestrel.exe`.
+2. To keep RT shadows and reflections, put the compiled shader replacements from **this same revision** in `bin/shader-replace/`. A project build produces them in `target/shader-replace/`. The binary ZIP excludes them. Without a valid folder the runtime stops at startup. For an explicit test with the translated shaders, set `LARP_SHADER_REPLACE=0` in the launcher's **Further switches**; this mode loses RT effects.
+3. Pick the console profile and the controls. A **6 GB VRAM (Series S 1080p)** profile is available. Press **Play**. The launcher can close once the game starts. When the initial pipeline compile finishes, Kestrel advances past the start screen automatically. To do it yourself with **Enter**, set `LARP_AUTO_START=0`.
+4. The package keeps cache, data, logs and screenshots in `cache/`, `data/`, `logs/` and `screenshots/`. You can choose another folder for cache and data in the launcher. To use a batch profile, first run `1-Select-Game-Folder.bat`, then the `Play` file for Series S/X and your device. Optional libraries come from their vendors. [Components and downloads](CREDITS.md)
+
+## Quick controls
+
+| Action | Kestrel profile control |
 |---|---|
-| Abrir o cerrar el mapa | Pulsa **M** una vez. **Esc** o **P** abren la pausa y **V** cambia la cámara. |
-| Conducir | **W/S** aceleran y frenan con una rampa de 400 ms. **A/D** giran con una rampa de 140 ms. **Espacio** aplica el freno de mano. |
-| Circular despacio o colgar el teléfono | **W + Ctrl** limita el acelerador al 48 %. Suelta **W** y pulsa **Ctrl** para enviar **B** (volver o colgar). |
-| Cambiar de emisora | Mantén **Q** al volante. **Tab** o rueda arriba seleccionan la anterior. **E** o rueda abajo seleccionan la siguiente con el sentido de rueda predeterminado. |
-| Confirmar y manipular los sticks | **Enter** confirma. **I/J/K/L** mueven el stick derecho. En cámara directa, **Alt + ratón** también lo mueve. Los botones laterales **Mouse4/Mouse5** permiten arrastrar los sticks izquierdo y derecho. |
-| Guardar una foto | **F12** o **Impr Pant**. Tras escribir el PNG aparece la confirmación. **Abrir capturas** en el launcher abre `screenshots/`, con una subcarpeta `YYYY-MM-DD_HH-MM-SS/` por sesión con capturas. |
-| Cambiar tema o salir | En **F10 → Pantalla → Menú** puedes elegir **Kestrel (Vice Noir)**. Para cerrar, guarda tu progreso, selecciona **Salir del juego** y confirma una segunda vez. |
+| Open or close the map | Press **M** once. **Esc** or **P** open the pause menu and **V** changes the camera. |
+| Drive | **W/S** accelerate and brake with a 400 ms ramp. **A/D** steer with a 140 ms ramp. **Space** is the handbrake. |
+| Drive slowly or hang up the phone | **W + Ctrl** caps the throttle at 48 %. Release **W** and press **Ctrl** to send **B** (back or hang up). |
+| Change radio station | Hold **Q** while driving. **Tab** or scroll up selects the previous one. **E** or scroll down selects the next one with the default wheel direction. |
+| Confirm and move the sticks | **Enter** confirms. **I/J/K/L** move the right stick. In direct camera, **Alt + mouse** moves it too. The **Mouse4/Mouse5** side buttons drag the left and right sticks. |
+| Take a screenshot | **F12** or **Print Screen**. A confirmation appears once the PNG is written. **Open screenshots** in the launcher opens `screenshots/`, with one `YYYY-MM-DD_HH-MM-SS/` subfolder per session. |
+| Change theme or quit | In **F10 → Display → Menu** you can choose **Kestrel (Vice Noir)**. To close, save your progress, select **Quit Game** and confirm a second time. |
 
-**Puenteo o robo de un auto.** Si aparece `[WASD] + (R)`, **(R)** representa el stick derecho. Mantén **Alt** y mueve el ratón en cámara directa, mantén **Mouse5** y arrastra, o usa **I/J/K/L** (arriba, izquierda, abajo y derecha). Mientras accionas ese stick al volante, **WASD** pasa automáticamente a controlar el stick izquierdo en 360°: combina dos teclas para marcar una diagonal. Al soltar el stick derecho se recupera la conducción habitual. Si una escena requiere el esquema a pie, **F5** lo activa manualmente y otra pulsación restaura la conducción. **F7** alterna la cámara en primera persona.
+**Hot-wiring or stealing a car.** When `[WASD] + (R)` appears, **(R)** is the right stick. Hold **Alt** and move the mouse in direct camera, hold **Mouse5** and drag, or use **I/J/K/L** (up, left, down, right). While you work that stick at the wheel, **WASD** switches automatically to the left stick in 360°: combine two keys for a diagonal. Releasing the right stick returns to normal driving. If a scene needs the on-foot scheme, **F5** turns it on manually and pressing it again restores driving. **F7** toggles first-person camera.
 
-El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente está en `docs/kestrel/controls.ini`.
+The editable profile is `controls.ini` in the ZIP root. In the source tree it is `docs/kestrel/controls.ini`.
+
+> The launcher and in-game Kestrel labels are currently in Spanish; the runtime UI (`F9`/`F10`) supports 11 languages through `--lang` / `LARP_LANGUAGE`.
+
+## Building from source
+
+Requirements: Windows 10/11 x64, Visual Studio 2022 C++ Build Tools, the Windows 10/11 SDK and `dxc.exe`. The Rust toolchain is pinned in `rust-toolchain.toml` (**1.98.1**, `x86_64-pc-windows-msvc`).
+
+```powershell
+cargo test --workspace
+cargo build --release -p larp          # runtime -> target\release\larp.exe (shipped as bin\kestrel.exe)
+.\scripts\build-launcher.ps1           # launcher -> target\launcher\kestrel-launcher.exe
+.\scripts\package-release.ps1 -DryRun  # print the ZIP manifest
+.\scripts\package-release.ps1          # target\release-pkg\Kestrel-windows-x64.zip + SHA-256
+```
+
+Set `DXC` to your `dxc.exe` and `LARP_DXC_JOBS` to cap parallel shader builds on 16 GB RAM PCs. See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the upstream PR rules and CI checks.
 
 <details>
 <summary>Documentación histórica de LarpCity v1.2.4 (paquetes y enlaces del proyecto de origen)</summary>
