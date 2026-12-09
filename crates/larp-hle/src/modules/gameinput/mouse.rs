@@ -3036,8 +3036,8 @@ enum MapPhase {
     #[default]
     Idle,
     OpenMenu(Instant),
-    WaitMenu { since: Instant, pause_seen: Option<Instant> },
-    ConfirmMap(Instant),
+    WaitMenu { since: Instant, pause_seen: Option<Instant>, attempts: u8 },
+    ConfirmMap { start: Instant, attempts: u8 },
 }
 
 #[derive(Default)]
@@ -3047,21 +3047,24 @@ struct MapShortcut {
 }
 
 impl MapShortcut {
-    const MENU_PULSE_MS: u64 = 100;
-    const PAUSE_SETTLE_MS: u64 = 150;
-    const FALLBACK_WAIT_MS: u64 = 260;
-    const CONFIRM_PULSE_MS: u64 = 130;
+    const MENU_PULSE_MS: u64 = 120;
+    const PAUSE_SETTLE_MS: u64 = 380;
+    const FALLBACK_WAIT_MS: u64 = 460;
+    const RETRY_WAIT_MS: u64 = 260;
+    const CONFIRM_PULSE_MS: u64 = 140;
+    const MAX_ATTEMPTS: u8 = 3;
 
     fn step(
         &mut self,
         down: bool,
+        cancel_pressed: bool,
         map_open: bool,
         pause_open: bool,
         now: Instant,
     ) -> Option<u32> {
         let rising = down && !self.prev_down;
         self.prev_down = down;
-        if map_open {
+        if map_open || cancel_pressed {
             self.phase = MapPhase::Idle;
             return None;
         }
@@ -3078,28 +3081,46 @@ impl MapShortcut {
                     self.phase = MapPhase::WaitMenu {
                         since: now,
                         pause_seen: pause_open.then_some(now),
+                        attempts: 0,
                     };
                     return Some(0);
                 }
                 Some(MENU)
             }
-            MapPhase::WaitMenu { since, mut pause_seen } => {
+            MapPhase::WaitMenu { since, mut pause_seen, attempts } => {
                 if pause_open && pause_seen.is_none() {
                     pause_seen = Some(now);
-                    self.phase = MapPhase::WaitMenu { since, pause_seen };
+                    self.phase = MapPhase::WaitMenu { since, pause_seen, attempts };
                 }
-                let ready = match pause_seen {
-                    Some(t) => now.saturating_duration_since(t).as_millis() >= u128::from(Self::PAUSE_SETTLE_MS),
-                    None => now.saturating_duration_since(since).as_millis() >= u128::from(Self::FALLBACK_WAIT_MS),
+                // If pause menu was already seen and closed, abort cleanly.
+                if attempts > 0 && !pause_open {
+                    self.phase = MapPhase::Idle;
+                    return None;
+                }
+                let ready = if attempts > 0 {
+                    now.saturating_duration_since(since).as_millis() >= u128::from(Self::RETRY_WAIT_MS)
+                } else {
+                    match pause_seen {
+                        Some(t) => now.saturating_duration_since(t).as_millis() >= u128::from(Self::PAUSE_SETTLE_MS),
+                        None => now.saturating_duration_since(since).as_millis() >= u128::from(Self::FALLBACK_WAIT_MS),
+                    }
                 };
                 if ready {
-                    self.phase = MapPhase::ConfirmMap(now);
+                    self.phase = MapPhase::ConfirmMap { start: now, attempts: attempts + 1 };
                     return Some(A);
                 }
                 Some(0)
             }
-            MapPhase::ConfirmMap(start) => {
+            MapPhase::ConfirmMap { start, attempts } => {
                 if now.saturating_duration_since(start).as_millis() >= u128::from(Self::CONFIRM_PULSE_MS) {
+                    if pause_open && attempts < Self::MAX_ATTEMPTS {
+                        self.phase = MapPhase::WaitMenu {
+                            since: now,
+                            pause_seen: Some(now),
+                            attempts,
+                        };
+                        return Some(0);
+                    }
                     self.phase = MapPhase::Idle;
                     return None;
                 }
@@ -3204,10 +3225,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let now = Instant::now();
     let pause_open = crate::vehicle::is_pause_menu_open();
     let map_key_down = any_bound_vk_held(keys, mb, &cfg.map_vks);
+    let cancel_map = key_held(keys, 0x1B) || key_held(keys, 0x08);
     let map_override = MAP_SHORTCUT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .step(map_key_down, map_open, pause_open, now);
+        .step(map_key_down, cancel_map, map_open, pause_open, now);
     if let Some(override_bits) = map_override {
         buttons &= !MENU;
         buttons |= override_bits;
@@ -3313,8 +3335,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    let rs_keys = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
+    let rs_keys_active = rs_keys.0 != 0.0 || rs_keys.1 != 0.0;
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
+        (rx, ry) = rs_keys;
+    }
+
+    // In-car dual-stick minigames (e.g. hotwire / carjacking showing WASD + Right Stick):
+    // while the player steers the Right Stick (Alt+Mouse, Mouse5 drag, or I/J/K/L) inside a
+    // vehicle, let WASD drive the full 360-degree Left Stick instead of DriveRamps zeroing left_y.
+    if driving && (rs_mouse_held || right_drag.is_some() || rs_keys_active) {
+        let kx = f32::from(any_bound_vk_held(keys, mb, &cfg.move_right))
+            - f32::from(any_bound_vk_held(keys, mb, &cfg.move_left));
+        let ky = f32::from(any_bound_vk_held(keys, mb, &cfg.move_up))
+            - f32::from(any_bound_vk_held(keys, mb, &cfg.move_down));
+        (left_x, left_y) = normalize_unit_circle(kx, ky);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4518,19 +4553,22 @@ mod tests {
         let mut s = MapShortcut::default();
         let t0 = Instant::now();
         let at = |ms| t0 + std::time::Duration::from_millis(ms);
-        assert_eq!(s.step(false, false, false, t0), None);
+        assert_eq!(s.step(false, false, false, false, t0), None);
         // Rising edge of M in gameplay sends MENU.
-        assert_eq!(s.step(true, false, false, at(10)), Some(MENU));
-        assert_eq!(s.step(true, false, false, at(50)), Some(MENU));
-        // Pause menu opens -> releases MENU and waits to settle.
-        assert_eq!(s.step(false, false, true, at(80)), Some(0));
-        assert_eq!(s.step(false, false, true, at(180)), Some(0));
-        // After PAUSE_SETTLE_MS -> sends A to enter map directly.
-        assert_eq!(s.step(false, false, true, at(240)), Some(A));
+        assert_eq!(s.step(true, false, false, false, at(10)), Some(MENU));
+        assert_eq!(s.step(true, false, false, false, at(50)), Some(MENU));
+        // Pause menu opens -> releases MENU and waits PAUSE_SETTLE_MS (380 ms).
+        assert_eq!(s.step(false, false, false, true, at(80)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(350)), Some(0));
+        // After settle -> sends A to enter map directly.
+        assert_eq!(s.step(false, false, false, true, at(470)), Some(A));
+        // If pause menu took longer and map is not open yet, retries A cleanly.
+        assert_eq!(s.step(false, false, false, true, at(620)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(890)), Some(A));
         // Once map is active, disarms cleanly.
-        assert_eq!(s.step(false, true, true, at(280)), None);
+        assert_eq!(s.step(false, false, true, true, at(920)), None);
         // Pressing M while already on the map leaves normal MENU to close it.
-        assert_eq!(s.step(true, true, true, at(400)), None);
+        assert_eq!(s.step(true, false, true, true, at(1100)), None);
     }
 
     #[test]
