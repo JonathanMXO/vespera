@@ -628,7 +628,7 @@ pub(crate) fn save_screenshot_read_back(
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     let dir = session_screenshots_dir(&t);
     let filename = format!(
-        "kestrel-{:04}{:02}{:02}-{:02}{:02}{:02}-f{frame}-{seq:02}.png",
+        "vespera-{:04}{:02}{:02}-{:02}{:02}{:02}-f{frame}-{seq:02}.png",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
     let path = dir.join(&filename);
@@ -660,7 +660,7 @@ pub(crate) fn save_screenshot_read_back(
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot (F12): write failed"),
         }
     };
-    if let Err(e) = std::thread::Builder::new().name("kestrel-shot".into()).spawn(write) {
+    if let Err(e) = std::thread::Builder::new().name("vespera-shot".into()).spawn(write) {
         tracing::warn!(error = %e, "screenshot (F12): failed to spawn encoder thread");
     }
 }

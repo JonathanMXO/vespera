@@ -1,19 +1,19 @@
-# Kestrel para Windows x64
+# Vespera para Windows x64
 
 [English](README.md) · **Español**
 
-Kestrel es una compilación portable de la capa de compatibilidad LarpCity v1.2.4 para ejecutar **GAME TITLE** con una copia aportada por el usuario. Se distribuye bajo GPL-3.0-or-later. La base procede de LarpCity, del `larp` original de CNF y de VIctory (Marvisak y colaboradores), con aportaciones de larp-dilih 1.2.3 / DropItLikeItsHot, GIMZZY v3.0.0, OceanDrive y Darner (TrustNo1 y colaboradores). XCL (ivall y colaboradores) sirvió de referencia de comportamiento. [Créditos](CREDITS.md) · [Licencia](LICENSE)
+Vespera es una compilación portable de la capa de compatibilidad LarpCity v1.2.4 para ejecutar **GAME TITLE** con una copia aportada por el usuario. Se distribuye bajo GPL-3.0-or-later. La base procede de LarpCity, del `larp` original de CNF y de VIctory (Marvisak y colaboradores), con aportaciones de larp-dilih 1.2.3 / DropItLikeItsHot, GIMZZY v3.0.0, OceanDrive y Darner (TrustNo1 y colaboradores). XCL (ivall y colaboradores) sirvió de referencia de comportamiento. [Créditos](CREDITS.md) · [Licencia](LICENSE)
 
 ## Primer inicio
 
-1. Extrae **todo** el ZIP en una carpeta con permiso de escritura. Abre **`kestrel-launcher.exe`** y selecciona tu ejecutable de GAME TITLE. El runtime está en `bin/kestrel.exe`.
+1. Extrae **todo** el ZIP en una carpeta con permiso de escritura. Abre **`vespera-launcher.exe`** y selecciona tu ejecutable de GAME TITLE. El runtime está en `bin/vespera.exe`.
 2. Para conservar sombras y reflejos RT, coloca los reemplazos de shaders compilados de **esta misma revisión** en `bin/shader-replace/`. En una compilación del proyecto se generan en `target/shader-replace/`. El ZIP de binarios los excluye. Sin una carpeta válida, el runtime detiene el arranque. Para una prueba explícita con los shaders traducidos, establece `LARP_SHADER_REPLACE=0` en **Further switches** del launcher; este modo pierde efectos RT.
-3. Elige el perfil de consola y los controles. Para una GPU de 6 GB está disponible **6 GB VRAM (Series S 1080p)**. Pulsa **Play**. El launcher puede cerrarse al iniciar. Cuando termina la compilación inicial de pipelines, Kestrel avanza por la pantalla inicial automáticamente. Para hacerlo manualmente con **Enter**, establece `LARP_AUTO_START=0`.
+3. Elige el perfil de consola y los controles. Para una GPU de 6 GB está disponible **6 GB VRAM (Series S 1080p)**. Pulsa **Play**. El launcher puede cerrarse al iniciar. Cuando termina la compilación inicial de pipelines, Vespera avanza por la pantalla inicial automáticamente. Para hacerlo manualmente con **Enter**, establece `LARP_AUTO_START=0`.
 4. El paquete guarda caché, datos, registros y capturas en `cache/`, `data/`, `logs/` y `screenshots/`. Puedes elegir otra carpeta para caché y datos en el launcher. Para usar un perfil por lotes, ejecuta primero `1-Select-Game-Folder.bat` y después el archivo `Play` correspondiente a Series S/X y a tu dispositivo. Las bibliotecas opcionales se obtienen de sus proveedores. [Componentes y descargas](CREDITS.md#bibliotecas-de-ejecución)
 
 ## Controles rápidos
 
-| Acción | Control del perfil Kestrel |
+| Acción | Control del perfil Vespera |
 |---|---|
 | Abrir o cerrar el mapa | Pulsa **M** una vez. **Esc** o **P** abren la pausa y **V** cambia la cámara. |
 | Conducir | **W/S** aceleran y frenan con una rampa de 400 ms. **A/D** giran con una rampa de 140 ms. **Espacio** aplica el freno de mano. |
@@ -21,11 +21,11 @@ Kestrel es una compilación portable de la capa de compatibilidad LarpCity v1.2.
 | Cambiar de emisora | Mantén **Q** al volante. **Tab** o rueda arriba seleccionan la anterior. **E** o rueda abajo seleccionan la siguiente con el sentido de rueda predeterminado. |
 | Confirmar y manipular los sticks | **Enter** confirma. **I/J/K/L** mueven el stick derecho. En cámara directa, **Alt + ratón** también lo mueve. Los botones laterales **Mouse4/Mouse5** permiten arrastrar los sticks izquierdo y derecho. |
 | Guardar una foto | **F12** o **Impr Pant**. Tras escribir el PNG aparece la confirmación. **Abrir capturas** en el launcher abre `screenshots/`, con una subcarpeta `YYYY-MM-DD_HH-MM-SS/` por sesión con capturas. |
-| Cambiar tema o salir | En **F10 → Pantalla → Menú** puedes elegir **Kestrel (Vice Noir)**. Para cerrar, guarda tu progreso, selecciona **Salir del juego** y confirma una segunda vez. |
+| Cambiar tema o salir | En **F10 → Pantalla → Menú** puedes elegir **Vespera (Vice Noir)**. Para cerrar, guarda tu progreso, selecciona **Salir del juego** y confirma una segunda vez. |
 
 **Puenteo o robo de un auto.** Si aparece `[WASD] + (R)`, **(R)** representa el stick derecho. Mantén **Alt** y mueve el ratón en cámara directa, mantén **Mouse5** y arrastra, o usa **I/J/K/L** (arriba, izquierda, abajo y derecha). Mientras accionas ese stick al volante, **WASD** pasa automáticamente a controlar el stick izquierdo en 360°: combina dos teclas para marcar una diagonal. Al soltar el stick derecho se recupera la conducción habitual. Si una escena requiere el esquema a pie, **F5** lo activa manualmente y otra pulsación restaura la conducción. **F7** alterna la cámara en primera persona.
 
-El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente está en `docs/kestrel/controls.ini`.
+El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente está en `docs/vespera/controls.ini`.
 
 <details>
 <summary>Documentación histórica de LarpCity v1.2.4 (paquetes y enlaces del proyecto de origen)</summary>

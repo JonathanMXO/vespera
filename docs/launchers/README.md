@@ -1,10 +1,10 @@
 # Windows Launcher Templates (KB+M, Xbox, PlayStation)
 
-Ready-to-use, pure-ASCII `.bat` launchers for the root of a Kestrel or LarpCity runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
+Ready-to-use, pure-ASCII `.bat` launchers for the root of a Vespera or LarpCity runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
 
-Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. The console window of each play launcher is titled `Kestrel - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
+Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. The console window of each play launcher is titled `Vespera - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
 
-The Kestrel ZIP places the folder picker and six play profiles at its root. They run `bin/kestrel.exe` and also accept the older `bin/larp.exe`. The two administrator utilities below are separate upstream tools for installations of `larp.exe`.
+The Vespera ZIP places the folder picker and six play profiles at its root. They run `bin/vespera.exe` and also accept the older `bin/larp.exe`. The two administrator utilities below are separate upstream tools for installations of `larp.exe`.
 
 ## Quick Usage
 

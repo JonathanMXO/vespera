@@ -5,9 +5,9 @@ param([switch]$VerifyArchive)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $missing = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
-$plan = @(& (Join-Path $PSScriptRoot 'package-release.ps1') -DryRun -RuntimePath (Join-Path $missing 'kestrel.exe') -LauncherPath (Join-Path $missing 'kestrel-launcher.exe'))
+$plan = @(& (Join-Path $PSScriptRoot 'package-release.ps1') -DryRun -RuntimePath (Join-Path $missing 'vespera.exe') -LauncherPath (Join-Path $missing 'vespera-launcher.exe'))
 $entries = @($plan | Where-Object { $_ -notlike 'Dry run:*' })
-$allowed = @('bin/kestrel.exe', 'kestrel-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
+$allowed = @('bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
     'LICENSE', 'controls.ini', 'notices/D3D12MA-LICENSE.txt', 'notices/D3D12MA-NOTICES.txt',
     'notices/NIS-LICENSE.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
 foreach ($console in 'SeriesS', 'SeriesX') {
@@ -18,7 +18,7 @@ if (Compare-Object $allowed $entries -CaseSensitive) { throw 'Unexpected portabl
 if ($VerifyArchive) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $dir = Join-Path $repo 'target\release-pkg'
-    $name = 'Kestrel-windows-x64.zip'
+    $name = 'Vespera-windows-x64.zip'
     $path = Join-Path $dir $name
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
     if ([IO.File]::ReadAllText((Join-Path $dir 'SHA256SUMS.txt')).TrimEnd() -cne "$hash  $name") {

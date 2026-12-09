@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Kestrel Launcher, adapted from larp-dilih and the DILIH launcher.
+// Vespera Launcher, adapted from larp-dilih and the DILIH launcher.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,9 +11,9 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("Kestrel Launcher")]
-[assembly: AssemblyProduct("Kestrel")]
-[assembly: AssemblyDescription("Lanzador portable de Kestrel")]
+[assembly: AssemblyTitle("Vespera Launcher")]
+[assembly: AssemblyProduct("Vespera")]
+[assembly: AssemblyDescription("Lanzador portable de Vespera")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("1.2.4.0")]
 [assembly: AssemblyFileVersion("1.2.4.0")]
@@ -294,7 +294,7 @@ namespace Larp
             // ---- the main window: Game ----
             list.Add(new Opt(Group.Main, "close_on_play", "Cerrar launcher al iniciar", "on",
                 new string[] { "on", "off" }, new string[] { "Sí", "No" },
-                "Si lo activas, Kestrel cierra el launcher al jugar y guarda el registro en logs\\play.log. Si lo dejas abierto, supervisa la sesión y puede mover la ventana a la pantalla elegida."));
+                "Si lo activas, Vespera cierra el launcher al jugar y guarda el registro en logs\\play.log. Si lo dejas abierto, supervisa la sesión y puede mover la ventana a la pantalla elegida."));
             Opt resolution = new Opt(Group.Main, "resolution", "Resolución", "2560x1440", sizes.ToArray(), sizes.ToArray(),
                 "En un monitor 21:9 o 32:9, elige su resolución nativa y el modo sin bordes. La interfaz queda centrada. Puedes mover el radar en Ajustes avanzados. Una salida 16:9 en ese monitor deja bandas laterales.")
                 { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "esta pantalla" : Shape(v) + ", esta pantalla").ToArray() };
@@ -315,7 +315,7 @@ namespace Larp
             list.Add(new Opt(Group.Main, "upscaler", "Reescalado", "dlss",
                 new string[] { "dlss", "fsr", "dittosr", "off" },
                 new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Interno" },
-                "Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Kestrel usa FSR." + f10)
+                "Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Vespera usa FSR." + f10)
                 { Ini = "upscaler", Notes = new string[] { "Para tarjetas NVIDIA RTX.", "FSR 4 en GPU compatibles. En las demás, FSR 3.1.", "Requiere la carpeta dittosr junto al ejecutable.", "Usa el reescalado interno desde dos tercios de la resolución de salida." } });
             string[] qualityLabels = { "Nativa", "Calidad ultra", "Calidad", "Equilibrada", "Rendimiento", "Rendimiento ultra" };
             list.Add(new Opt(Group.Main, "upscaler_mode", "Calidad de reescalado", "performance",
@@ -386,11 +386,11 @@ namespace Larp
                 budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto aplica el presupuesto de la consola seleccionada."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
-                "Tamaño de cada bloque de VRAM que Kestrel reserva para texturas. Auto deja que Kestrel elija el tamaño.")
+                "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
                 { Env = "LARP_TEXHEAP_BLOCK_MB", Sets = new string[] { null, "16", "32", "64" } });
             list.Add(new Opt(Group.Advanced, "kept_mips", "Caché de mips (MiB)", "auto",
                 new string[] { "auto", "128", "160", "256", "512" }, new string[] { "Auto", "128", "160", "256", "512" },
-                "Memoria que Kestrel puede conservar para reutilizar niveles de detalle de texturas que ya salieron de la vista.")
+                "Memoria que Vespera puede conservar para reutilizar niveles de detalle de texturas que ya salieron de la vista.")
                 { Env = "LARP_KEPT_MIPS_MB", Sets = new string[] { null, "128", "160", "256", "512" } });
             list.Add(new Opt(Group.Advanced, "audio_lock", "Bloquear memoria de audio", "auto",
                 new string[] { "auto", "off", "on" }, new string[] { "Auto", "No", "Sí" },
@@ -403,7 +403,7 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "language", "Idioma", "auto",
                 new string[] { "auto", "es", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR", "ru", "it" },
                 new string[] { "Auto", "Español", "Inglés", "Alemán", "Francés", "Polaco", "Turco", "Chino simplificado", "Chino tradicional", "Portugués (Brasil)", "Ruso", "Italiano" },
-                "Idioma de F9, F10 y el asesor de Kestrel.")
+                "Idioma de F9, F10 y el asesor de Vespera.")
                 { Env = "LARP_LANGUAGE", Sets = new string[] { null, "es", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR", "ru", "it" } });
             list.Add(new Opt(Group.Advanced, "reflex", "NVIDIA Reflex", "auto",
                 new string[] { "auto", "on", "off", "boost" }, new string[] { "Auto", "Sí", "No", "Refuerzo" },
@@ -464,15 +464,15 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "fg_backend", "Motor de DLSS FG", "auto",
                 new string[] { "auto", "ngx", "streamline" },
                 new string[] { "Automático", "NVIDIA NGX", "NVIDIA Streamline" },
-                "NGX usa el controlador de NVIDIA. Streamline usa su SDK. Indica la carpeta del SDK en Carpetas y archivos o coloca streamline junto al ejecutable de Kestrel.") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "ngx", "streamline" } });
+                "NGX usa el controlador de NVIDIA. Streamline usa su SDK. Indica la carpeta del SDK en Carpetas y archivos o coloca streamline junto al ejecutable de Vespera.") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "ngx", "streamline" } });
             list.Add(new Opt(Group.Advanced, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
                 new string[] { "No", "Sí" },
-                "Activa el complemento externo para usar la generación de fotogramas DLSS en tarjetas sin soporte oficial. Debes instalarlo en bin\\mfg o junto al ejecutable de Kestrel.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+                "Activa el complemento externo para usar la generación de fotogramas DLSS en tarjetas sin soporte oficial. Debes instalarlo en bin\\mfg o junto al ejecutable de Vespera.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
             list.Add(new Opt(Group.Advanced, "priority", "Prioridad del proceso", "normal",
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Superior", "Alta" },
-                "Prioridad que Windows da a Kestrel. Una prioridad mayor puede estabilizar los tiempos entre fotogramas si hay otros programas activos.") { Kind = Kind.Segments });
+                "Prioridad que Windows da a Vespera. Una prioridad mayor puede estabilizar los tiempos entre fotogramas si hay otros programas activos.") { Kind = Kind.Segments });
             list.Add(new Opt(Group.Advanced, "precompile", "Precarga de pipelines", "off",
                 new string[] { "off", "on" }, new string[] { "Al jugar", "Antes de jugar" },
                 "Antes de jugar, ejecuta una precarga independiente de los pipelines registrados en sesiones anteriores."));
@@ -535,7 +535,7 @@ namespace Larp
 
         public static string FindRuntime(string here)
         {
-            foreach (string name in new string[] { "kestrel.exe", "larp.exe" })
+            foreach (string name in new string[] { "vespera.exe", "larp.exe" })
                 foreach (string folder in new string[] { here, Path.Combine(here, "bin") })
                 {
                     string path = Path.Combine(folder, name);
@@ -722,7 +722,7 @@ namespace Larp
             return items;
         }
 
-        // What Play would do, as text (kestrel-launcher.exe --print-env): nothing is started or written.
+        // What Play would do, as text (vespera-launcher.exe --print-env): nothing is started or written.
         public static string Describe(Store s, Opt[] opts, string larp)
         {
             Pull(s, opts, IniFile(s, larp));
@@ -762,7 +762,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "Kestrel Launcher";
+            Text = "Vespera Launcher";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -771,7 +771,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, "KESTREL", "Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego");
+            Theme.Header(this, m, 24, "VESPERA", "Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego");
             preset = Theme.Button("Perfil 6 GB (1080p)", ButtonKind.Secondary);
             preset.SetBounds(m + full - 294, 28, 178, 32);
             preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = "Perfil de 6 GB aplicado."; };
@@ -791,7 +791,7 @@ namespace Larp
                 try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
                 catch (Exception e) { status.Text = "No se pudo abrir la carpeta de registros: " + e.Message; }
             };
-            logs.Enter += delegate { help.Set("Abrir registros", "Abre los registros de Kestrel. Si el launcher se cierra al jugar, consulta play.log. Si permanece abierto, guarda un archivo por sesión y conserva los últimos ocho."); };
+            logs.Enter += delegate { help.Set("Abrir registros", "Abre los registros de Vespera. Si el launcher se cierra al jugar, consulta play.log. Si permanece abierto, guarda un archivo por sesión y conserva los últimos ocho."); };
             const string captureShortcut = "F12 / ImprPant: captura PNG";
             Button captures = Theme.Button("Abrir capturas", false);
             captures.Click += delegate
@@ -848,7 +848,7 @@ namespace Larp
             ShowGame();
             Shown += delegate
             {
-                if (Settings.LarpExe() == null) status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin.";
+                if (Settings.LarpExe() == null) status.Text = "Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin.";
                 else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
@@ -912,7 +912,7 @@ namespace Larp
         public void ShaderHeap()
         {
             string runtime = Settings.LarpExe();
-            if (runtime == null) { status.Text = "No se encontró el ejecutable de Kestrel."; return; }
+            if (runtime == null) { status.Text = "No se encontró el ejecutable de Vespera."; return; }
             if (MessageBox.Show(this, "¿Quieres reservar 2048 MiB para los shaders del controlador NVIDIA? Windows pedirá permisos de administrador.",
                 "Memoria para shaders", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             Busy(true);
@@ -954,7 +954,7 @@ namespace Larp
         {
             if (game != null || precompiling != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
+            if (larp == null) { status.Text = "Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
             string exe = Settings.SelectedPath(store, "game_exe");
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             if (!File.Exists(exe)) { status.Text = "Selecciona primero el ejecutable de GAME TITLE."; return; }
@@ -1004,7 +1004,7 @@ namespace Larp
         {
             if (game != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
+            if (larp == null) { status.Text = "Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
             if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { PickGame(); if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) return; }
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             try
@@ -1058,12 +1058,12 @@ namespace Larp
                 window = IntPtr.Zero;
                 placed = false;
                 Busy(true);
-                status.Text = "Iniciando Kestrel. La primera compilación de shaders puede tardar varios minutos. Registro: " + logPath;
+                status.Text = "Iniciando Vespera. La primera compilación de shaders puede tardar varios minutos. Registro: " + logPath;
                 watch.Start();
             }
             catch (Exception e)
             {
-                Ended("No se pudo iniciar Kestrel: " + e.Message);
+                Ended("No se pudo iniciar Vespera: " + e.Message);
             }
         }
 
@@ -1112,7 +1112,7 @@ namespace Larp
                 game.WaitForExit(); // Drain both redirected streams before closing the log.
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
-                Ended("Kestrel terminó (código " + code + ")." + (code != 0 ? LastError() : "") + " Registro: " + Path.GetFileName(logPath));
+                Ended("Vespera terminó (código " + code + ")." + (code != 0 ? LastError() : "") + " Registro: " + Path.GetFileName(logPath));
                 return;
             }
             if (window == IntPtr.Zero)
@@ -1152,7 +1152,7 @@ namespace Larp
         public AdvancedForm(MainForm main, Store store, Opt[] opts)
         {
             this.store = store;
-            Text = "Kestrel · Ajustes avanzados";
+            Text = "Vespera · Ajustes avanzados";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
@@ -1161,7 +1161,7 @@ namespace Larp
             // Compact two-column layout sized to fit cleanly on 1080p at 125% DPI without shrinking or clipping.
             const int m = 24, pad = 18, leftW = 584, gap = 14, helpW = 316, w = leftW - 2 * pad, top = 76;
             const int rowsH = 344, foldersH = 186, pathLabelW = 148;
-            Theme.Header(this, m, 20, "AJUSTES AVANZADOS", "Opciones técnicas de memoria, vídeo, entrada y rutas de Kestrel");
+            Theme.Header(this, m, 20, "AJUSTES AVANZADOS", "Opciones técnicas de memoria, vídeo, entrada y rutas de Vespera");
 
             HelpPane help = new HelpPane();
             Section rows = new Section("Ajustes avanzados");
@@ -1175,7 +1175,7 @@ namespace Larp
             rows.SetBounds(m, top, leftW, rowsH);
 
             Section folders = new Section("Carpetas y archivos");
-            cacheBox = MainForm.PathRow(folders, "Caché", pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", "Carpeta de cachés de Kestrel (shaders y pipelines compilados). Cancela para volver al valor por defecto."); });
+            cacheBox = MainForm.PathRow(folders, "Caché", pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", "Carpeta de cachés de Vespera (shaders y pipelines compilados). Cancela para volver al valor por defecto."); });
             dataBox = MainForm.PathRow(folders, "Datos", pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", "Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto."); });
             streamlineBox = MainForm.PathRow(folders, "SDK de Streamline", pad, 38 + 68, w, pathLabelW, PickStreamline);
             bindingsBox = MainForm.PathRow(folders, "Controles (.ini)", pad, 38 + 102, w, pathLabelW, PickBindings);
@@ -1233,7 +1233,7 @@ namespace Larp
             string root = larp != null ? Settings.Root(larp) : Path.GetDirectoryName(Application.ExecutablePath);
             cacheBox.Text = Settings.Folder(store, "cache_dir", "(por defecto: " + Path.Combine(root, "cache") + ")");
             dataBox.Text = Settings.Folder(store, "data_dir", "(por defecto: " + Path.Combine(root, "data") + ")");
-            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(carpeta streamline junto al ejecutable de Kestrel)");
+            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(carpeta streamline junto al ejecutable de Vespera)");
             string bindings = Settings.SelectedPath(store, "bindings");
             bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(controles predeterminados)";
         }
@@ -1276,7 +1276,7 @@ namespace Larp
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL. Si cancelas, se usará la carpeta streamline junto al ejecutable de Kestrel.";
+                d.Description = "Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL. Si cancelas, se usará la carpeta streamline junto al ejecutable de Vespera.";
                 d.ShowNewFolderButton = false;
                 string found = "";
                 if (d.ShowDialog(this) == DialogResult.OK)
@@ -1284,7 +1284,7 @@ namespace Larp
                     found = InterposerFolder(d.SelectedPath, 3);
                     if (found == null)
                     {
-                        MessageBox.Show(this, "No se encontró sl.interposer.dll en esa carpeta ni en sus subcarpetas.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, "No se encontró sl.interposer.dll en esa carpeta ni en sus subcarpetas.", "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                 }
@@ -1313,7 +1313,7 @@ namespace Larp
         [STAThread]
         static void Main(string[] args)
         {
-            // What Play would start, for a look and for the tests: `kestrel-launcher.exe --print-env > file`
+            // What Play would start, for a look and for the tests: `vespera-launcher.exe --print-env > file`
             // (a window program: its text shows only where the output is redirected).
             if (args.Length > 0 && args[0] == "--print-env")
             {
@@ -1321,7 +1321,7 @@ namespace Larp
                 if (larp == null)
                 {
                     Console.WriteLine("# Runtime not installed. Showing the package layout.");
-                    larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "kestrel.exe");
+                    larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "vespera.exe");
                 }
                 Console.Write(Settings.Describe(Store.Load(), Settings.Options(), larp));
                 return;
@@ -1330,11 +1330,11 @@ namespace Larp
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
-            using (Mutex one = new Mutex(true, "KestrelLauncher-3f9a", out first))
+            using (Mutex one = new Mutex(true, "VesperaLauncher-3f9a", out first))
             {
                 if (!first)
                 {
-                    MessageBox.Show("Kestrel Launcher ya está abierto.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("Vespera Launcher ya está abierto.", "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm());

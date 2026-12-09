@@ -47,7 +47,7 @@ pub(super) enum Item {
     See,
     /// The size of the new look's text.
     Text,
-    /// The colour theme of the new look (Kestrel, Obsidian, Plum).
+    /// The colour theme of the new look (Vespera, Obsidian, Plum).
     Theme,
     /// NVIDIA's shader heap.
     Heap,
@@ -589,7 +589,7 @@ const TEXTS: [(&str, &str, f32); 4] =
 
 /// Visual themes for the modern F10 menu (applied live, kept in `menu_style.ini`).
 const THEMES: [(&str, &str, Palette); 3] = [
-    ("kestrel", "look.theme.kestrel", PALETTE_KESTREL),
+    ("vespera", "look.theme.vespera", PALETTE_VESPERA),
     ("obsidian", "look.theme.obsidian", PALETTE_OBSIDIAN),
     ("plum", "look.theme.plum", PALETTE_PLUM),
 ];
@@ -1195,8 +1195,8 @@ struct Palette {
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
 const IVORY: Rgb = (0xF6, 0xFB, 0xFF);
 
-/// Signature Kestrel Vice Noir theme: obsidian black with Vice neon pink & electric purple accents.
-const PALETTE_KESTREL: Palette = Palette {
+/// Signature Vespera Vice Noir theme: obsidian black with Vice neon pink & electric purple accents.
+const PALETTE_VESPERA: Palette = Palette {
     bg_tl: (0x0A, 0x08, 0x10),
     bg_bl: (0x06, 0x05, 0x09),
     bg_tr: (0x24, 0x10, 0x32),
@@ -2092,7 +2092,7 @@ mod tests {
             ask_reset,
             see: 20,
             text: 1.0,
-            palette: PALETTE_KESTREL,
+            palette: PALETTE_VESPERA,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),

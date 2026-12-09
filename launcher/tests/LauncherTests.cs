@@ -33,7 +33,7 @@ namespace Larp
         static string Env(Store s, Opt[] opts)
         {
             List<string> parts = new List<string>();
-            foreach (KeyValuePair<string, string> p in Settings.Environment_(s, opts, Path.Combine(Store.Dir, @"pkg\bin\kestrel.exe")))
+            foreach (KeyValuePair<string, string> p in Settings.Environment_(s, opts, Path.Combine(Store.Dir, @"pkg\bin\vespera.exe")))
                 if (p.Key != "LARP_CACHE_DIR" && p.Key != "LARP_DATA_DIR" && p.Key != "LARP_SCREENSHOTS_DIR") parts.Add(p.Key + "=" + p.Value);
             parts.Sort(StringComparer.Ordinal);
             return string.Join(" ", parts.ToArray());
@@ -63,7 +63,7 @@ namespace Larp
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
                 if (o.Ini == null && o.Inis == null && o.Env == null)
                     Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "close_on_play", "stream_budget" }, o.Key) >= 0).ToString(), "True");
-                // The texture heap override is supplied by Kestrel's separate GPU port.
+                // The texture heap override is supplied by Vespera's separate GPU port.
                 if (o.Env != null && o.Env != "LARP_TEXHEAP_BLOCK_MB")
                     Same(o.Key + ": runtime reads " + o.Env, all.Contains("\"" + o.Env + "\"").ToString(), "True");
                 if (o.Inis != null)
@@ -92,20 +92,20 @@ namespace Larp
                 Same("resolution: larp takes " + v, settings.Contains("c(\"" + v + "\"").ToString(), "True");
         }
 
-        static void KestrelPackage(Opt[] options, string dir)
+        static void VesperaPackage(Opt[] options, string dir)
         {
             string bin = Directory.CreateDirectory(Path.Combine(dir, "bin")).FullName;
-            string fallback = Path.Combine(dir, "larp.exe"), runtime = Path.Combine(bin, "kestrel.exe");
+            string fallback = Path.Combine(dir, "larp.exe"), runtime = Path.Combine(bin, "vespera.exe");
             File.WriteAllText(fallback, "");
             Same("legacy runtime", Settings.FindRuntime(dir), fallback);
             File.WriteAllText(runtime, "");
-            Same("Kestrel preferred across directories", Settings.FindRuntime(dir), runtime);
+            Same("Vespera preferred across directories", Settings.FindRuntime(dir), runtime);
             Same("portable root", Settings.Root(runtime), dir);
-            Same("portable selection", Settings.PortablePath(dir, runtime), Path.Combine("bin", "kestrel.exe"));
+            Same("portable selection", Settings.PortablePath(dir, runtime), Path.Combine("bin", "vespera.exe"));
             Same("select package itself", Settings.PortablePath(dir, dir), ".");
             Same("external selection", Settings.PortablePath(bin, fallback), fallback);
-            File.WriteAllText(Path.Combine(dir, "kestrel.exe"), "");
-            Same("Kestrel beside launcher first", Settings.FindRuntime(dir), Path.Combine(dir, "kestrel.exe"));
+            File.WriteAllText(Path.Combine(dir, "vespera.exe"), "");
+            Same("Vespera beside launcher first", Settings.FindRuntime(dir), Path.Combine(dir, "vespera.exe"));
             Store preset = new Store();
             preset.Set("close_on_play", "off");
             Settings.Apply6GB(preset);
@@ -156,7 +156,7 @@ namespace Larp
             string testExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
             string launcher = Path.Combine(dir, "fixture-launcher.exe");
             File.Copy(testExe, launcher);
-            File.Copy(testExe, Path.Combine(dir, "kestrel.exe"), true);
+            File.Copy(testExe, Path.Combine(dir, "vespera.exe"), true);
             var info = new ProcessStartInfo(launcher, "--test-play") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir };
             info.EnvironmentVariables["LARP_LAUNCHER_DIR"] = dir;
             using (Process parent = Process.Start(info))
@@ -227,7 +227,7 @@ namespace Larp
                 return 0;
             }
             // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
-            string testStore = Path.Combine(Path.GetTempPath(), "kestrel-launcher-test-store-" + Guid.NewGuid().ToString("N"));
+            string testStore = Path.Combine(Path.GetTempPath(), "vespera-launcher-test-store-" + Guid.NewGuid().ToString("N"));
             Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", testStore);
             Environment.SetEnvironmentVariable("LARP_SCREENSHOTS_DIR", null);
             if (Store.Dir != testStore) throw new Exception("Test store is not isolated");
@@ -275,7 +275,7 @@ namespace Larp
             string ini = Path.Combine(dir, @"7952987A\settings.ini");
             try
             {
-                KestrelPackage(opts, dir);
+                VesperaPackage(opts, dir);
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),

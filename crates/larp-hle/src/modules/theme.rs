@@ -28,6 +28,37 @@ fn wants_dark(mode: Mode, apps_use_light_theme: Option<u32>) -> Option<bool> {
     }
 }
 
+/// `assets/vespera.ico`: the window's icon, 16 to 64 px as 32-bit DIB entries and 256 px as PNG.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const ICO: &[u8] = include_bytes!("../../../../assets/vespera.ico");
+
+/// The image of the ICO entry best for a `size` px icon: the smallest at least that size, else the
+/// largest; `None` for a file that is not an icon or whose directory points outside it.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn ico_entry(ico: &[u8], size: u32) -> Option<&[u8]> {
+    if ico.len() < 6 || ico[..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let entry = ico.get(6 + 16 * i..6 + 16 * (i + 1))?;
+        let side = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+        let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let at = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let image = ico.get(at..at.checked_add(len)?)?;
+        let better = match best {
+            None => true,
+            Some((kept, _)) if kept >= size => side >= size && side < kept,
+            Some((kept, _)) => side > kept,
+        };
+        if better {
+            best = Some((side, image));
+        }
+    }
+    best.map(|(_, image)| image)
+}
+
 #[cfg(windows)]
 pub(crate) use imp::{apply, apply_for_setting};
 
@@ -37,7 +68,6 @@ mod imp {
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows_sys::Win32::Graphics::Gdi as gdi;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     use windows_sys::core::w;
@@ -68,121 +98,31 @@ mod imp {
         (status == 0).then_some(value)
     }
 
-    fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-        (f32::from(a) + (f32::from(b) - f32::from(a)) * t).clamp(0.0, 255.0) as u8
-    }
-
-    fn dist_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-        let (vx, vy) = (bx - ax, by - ay);
-        let (wx, wy) = (px - ax, py - ay);
-        let len2 = vx * vx + vy * vy;
-        let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        let (dx, dy) = (px - (ax + vx * t), py - (ay + vy * t));
-        (dx * dx + dy * dy).sqrt()
-    }
-
-    /// Synthesizes a Vice Noir Kestrel "K" emblem HICON (process-lifetime handle, zero external files).
-    fn make_kestrel_icon(size: i32) -> isize {
-        let s = size as f32;
-        let mut bgra = vec![0u8; (size * size * 4) as usize];
-        let r = s * 0.22;
-        let half = s * 0.5;
-        for y in 0..size {
-            for x in 0..size {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                // Rounded-square SDF centered at (half, half).
-                let qx = (px - half).abs() - (half - 0.8 - r);
-                let qy = (py - half).abs() - (half - 0.8 - r);
-                let sd = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r;
-                if sd > 0.7 {
-                    continue;
-                }
-                let cov = (0.7 - sd).clamp(0.0, 1.0);
-                let t = ((px + py) / (2.0 * s)).clamp(0.0, 1.0);
-                let (mut red, mut grn, mut blu) = if sd > -s * 0.085 {
-                    // Vice neon pink -> electric purple border.
-                    (lerp_u8(255, 157, t), lerp_u8(46, 78, t), lerp_u8(147, 221, t))
-                } else {
-                    // Obsidian -> midnight violet badge fill.
-                    (lerp_u8(12, 30, t), lerp_u8(9, 14, t), lerp_u8(18, 44, t))
-                };
-                // Crisp geometric white "K" monogram.
-                let nx = px / s;
-                let ny = py / s;
-                let stroke = 0.088;
-                let d_stem = dist_seg(nx, ny, 0.32, 0.24, 0.32, 0.76);
-                let d_upper = dist_seg(nx, ny, 0.34, 0.50, 0.68, 0.24);
-                let d_lower = dist_seg(nx, ny, 0.43, 0.46, 0.70, 0.76);
-                let dk = d_stem.min(d_upper).min(d_lower);
-                if dk < stroke {
-                    let kcov = ((stroke - dk) / 0.035).clamp(0.0, 1.0);
-                    red = lerp_u8(red, 255, kcov);
-                    grn = lerp_u8(grn, 252, kcov);
-                    blu = lerp_u8(blu, 255, kcov);
-                }
-                let a = (cov * 255.0).round() as u8;
-                let idx = ((y * size + x) * 4) as usize;
-                bgra[idx] = blu;
-                bgra[idx + 1] = grn;
-                bgra[idx + 2] = red;
-                bgra[idx + 3] = a;
-            }
-        }
+    /// One size of the Vespera icon, for a `size` px icon (0 if it cannot be made).
+    fn make_icon(size: i32) -> isize {
+        let Some(bits) = super::ico_entry(super::ICO, size.max(1) as u32) else {
+            return 0;
+        };
         unsafe {
-            let bmi = gdi::BITMAPINFO {
-                bmiHeader: gdi::BITMAPINFOHEADER {
-                    biSize: size_of::<gdi::BITMAPINFOHEADER>() as u32,
-                    biWidth: size,
-                    biHeight: -size, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: gdi::BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [gdi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
-            };
-            let mut bits = std::ptr::null_mut();
-            let color = gdi::CreateDIBSection(
-                std::ptr::null_mut(),
-                &bmi,
-                gdi::DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if color.is_null() || bits.is_null() {
-                return 0;
-            }
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
-            let mask = gdi::CreateBitmap(size, size, 1, 1, std::ptr::null());
-            let info = wm::ICONINFO {
-                fIcon: 1,
-                xHotspot: 0,
-                yHotspot: 0,
-                hbmMask: mask,
-                hbmColor: color,
-            };
-            let icon = wm::CreateIconIndirect(&info);
-            gdi::DeleteObject(color);
-            if !mask.is_null() {
-                gdi::DeleteObject(mask);
-            }
-            icon as isize
+            wm::CreateIconFromResourceEx(bits.as_ptr(), bits.len() as u32, 1, 0x0003_0000, size, size, wm::LR_DEFAULTCOLOR)
+                as isize
         }
     }
 
-    fn kestrel_icons() -> (isize, isize) {
+    /// The window's big and small icons, at the sizes Windows asks for (process-lifetime handles).
+    fn vespera_icons() -> (isize, isize) {
         static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
-        *ICONS.get_or_init(|| (make_kestrel_icon(32), make_kestrel_icon(16)))
+        *ICONS.get_or_init(|| {
+            let metric = |index, fallback| match unsafe { wm::GetSystemMetrics(index) } {
+                n if n > 0 => n,
+                _ => fallback,
+            };
+            (make_icon(metric(wm::SM_CXICON, 32)), make_icon(metric(wm::SM_CXSMICON, 16)))
+        })
     }
 
     fn apply_icon(hwnd: HWND) {
-        let (big, small) = kestrel_icons();
+        let (big, small) = vespera_icons();
         unsafe {
             if big != 0 {
                 wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, big as LPARAM);
@@ -233,7 +173,7 @@ mod imp {
                     | wm::SWP_NOACTIVATE,
             );
         }
-        tracing::debug!(dark, "title bar theme applied (Kestrel Vice Noir)");
+        tracing::debug!(dark, "title bar theme applied (Vespera Vice Noir)");
     }
 
     pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
@@ -251,5 +191,40 @@ mod imp {
                 apply(hwnd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn side(image: &[u8]) -> u32 {
+        if image.starts_with(b"\x89PNG") {
+            u32::from_be_bytes(image[16..20].try_into().unwrap())
+        } else {
+            u32::from_le_bytes(image[4..8].try_into().unwrap())
+        }
+    }
+
+    #[test]
+    fn the_icon_has_every_size_the_taskbar_asks_for() {
+        for size in [16, 20, 24, 32, 40, 48, 64, 256] {
+            assert_eq!(side(ico_entry(ICO, size).unwrap()), size);
+        }
+    }
+
+    #[test]
+    fn a_size_between_entries_takes_the_next_larger_and_past_the_largest_the_largest() {
+        assert_eq!(side(ico_entry(ICO, 36).unwrap()), 40);
+        assert_eq!(side(ico_entry(ICO, 8).unwrap()), 16);
+        assert_eq!(side(ico_entry(ICO, 512).unwrap()), 256);
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_icon_or_points_outside_itself_gives_none() {
+        assert_eq!(ico_entry(b"\x89PNG\r\n", 32), None);
+        let mut cut = ICO[..ICO.len() - 1].to_vec();
+        cut.truncate(cut.len() - 4);
+        assert_eq!(ico_entry(&cut, 256), None);
     }
 }

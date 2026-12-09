@@ -14,12 +14,12 @@ if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
 if ($LASTEXITCODE -ne 0) { throw 'launcher tests failed' }
 
 & (Join-Path $PSScriptRoot 'build-launcher.ps1') | Out-Null
-$testRoot = Join-Path ([IO.Path]::GetTempPath()) ("kestrel-launcher-test-" + [Guid]::NewGuid().ToString('N'))
+$testRoot = Join-Path ([IO.Path]::GetTempPath()) ("vespera-launcher-test-" + [Guid]::NewGuid().ToString('N'))
 $previousStore = $env:LARP_LAUNCHER_DIR
 try {
     $null = New-Item -ItemType Directory $testRoot
-    $launcher = Join-Path $testRoot 'kestrel-launcher.exe'
-    Copy-Item -LiteralPath (Join-Path $out 'kestrel-launcher.exe') -Destination $launcher
+    $launcher = Join-Path $testRoot 'vespera-launcher.exe'
+    Copy-Item -LiteralPath (Join-Path $out 'vespera-launcher.exe') -Destination $launcher
     $env:LARP_LAUNCHER_DIR = $testRoot
     function Assert-LaunchPlan([string[]]$Expected) {
         $said = (& $launcher --print-env | Out-String)
@@ -40,7 +40,7 @@ try {
     'launcher --print-env: defaults and 6 GB preset passed'
 } finally {
     $env:LARP_LAUNCHER_DIR = $previousStore
-    foreach ($name in 'launcher.ini', 'kestrel-launcher.exe') {
+    foreach ($name in 'launcher.ini', 'vespera-launcher.exe') {
         $item = Join-Path $testRoot $name
         if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item }
     }

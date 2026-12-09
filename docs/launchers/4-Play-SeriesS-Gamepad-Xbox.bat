@@ -1,6 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-title Kestrel - Series S (Xbox Gamepad)
+title Vespera - Series S (Xbox Gamepad)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
@@ -34,7 +34,7 @@ if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
 if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
 if not exist "%LARP_ROOT%\mods" mkdir "%LARP_ROOT%\mods"
 
-set "LARP_RUNTIME=%LARP_ROOT%\bin\kestrel.exe"
+set "LARP_RUNTIME=%LARP_ROOT%\bin\vespera.exe"
 if not exist "%LARP_RUNTIME%" set "LARP_RUNTIME=%LARP_ROOT%\bin\larp.exe"
 set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
 set "LARP_DATA_DIR=%LARP_ROOT%\data"
@@ -47,7 +47,7 @@ set "LARP_KEYBOARD_DRIVING=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
-echo Starting Kestrel (Series S, Xbox Gamepad)...
+echo Starting Vespera (Series S, Xbox Gamepad)...
 echo Game:     "%LARP_GAME_DIR%"
 echo Mode:     Xbox Gamepad (A/B/X/Y prompts, mouse cursor free)
 echo Data:     "%LARP_DATA_DIR%"

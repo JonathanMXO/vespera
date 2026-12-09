@@ -3390,8 +3390,8 @@ mod tests {
     }
 
     #[test]
-    fn kestrel_controls_match_the_default_pad_layout() {
-        let mut text = include_str!("../../../../../docs/kestrel/controls.ini").to_owned();
+    fn vespera_controls_match_the_default_pad_layout() {
+        let mut text = include_str!("../../../../../docs/vespera/controls.ini").to_owned();
         let mut ini = parse_ini_text(&text);
         assert_eq!(load_profile(&mut text, &mut ini), Profile::Custom);
         let names = binding_key_names();
@@ -3454,7 +3454,7 @@ mod tests {
 
     #[test]
     fn keyboard_pedals_and_steering_follow_elapsed_time_only_in_the_driver_seat() {
-        let cfg = build_bindings(&parse_ini_text(include_str!("../../../../../docs/kestrel/controls.ini")));
+        let cfg = build_bindings(&parse_ini_text(include_str!("../../../../../docs/vespera/controls.ini")));
         let mut ramps = DriveRamps::default();
         let mut taps = super::super::taps::Taps::default();
         let start = Instant::now();
