@@ -13,7 +13,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Kestrel Launcher")]
 [assembly: AssemblyProduct("Kestrel")]
-[assembly: AssemblyDescription("Portable launcher for Kestrel")]
+[assembly: AssemblyDescription("Lanzador portable de Kestrel")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("1.2.4.0")]
 [assembly: AssemblyFileVersion("1.2.4.0")]
@@ -74,10 +74,10 @@ namespace Larp
             double ram = RamGB(), vram;
             string card = Card(out vram);
             List<string> low = new List<string>();
-            if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
-            if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
+            if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB de RAM", ram));
+            if (card != null && vram > 0 && vram < 10) low.Add(string.Format("una GPU con {0:0} GB de VRAM", vram));
             if (low.Count == 0) return "";
-            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Low-end (under Advanced) sets lighter settings; close other programs (browsers too) while you play.";
+            return "Este equipo tiene " + string.Join(" y ", low.ToArray()) + ". Si notas tirones, prueba el perfil ligero en Ajustes avanzados y cierra los programas que consuman memoria.";
         }
     }
 
@@ -93,7 +93,7 @@ namespace Larp
             double vram, ram = Machine.RamGB();
             string card = Machine.Card(out vram);
             int threads = Environment.ProcessorCount;
-            pc = (card != null ? string.Format("{0} ({1:0} GB)", card, vram) : "no card found") + string.Format(", {0:0} GB RAM, {1} threads", Math.Ceiling(ram), threads);
+            pc = (card != null ? string.Format("{0} ({1:0} GB)", card, vram) : "GPU sin detectar") + string.Format(", {0:0} GB de RAM, {1} hilos", Math.Ceiling(ram), threads);
             return For(card, vram, ram, threads, Screen.PrimaryScreen.Bounds.Height);
         }
 
@@ -166,7 +166,7 @@ namespace Larp
             store.Set("auto_values", string.Join(",", parts.ToArray()));
             store.Save();
             if (set == 0) return null;
-            return "Settings for this PC set (" + pc + ")" + (kept > 0 ? string.Format("; {0} of your own kept", kept) : "") + ".";
+            return "Ajustes aplicados para este equipo (" + pc + ")" + (kept > 0 ? string.Format(". Ajustes personales conservados: {0}", kept) : "") + ".";
         }
     }
 
@@ -246,7 +246,12 @@ namespace Larp
         // (crates\larp-gpu\src\dlss.rs render_size: each side to the nearest 16 pixels, not above the output).
         public static string[] QualityNames(string resolution)
         {
-            string[] names = { "Native", "Ultra quality", "Quality", "Balanced", "Performance", "Ultra performance" };
+            return QualityNames(resolution, new string[] { "Native", "Ultra quality", "Quality", "Balanced", "Performance", "Ultra performance" });
+        }
+
+        static string[] QualityNames(string resolution, string[] labels)
+        {
+            string[] names = (string[])labels.Clone();
             double[] scales = { 1, 0.77, 2.0 / 3, 0.58, 0.5, 1.0 / 3 };
             for (int n = 0; n < names.Length; n++)
             {
@@ -277,60 +282,61 @@ namespace Larp
             {
                 Rectangle b = all[n].Bounds;
                 screens.Add(all[n].DeviceName);
-                screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
+                screenNames.Add(string.Format("{0} · {1}x{2} en ({3}, {4}){5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (principal)" : ""));
             }
             // Only modes accepted by the runtime; put this monitor's native mode first when supported.
             string own = Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height;
             List<string> sizes = new List<string>(new string[] { "2560x1440", "3840x2160", "1920x1080", "1664x936", "1280x720", "3440x1440", "5120x1440" });
             if (sizes.Remove(own)) sizes.Insert(0, own);
-            const string f10 = " Also in the game's F10 menu: a change made there shows here.";
+            const string f10 = " También puedes cambiarlo en F10.";
             List<Opt> list = new List<Opt>();
 
             // ---- the main window: Game ----
             list.Add(new Opt(Group.Main, "close_on_play", "Cerrar launcher al iniciar", "on",
                 new string[] { "on", "off" }, new string[] { "Sí", "No" },
-                "Sí: el proceso de GAME TITLE escribe en logs\\play.log y el launcher se cierra. No: el launcher sigue la sesión y aplica la pantalla elegida."));
-            Opt resolution = new Opt(Group.Main, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizes.ToArray(),
-                "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu. A 21:9 or 32:9 size is for an ultrawide monitor of that size with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows in Advanced move the radar). A 16:9 size on a wider monitor is shown with black bars at the sides.")
-                { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
+                "Si lo activas, Kestrel cierra el launcher al jugar y guarda el registro en logs\\play.log. Si lo dejas abierto, supervisa la sesión y puede mover la ventana a la pantalla elegida."));
+            Opt resolution = new Opt(Group.Main, "resolution", "Resolución", "2560x1440", sizes.ToArray(), sizes.ToArray(),
+                "En un monitor 21:9 o 32:9, elige su resolución nativa y el modo sin bordes. La interfaz queda centrada. Puedes mover el radar en Ajustes avanzados. Una salida 16:9 en ese monitor deja bandas laterales.")
+                { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "esta pantalla" : Shape(v) + ", esta pantalla").ToArray() };
             list.Add(resolution);
-            list.Add(new Opt(Group.Main, "window", "Display mode", "borderless",
+            list.Add(new Opt(Group.Main, "window", "Modo de pantalla", "borderless",
                 new string[] { "borderless", "window" },
-                new string[] { "Borderless fullscreen", "Windowed" },
-                "Sets the runtime window mode at startup, including when the launcher closes.")
+                new string[] { "Sin bordes", "En ventana" },
+                "Elige cómo se abre la ventana de GAME TITLE. El modo elegido también se aplica si cierras el launcher al jugar.")
                 { Env = "LARP_DISPLAY_MODE", Sets = new string[] { "borderless", "windowed" } });
             // Only with a second display: once the game's window appears, it is moved there.
             if (all.Length > 1)
-                list.Add(new Opt(Group.Main, "display", "Display", Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
-                    "The monitor or TV the game is shown on. Once the game's window appears, it is moved there. Choose a resolution of that display's size for a sharp picture (1920x1080 for a 1080p TV)."));
+                list.Add(new Opt(Group.Main, "display", "Pantalla", Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
+                    "Elige el monitor o televisor al que el launcher moverá la ventana. Deja el launcher abierto y usa la resolución nativa de esa pantalla para ver la imagen con nitidez."));
             list.Add(new Opt(Group.Main, "hdr", "HDR", "off",
                 new string[] { "off", "on" },
-                new string[] { "Off (SDR)", "HDR10" },
-                "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
+                new string[] { "Desactivado (SDR)", "HDR10" },
+                "Activa HDR en Windows para usar HDR10. Si Windows usa SDR, la imagen se muestra en SDR. En Variables extra, HDR_PAPER_WHITE ajusta el blanco de la interfaz (80–500 nits, inicialmente 150) y HDR_MAX_NITS fija el brillo máximo.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
+            list.Add(new Opt(Group.Main, "upscaler", "Reescalado", "dlss",
                 new string[] { "dlss", "fsr", "dittosr", "off" },
-                new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Off" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards DLSS gives FSR." + f10)
-                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
-            list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
-                new string[] { "native", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
-                "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
-                { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s)),
-                  Notes = new string[] { "The full size, anti-aliasing only: sharpest, heaviest.", "Between Native and Quality.", "Sharper, more work for the card.", "Between Quality and Performance.", "Less work for the card.", "The softest picture, the least work." } });
-            list.Add(new Opt(Group.Main, "framegen", "Frame generation", "off",
+                new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Interno" },
+                "Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Kestrel usa FSR." + f10)
+                { Ini = "upscaler", Notes = new string[] { "Para tarjetas NVIDIA RTX.", "FSR 4 en GPU compatibles. En las demás, FSR 3.1.", "Requiere la carpeta dittosr junto al ejecutable.", "Usa el reescalado interno desde dos tercios de la resolución de salida." } });
+            string[] qualityLabels = { "Nativa", "Calidad ultra", "Calidad", "Equilibrada", "Rendimiento", "Rendimiento ultra" };
+            list.Add(new Opt(Group.Main, "upscaler_mode", "Calidad de reescalado", "performance",
+                new string[] { "native", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440", qualityLabels),
+                "Cada modo muestra el porcentaje y la resolución a la que se dibuja la escena. Reducirlos alivia la carga de la GPU. Si el límite es el procesador, apenas cambiarán los FPS." + f10)
+                { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s), qualityLabels),
+                  Notes = new string[] { "Resolución completa. Solo suaviza bordes.", "Entre Nativa y Calidad.", "Más detalle, con mayor carga para la GPU.", "Equilibrio entre detalle y rendimiento.", "Menor carga para la GPU.", "Máximo rendimiento con menor nitidez." } });
+            list.Add(new Opt(Group.Main, "framegen", "Generación de fotogramas", "off",
                 new string[] { "off", "2x", "3x", "4x", "5x", "6x" },
-                new string[] { "Off", "2x", "3x", "4x", "5x", "6x" },
-                "Frames generated between rendered frames. Available multipliers depend on the generator and graphics card." + f10)
+                new string[] { "Desactivada", "2x", "3x", "4x", "5x", "6x" },
+                "Intercala fotogramas generados entre los que dibuja la GPU. Los multiplicadores disponibles dependen de la tarjeta y del generador." + f10)
                 { Ini = "frame_generation" });
-            list.Add(new Opt(Group.Main, "fps", "Frame rate cap", "60",
+            list.Add(new Opt(Group.Main, "fps", "Límite de FPS", "60",
                 new string[] { "30", "40", "60" },
                 new string[] { "30 fps", "40 fps", "60 fps" },
-                "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
+                "Fija el objetivo de fotogramas por segundo y el intervalo mínimo del reloj de GAME TITLE." + f10)
                 { Ini = "frame_rate", Kind = Kind.Segments });
-            list.Add(new Opt(Group.Main, "raytracing", "Ray tracing", "auto",
+            list.Add(new Opt(Group.Main, "raytracing", "Trazado de rayos", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "series-s-6gb", "custom" },
-                new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Series S (6 GB)", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu), Low by default." + f10)
+                new string[] { "Auto", "Ultra", "Alto", "Medio", "Bajo", "Series S (6 GB)", "Personalizado (F10)" },
+                "Ajusta las sombras del sol, de las luces locales y de los objetos en movimiento, además del detalle de la estructura de trazado (BVH). Las sombras suaves se ajustan por separado en F10." + f10)
                 {
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
@@ -342,32 +348,32 @@ namespace Larp
                         new string[] { "medium", "low", "low", "default", "off" },
                         new string[] { "default", "low", "low", "default", "default" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "Series S sun shadows, low local shadows and low BVH quality.", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                    Notes = new string[] { "Usa los valores de la consola elegida.", "Máximo detalle en sombras solares y locales.", "Más detalle y carga que el nivel medio.", "Perfil medio de referencia.",
+                        "Sombras solares medias, luces locales y BVH en bajo. Desactiva las sombras de luces lejanas.", "Sombras solares de Series S, luces locales y BVH en bajo.", "Conserva la combinación elegida en F10." }
                 });
-            list.Add(new Opt(Group.Main, "console", "Console", "series-x",
+            list.Add(new Opt(Group.Main, "console", "Consola", "series-x",
                 new string[] { "series-x", "series-s" },
-                new string[] { "Xbox Series X", "Xbox Series S (lighter)" },
-                "The console the game is told it runs on. Series S sets the game's lighter settings and a smaller budget for streamed textures."));
+                new string[] { "Xbox Series X", "Xbox Series S (menor carga)" },
+                "Elige la consola que reconoce GAME TITLE. Series S usa ajustes más ligeros y reserva menos memoria para cargar texturas."));
 
-            list.Add(new Opt(Group.Main, "first_person", "First person", "off",
+            list.Add(new Opt(Group.Main, "first_person", "Primera persona", "off",
                 new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "The view from the character's eyes, on foot and driving (game build 1.0.2.1). F7 in the game switches it at any time." + f10) { Ini = "first_person" });
+                new string[] { "No", "Sí" },
+                "Muestra la vista del personaje a pie y al conducir. En la versión 1.0.2.1 de GAME TITLE, F7 alterna la cámara en cualquier momento." + f10) { Ini = "first_person" });
 
             // ---- the main window: Picture ----
-            list.Add(new Opt(Group.Picture, "sharpening", "Sharpening", "off",
+            list.Add(new Opt(Group.Picture, "sharpening", "Nitidez", "off",
                 new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
-                new string[] { "Off", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
-                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the game's own upscaler." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
-            list.Add(new Opt(Group.Picture, "exposure", "Exposure", "0.0",
+                new string[] { "Sin filtro", "0.1", "0.2", "0,3 (suave)", "0.4", "0,5 (media)", "0.6", "0.7", "0,8 (alta)", "0.9", "1.0" },
+                "Realza los detalles tras el reescalado. FSR usa su propio filtro y DLSS usa NVIDIA Image Scaling. El reescalado interno de GAME TITLE prescinde de este filtro." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Picture, "exposure", "Exposición", "0.0",
                 new string[] { "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" },
-                new string[] { "-2.0 EV", "-1.5 EV", "-1.0 EV", "-0.75 EV", "-0.5 EV", "-0.25 EV", "Off", "+0.25 EV", "+0.5 EV", "+0.75 EV", "+1.0 EV", "+1.5 EV", "+2.0 EV" },
-                "The finished picture's brightness, in EV: left darker, right brighter." + f10) { Ini = "exposure", Kind = Kind.Slider });
-            list.Add(new Opt(Group.Picture, "textures", "Texture detail", "full",
+                new string[] { "-2.0 EV", "-1.5 EV", "-1.0 EV", "-0.75 EV", "-0.5 EV", "-0.25 EV", "0 EV", "+0.25 EV", "+0.5 EV", "+0.75 EV", "+1.0 EV", "+1.5 EV", "+2.0 EV" },
+                "Ajusta el brillo de la imagen final en pasos de exposición (EV). Los valores negativos oscurecen la imagen y los positivos la aclaran." + f10) { Ini = "exposure", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Picture, "textures", "Detalle de texturas", "full",
                 new string[] { "full", "1 level down", "2 levels down" },
-                new string[] { "Full", "1 level down", "2 levels down" },
-                "Streamed textures one or two levels coarser than the game asks for: for a card whose memory fills. Each level down takes about three quarters off the nearest textures' memory." + f10)
+                new string[] { "Completo", "−1 nivel", "−2 niveles" },
+                "Si se llena la VRAM, reduce el detalle uno o dos niveles. Cada nivel reduce aproximadamente un 75 % la memoria del nivel de textura más detallado." + f10)
                 { Ini = "texture_detail", Kind = Kind.Segments });
 
             // ---- the Advanced window ----
@@ -377,18 +383,18 @@ namespace Larp
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
             string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
-                budgets, budgets, "Límite de memoria para streaming. Auto usa el presupuesto de la consola seleccionada."));
+                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto aplica el presupuesto de la consola seleccionada."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
-                "Tamaño de bloque para runtimes Kestrel con soporte de LARP_TEXHEAP_BLOCK_MB.")
+                "Tamaño de cada bloque de VRAM que Kestrel reserva para texturas. Auto deja que Kestrel elija el tamaño.")
                 { Env = "LARP_TEXHEAP_BLOCK_MB", Sets = new string[] { null, "16", "32", "64" } });
             list.Add(new Opt(Group.Advanced, "kept_mips", "Caché de mips (MiB)", "auto",
                 new string[] { "auto", "128", "160", "256", "512" }, new string[] { "Auto", "128", "160", "256", "512" },
-                "Límite de memoria para las texturas mip que han dejado de usarse.")
+                "Memoria que Kestrel puede conservar para reutilizar niveles de detalle de texturas que ya salieron de la vista.")
                 { Env = "LARP_KEPT_MIPS_MB", Sets = new string[] { null, "128", "160", "256", "512" } });
             list.Add(new Opt(Group.Advanced, "audio_lock", "Bloquear memoria de audio", "auto",
-                new string[] { "auto", "off", "on" }, new string[] { "Auto", "Off", "On" },
-                "Mantiene residentes las páginas de audio para reducir las esperas de paginación.")
+                new string[] { "auto", "off", "on" }, new string[] { "Auto", "No", "Sí" },
+                "Mantiene los datos de audio en la RAM para reducir las pausas que causa la paginación.")
                 { Env = "LARP_AUDIO_LOCK", Sets = new string[] { null, "0", "1" } });
             list.Add(new Opt(Group.Advanced, "shadow_replace", "Sombras solares NVIDIA", "auto",
                 new string[] { "auto", "0", "od", "1" }, new string[] { "Auto", "Original", "Reemplazo (-Od)", "Reemplazo (-O3)" },
@@ -396,84 +402,84 @@ namespace Larp
                 { Env = "LARP_NVIDIA_SHADOW_REPLACE", Sets = new string[] { null, "0", "od", "1" } });
             list.Add(new Opt(Group.Advanced, "language", "Idioma", "auto",
                 new string[] { "auto", "es", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR", "ru", "it" },
-                new string[] { "Auto", "Español", "English", "Deutsch", "Français", "Polski", "Türkçe", "简体中文", "繁體中文", "Português (Brasil)", "Русский", "Italiano" },
+                new string[] { "Auto", "Español", "Inglés", "Alemán", "Francés", "Polaco", "Turco", "Chino simplificado", "Chino tradicional", "Portugués (Brasil)", "Ruso", "Italiano" },
                 "Idioma de F9, F10 y el asesor de Kestrel.")
                 { Env = "LARP_LANGUAGE", Sets = new string[] { null, "es", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR", "ru", "it" } });
             list.Add(new Opt(Group.Advanced, "reflex", "NVIDIA Reflex", "auto",
-                new string[] { "auto", "on", "off", "boost" }, new string[] { "Auto", "On", "Off", "Boost" },
+                new string[] { "auto", "on", "off", "boost" }, new string[] { "Auto", "Sí", "No", "Refuerzo" },
                 "Control de latencia de NVIDIA. Auto conserva la selección de GAME TITLE.")
                 { Env = "LARP_REFLEX", Sets = new string[] { null, "on", "off", "boost" } });
-            list.Add(new Opt(Group.Advanced, "hud_placement", "HUD placement", "centered",
+            list.Add(new Opt(Group.Advanced, "hud_placement", "Posición del radar", "centered",
                 new string[] { "centered", "screen edges" },
-                new string[] { "Centered", "Radar at the screen's edge" },
-                "With a 21:9 or 32:9 resolution: the radar stays with the rest of the HUD in the centered 16:9, or goes to the screen's left edge. Nothing changes at a 16:9 resolution." + f10) { Ini = "hud_placement" });
-            list.Add(new Opt(Group.Advanced, "hud_scale", "HUD scale", "100%",
+                new string[] { "Centrado", "En el borde izquierdo" },
+                "En pantallas 21:9 y 32:9, deja el radar dentro del área central 16:9 o muévelo al borde izquierdo de la pantalla. En 16:9 ocupa la misma posición." + f10) { Ini = "hud_placement" });
+            list.Add(new Opt(Group.Advanced, "hud_scale", "Tamaño del radar", "100%",
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
-                "With a 21:9 or 32:9 resolution: the radar's size, anchored at the bottom left. Nothing changes at a 16:9 resolution." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
-            list.Add(new Opt(Group.Advanced, "intro", "Intro", "skip",
+                "Cambia el tamaño del radar en resoluciones 21:9 y 32:9. El radar permanece anclado a la esquina inferior izquierda." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
+            list.Add(new Opt(Group.Advanced, "intro", "Introducción", "skip",
                 new string[] { "skip", "play" },
-                new string[] { "Skip, straight to the menu", "Play" },
-                "Skip: the game starts with -skipToIIS, past the intro. Play: without it, so the game's own intro plays first."));
-            list.Add(new Opt(Group.Advanced, "movies", "Movies", "play",
+                new string[] { "Menú directo", "Reproducir" },
+                "Elige Menú directo para iniciar con -skipToIIS y omitir la introducción, o Reproducir para verla."));
+            list.Add(new Opt(Group.Advanced, "movies", "Vídeos", "play",
                 new string[] { "play", "1", "all" },
-                new string[] { "Play", "Skip logos and intros", "Skip all" },
-                "The game's Bink movies: those that play once (logos, intros) can be skipped, or all of them, the looping menu backgrounds too.")
-                { Env = "LARP_SKIP_BINK", Sets = new string[] { null, "1", "all" }, Notes = new string[] { "As the game plays them.", "The movies that play once.", "The menu backgrounds too: they stay dark." } });
-            list.Add(new Opt(Group.Advanced, "prompts", "Button prompts", "auto",
+                new string[] { "Reproducir", "Omitir logos e introducciones", "Omitir todos" },
+                "Elige qué vídeos Bink se reproducen al iniciar y en los menús. Si los omites todos, los fondos animados de los menús quedan oscuros.")
+                { Env = "LARP_SKIP_BINK", Sets = new string[] { null, "1", "all" }, Notes = new string[] { "Reproduce todos los vídeos.", "Omite los vídeos que se reproducen una vez.", "Omite también los fondos animados." } });
+            list.Add(new Opt(Group.Advanced, "prompts", "Iconos de los controles", "auto",
                 new string[] { "auto", "xbox", "playstation", "keys" },
-                new string[] { "Automatic", "Xbox", "PlayStation", "Keyboard key caps" },
-                "The button pictures in the game's prompts, set at the start.")
+                new string[] { "Automático", "Xbox", "PlayStation", "Teclado y ratón" },
+                "Elige al iniciar qué iconos aparecerán en las indicaciones de GAME TITLE.")
                 { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
-                  Notes = new string[] { "Keyboard in MnK mode or with no pad, otherwise the connected pad.", null, null, "The keys and mouse buttons controls.ini binds." } });
-            list.Add(new Opt(Group.Advanced, "mouse_mode", "Mouse look", "direct",
+                  Notes = new string[] { "Usa las teclas en modo teclado y ratón o si no hay mando. Con mando, muestra sus botones.", null, null, "Usa las asignaciones de controls.ini." } });
+            list.Add(new Opt(Group.Advanced, "mouse_mode", "Cámara con ratón", "direct",
                 new string[] { "direct", "stick" },
-                new string[] { "1:1 camera", "Right stick" },
-                "Keyboard and mouse: the mouse turns the camera 1:1 like a PC game (no dead zone, no acceleration; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2.")
+                new string[] { "Cámara directa 1:1", "Stick derecho" },
+                "En cámara directa, el ratón gira la vista 1:1 sin aceleración ni zona muerta. En menús y ruedas de selección, o al mantener Alt, mueve el stick derecho. El modo Stick derecho lo emula en todo momento.")
                 { Env = "LARP_MOUSE_CAMERA", Sets = new string[] { "direct", "stick" } });
-            list.Add(new Opt(Group.Advanced, "mouse_sens", "Mouse sensitivity", "1",
+            list.Add(new Opt(Group.Advanced, "mouse_sens", "Sensibilidad del ratón", "1",
                 new string[] { "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2", "3" },
                 new string[] { "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
-                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count. controls.ini's sensitivity wins.")
+                "Ajusta cuánto gira la cámara al mover el ratón. Con 1,0 gira 0,086 grados por unidad de movimiento. El valor sensitivity de controls.ini tiene prioridad.")
                 { Env = "LARP_MOUSE_SENS", Sets = new string[] { "0.25", "0.5", "0.75", null, "1.25", "1.5", "2", "3" }, Kind = Kind.Slider });
-            list.Add(new Opt(Group.Advanced, "mouse_invert", "Invert mouse Y", "off",
+            list.Add(new Opt(Group.Advanced, "mouse_invert", "Invertir eje Y", "off",
                 new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "On: moving the mouse up looks down. controls.ini's invert_y wins.")
+                new string[] { "No", "Sí" },
+                "Al activarlo, mover el ratón hacia arriba orienta la vista hacia abajo. El valor invert_y de controls.ini tiene prioridad.")
                 { Env = "LARP_MOUSE_INVERT_Y", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Advanced, "vehicle_auto_center", "Vehicle camera", "on",
+            list.Add(new Opt(Group.Advanced, "vehicle_auto_center", "Cámara del vehículo", "on",
                 new string[] { "auto", "off", "on" },
-                new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
-                "In a vehicle with the 1:1 mouse: the camera stays where the mouse turned it and centres behind the vehicle once the mouse is still 1.5 s, stays there, or centres as the game does with a pad. controls.ini's vehicle_auto_center wins.")
+                new string[] { "Centrar tras 1,5 s", "Mantener ángulo", "Como el mando" },
+                "Con cámara directa, elige cuándo se centra la vista detrás del vehículo. Puedes dejar el ángulo fijo, centrar tras 1,5 s de inactividad o usar el comportamiento del mando. vehicle_auto_center en controls.ini tiene prioridad.")
                 { Env = "LARP_VEHICLE_AUTO_CENTER", Sets = new string[] { "auto", "off", null } });
             list.Add(new Opt(Group.Advanced, "cvv", "NVIDIA CVV", "off",
                 new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI. Does nothing where those heaps are there or BAR1 is 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
-            list.Add(new Opt(Group.Advanced, "framegen_by", "Frame generator", "default",
+                new string[] { "No", "Sí" },
+                "Permite a la CPU escribir en la VRAM mediante NVAPI en tarjetas NVIDIA con Resizable BAR. Solo se aplica si Windows carece de memoria de carga directa a la GPU y BAR1 supera los 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
+            list.Add(new Opt(Group.Advanced, "framegen_by", "Generador de fotogramas", "default",
                 new string[] { "default", "dlss", "fsr", "mvfg", "ditto" },
-                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto" },
-                "The frame generator used with the selected upscaler." + f10)
+                new string[] { "Automático", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto" },
+                "Elige el generador de fotogramas que se usará con el método de reescalado seleccionado." + f10)
                 { Ini = "frame_generator" });
-            list.Add(new Opt(Group.Advanced, "fg_backend", "Frame gen. backend", "auto",
+            list.Add(new Opt(Group.Advanced, "fg_backend", "Motor de DLSS FG", "auto",
                 new string[] { "auto", "ngx", "streamline" },
-                new string[] { "Automatic", "NVIDIA NGX", "NVIDIA Streamline" },
-                "How DLSS frame generation runs. Native: larp's own through the driver, shown and paced by larp. NVIDIA Streamline: through the Streamline SDK (the Streamline folder below, or a streamline folder beside larp.exe).") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "ngx", "streamline" } });
+                new string[] { "Automático", "NVIDIA NGX", "NVIDIA Streamline" },
+                "NGX usa el controlador de NVIDIA. Streamline usa su SDK. Indica la carpeta del SDK en Carpetas y archivos o coloca streamline junto al ejecutable de Kestrel.") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "ngx", "streamline" } });
             list.Add(new Opt(Group.Advanced, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
-                new string[] { "Off", "On" },
-                "Loads the MFG Unlocker mod you put in bin\\mfg\\ or beside larp.exe (its winmm.dll; not part of larp): it unlocks DLSS frame generation on cards NVIDIA doesn't enable it for. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
-            list.Add(new Opt(Group.Advanced, "priority", "Process priority", "normal",
+                new string[] { "No", "Sí" },
+                "Activa el complemento externo para usar la generación de fotogramas DLSS en tarjetas sin soporte oficial. Debes instalarlo en bin\\mfg o junto al ejecutable de Kestrel.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+            list.Add(new Opt(Group.Advanced, "priority", "Prioridad del proceso", "normal",
                 new string[] { "normal", "above", "high" },
-                new string[] { "Normal", "Above normal", "High" },
-                "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy.") { Kind = Kind.Segments });
-            list.Add(new Opt(Group.Advanced, "precompile", "Pipeline preload", "off",
-                new string[] { "off", "on" }, new string[] { "On demand", "Before each Play" },
-                "Starts a separate preload run for pipelines recorded on earlier runs."));
-            list.Add(new Opt(Group.Advanced, "log", "Log", "info",
+                new string[] { "Normal", "Superior", "Alta" },
+                "Prioridad que Windows da a Kestrel. Una prioridad mayor puede estabilizar los tiempos entre fotogramas si hay otros programas activos.") { Kind = Kind.Segments });
+            list.Add(new Opt(Group.Advanced, "precompile", "Precarga de pipelines", "off",
+                new string[] { "off", "on" }, new string[] { "Al jugar", "Antes de jugar" },
+                "Antes de jugar, ejecuta una precarga independiente de los pipelines registrados en sesiones anteriores."));
+            list.Add(new Opt(Group.Advanced, "log", "Nivel de registro", "info",
                 new string[] { "info", "warn" },
-                new string[] { "Full (for bug reports)", "Warnings only" },
-                "What a run writes to its log file. The last 8 logs are kept.") { Env = "LARP_LOG", Sets = new string[] { null, "warn" } });
+                new string[] { "Completo", "Solo advertencias y errores" },
+                "Elige cuánto detalle guardar en el registro. Si el launcher supervisa la sesión, conserva los ocho registros más recientes.") { Env = "LARP_LOG", Sets = new string[] { null, "warn" } });
             return list.ToArray();
         }
 
@@ -499,7 +505,7 @@ namespace Larp
             s.Set("fps", "30");
             s.Set("framegen", "off");
             s.Save();
-            return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
+            return "Perfil ligero aplicado: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " en modo Rendimiento, texturas un nivel por debajo, 30 fps y generación de fotogramas desactivada.";
         }
 
         public static void Apply6GB(Store s)
@@ -765,7 +771,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, "KESTREL", "Vice Noir · Optimizado 6 GB VRAM · Usa tu propia copia del juego");
+            Theme.Header(this, m, 24, "KESTREL", "Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego");
             preset = Theme.Button("Perfil 6 GB (1080p)", ButtonKind.Secondary);
             preset.SetBounds(m + full - 294, 28, 178, 32);
             preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = "Perfil de 6 GB aplicado."; };
@@ -779,13 +785,13 @@ namespace Larp
             };
             HelpPane help = new HelpPane();
             // Under Play, where a player looks after a run that went wrong.
-            Button logs = Theme.Button("Abrir carpeta de logs", false);
+            Button logs = Theme.Button("Abrir registros", false);
             logs.Click += delegate
             {
                 try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
-                catch (Exception e) { status.Text = "The logs folder could not be opened: " + e.Message; }
+                catch (Exception e) { status.Text = "No se pudo abrir la carpeta de registros: " + e.Message; }
             };
-            logs.Enter += delegate { help.Set("Abrir carpeta de logs", "Abre la carpeta de logs. El inicio desacoplado escribe en play.log. Las últimas ocho sesiones supervisadas conservan archivos individuales."); };
+            logs.Enter += delegate { help.Set("Abrir registros", "Abre los registros de Kestrel. Si el launcher se cierra al jugar, consulta play.log. Si permanece abierto, guarda un archivo por sesión y conserva los últimos ocho."); };
             const string captureShortcut = "F12 / ImprPant: captura PNG";
             Button captures = Theme.Button("Abrir capturas", false);
             captures.Click += delegate
@@ -842,7 +848,7 @@ namespace Larp
             ShowGame();
             Shown += delegate
             {
-                if (Settings.LarpExe() == null) status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin.";
+                if (Settings.LarpExe() == null) status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin.";
                 else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
@@ -882,7 +888,7 @@ namespace Larp
         void ShowGame()
         {
             string exe = Settings.SelectedPath(store, "game_exe");
-            gameBox.Text = exe.Length > 0 ? exe : "(not set)";
+            gameBox.Text = exe.Length > 0 ? exe : "(sin seleccionar)";
         }
 
         // The game's executable itself (larp is given the file: game.exe or game_scarlett_master.exe).
@@ -890,8 +896,8 @@ namespace Larp
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = "Your own copy of the game: its .exe";
-                d.Filter = "Programs (*.exe)|*.exe";
+                d.Title = "Selecciona el ejecutable de tu copia de GAME TITLE";
+                d.Filter = "Ejecutables (*.exe)|*.exe";
                 string now = Settings.SelectedPath(store, "game_exe");
                 if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
                 if (d.ShowDialog(this) != DialogResult.OK) return;
@@ -906,9 +912,9 @@ namespace Larp
         public void ShaderHeap()
         {
             string runtime = Settings.LarpExe();
-            if (runtime == null) { status.Text = "Runtime not found."; return; }
-            if (MessageBox.Show(this, "Set the NVIDIA shader heap to 2048 MiB? Windows will request administrator rights.",
-                "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (runtime == null) { status.Text = "No se encontró el ejecutable de Kestrel."; return; }
+            if (MessageBox.Show(this, "¿Quieres reservar 2048 MiB para los shaders del controlador NVIDIA? Windows pedirá permisos de administrador.",
+                "Memoria para shaders", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             Busy(true);
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -916,7 +922,7 @@ namespace Larp
                 try
                 {
                     var start = new ProcessStartInfo(runtime, "nv-profile --mb 2048") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
-                    using (Process child = Process.Start(start)) { child.WaitForExit(); result = "nv-profile exit code " + child.ExitCode; }
+                    using (Process child = Process.Start(start)) { child.WaitForExit(); result = "Código de salida de nv-profile: " + child.ExitCode; }
                 }
                 catch (System.ComponentModel.Win32Exception e) { result = e.Message; }
                 try { BeginInvoke((MethodInvoker)delegate { Busy(false); status.Text = result; }); }
@@ -948,10 +954,10 @@ namespace Larp
         {
             if (game != null || precompiling != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin."; return; }
+            if (larp == null) { status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
             string exe = Settings.SelectedPath(store, "game_exe");
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
-            if (!File.Exists(exe)) { status.Text = "Select the GAME TITLE executable first."; return; }
+            if (!File.Exists(exe)) { status.Text = "Selecciona primero el ejecutable de GAME TITLE."; return; }
             env["LARP_PRELOAD"] = "1";
             string args = Settings.Arguments(store, opts);
             try
@@ -969,18 +975,18 @@ namespace Larp
                         p2.Dispose();
                         precompiling = null;
                         Busy(false);
-                        status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
+                        status.Text = code == 0 ? "Precompilación terminada." : "La precompilación terminó con el código " + code + ". GAME TITLE compilará lo que falte.";
                         if (then != null) then();
                     });
                 };
                 p2.Start();
                 precompiling = p2;
                 Busy(true);
-                status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
+                status.Text = "La consola muestra el progreso de la precompilación. Puedes cerrarla y continuar en la siguiente ejecución.";
             }
             catch (Exception e)
             {
-                status.Text = "larp precompile could not be started: " + e.Message;
+                status.Text = "No se pudo iniciar la precompilación: " + e.Message;
                 if (then != null) then();
             }
         }
@@ -998,7 +1004,7 @@ namespace Larp
         {
             if (game != null) return;
             string larp = Settings.LarpExe();
-            if (larp == null) { status.Text = "Place kestrel.exe or larp.exe beside this launcher or in bin."; return; }
+            if (larp == null) { status.Text = "Coloca kestrel.exe o larp.exe junto al launcher o en la carpeta bin."; return; }
             if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { PickGame(); if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) return; }
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             try
@@ -1052,12 +1058,12 @@ namespace Larp
                 window = IntPtr.Zero;
                 placed = false;
                 Busy(true);
-                status.Text = "Kestrel is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
+                status.Text = "Iniciando Kestrel. La primera compilación de shaders puede tardar varios minutos. Registro: " + logPath;
                 watch.Start();
             }
             catch (Exception e)
             {
-                Ended("Kestrel could not be started: " + e.Message);
+                Ended("No se pudo iniciar Kestrel: " + e.Message);
             }
         }
 
@@ -1106,7 +1112,7 @@ namespace Larp
                 game.WaitForExit(); // Drain both redirected streams before closing the log.
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
-                Ended("larp ended (code " + code + ")." + (code != 0 ? LastError() : "") + " Log: " + Path.GetFileName(logPath));
+                Ended("Kestrel terminó (código " + code + ")." + (code != 0 ? LastError() : "") + " Registro: " + Path.GetFileName(logPath));
                 return;
             }
             if (window == IntPtr.Zero)
@@ -1169,9 +1175,9 @@ namespace Larp
             rows.SetBounds(m, top, leftW, rowsH);
 
             Section folders = new Section("Carpetas y archivos");
-            cacheBox = MainForm.PathRow(folders, "Carpeta caché", pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", "Carpeta de cachés de Kestrel (shaders y pipelines compilados). Cancela para volver al valor por defecto."); });
-            dataBox = MainForm.PathRow(folders, "Carpeta datos", pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", "Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto."); });
-            streamlineBox = MainForm.PathRow(folders, "Streamline SDK", pad, 38 + 68, w, pathLabelW, PickStreamline);
+            cacheBox = MainForm.PathRow(folders, "Caché", pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", "Carpeta de cachés de Kestrel (shaders y pipelines compilados). Cancela para volver al valor por defecto."); });
+            dataBox = MainForm.PathRow(folders, "Datos", pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", "Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto."); });
+            streamlineBox = MainForm.PathRow(folders, "SDK de Streamline", pad, 38 + 68, w, pathLabelW, PickStreamline);
             bindingsBox = MainForm.PathRow(folders, "Controles (.ini)", pad, 38 + 102, w, pathLabelW, PickBindings);
             folders.SetBounds(m, rows.Bottom + gap, leftW, foldersH);
 
@@ -1193,8 +1199,8 @@ namespace Larp
             // Each closes this window and is done by the main one, whose status line says how it went.
             Controls.Add(Do(help, ref x, y, 168, "Precompilar shaders", delegate { main.Precompile(null); },
                 "Traduce shaders y compila los pipelines registrados en una ventana de consola con barra de progreso."));
-            Controls.Add(Do(help, ref x, y, 126, "Heap NVIDIA", main.ShaderHeap,
-                "GPU NVIDIA: amplía la caché de shaders del controlador a 2048 MiB (pide permisos de administrador una vez)."));
+            Controls.Add(Do(help, ref x, y, 126, "Memoria NVIDIA", main.ShaderHeap,
+                "Reserva 2048 MiB para shaders en el controlador NVIDIA. Windows pedirá permisos de administrador."));
             Controls.Add(Do(help, ref x, y, 118, "Perfil ligero", main.LowEnd,
                 "Ajuste rápido para equipos modestos: DLSS/FSR Rendimiento, texturas -1, 30 fps y sin generación de fotogramas."));
             Button close = Theme.Button("Cerrar", true);
@@ -1225,11 +1231,11 @@ namespace Larp
         {
             string larp = Settings.LarpExe();
             string root = larp != null ? Settings.Root(larp) : Path.GetDirectoryName(Application.ExecutablePath);
-            cacheBox.Text = Settings.Folder(store, "cache_dir", "(default: " + Path.Combine(root, "cache") + ")");
-            dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
-            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
+            cacheBox.Text = Settings.Folder(store, "cache_dir", "(por defecto: " + Path.Combine(root, "cache") + ")");
+            dataBox.Text = Settings.Folder(store, "data_dir", "(por defecto: " + Path.Combine(root, "data") + ")");
+            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(carpeta streamline junto al ejecutable de Kestrel)");
             string bindings = Settings.SelectedPath(store, "bindings");
-            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(default controls)";
+            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(controles predeterminados)";
         }
 
         // Cancel: back to the default.
@@ -1270,7 +1276,7 @@ namespace Larp
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "The folder of NVIDIA's Streamline SDK (its bin\\x64 holds sl.interposer.dll), for DLSS frame generation through Streamline. Cancel for larp's default: a streamline folder beside larp.exe.";
+                d.Description = "Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL. Si cancelas, se usará la carpeta streamline junto al ejecutable de Kestrel.";
                 d.ShowNewFolderButton = false;
                 string found = "";
                 if (d.ShowDialog(this) == DialogResult.OK)
@@ -1278,7 +1284,7 @@ namespace Larp
                     found = InterposerFolder(d.SelectedPath, 3);
                     if (found == null)
                     {
-                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, "No se encontró sl.interposer.dll en esa carpeta ni en sus subcarpetas.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                 }
@@ -1293,8 +1299,8 @@ namespace Larp
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = "larp's mouse and keyboard bindings (controls.ini). Cancel to use the default controls.";
-                d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
+                d.Title = "Selecciona el archivo de controles de teclado y ratón (controls.ini). Si cancelas, se usarán los controles predeterminados.";
+                d.Filter = "Archivos de controles (*.ini)|*.ini|Todos los archivos (*.*)|*.*";
                 Settings.SelectPath(store, "bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
                 store.Save();
                 ShowPaths();
@@ -1328,7 +1334,7 @@ namespace Larp
             {
                 if (!first)
                 {
-                    MessageBox.Show("Kestrel Launcher is running already.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("Kestrel Launcher ya está abierto.", "Kestrel Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm());

@@ -680,7 +680,7 @@ namespace Larp
         string TagOf(int i)
         {
             string tag = row.Tags != null ? row.Tags[i] : null;
-            return row.Values[i] != row.Otherwise ? tag : tag == null ? "default" : tag + ", default";
+            return row.Values[i] != row.Otherwise ? tag : tag == null ? "predeterminado" : tag + ", predeterminado";
         }
 
         protected override void OnMeasureItem(MeasureItemEventArgs e) { e.ItemHeight = Theme.S(e.Index >= 0 && Note(e.Index) != null ? 46 : 32); }
