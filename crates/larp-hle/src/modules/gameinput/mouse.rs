@@ -3044,15 +3044,22 @@ enum MapPhase {
 struct MapShortcut {
     prev_down: bool,
     phase: MapPhase,
+    /// When `M` started the open under way.
+    started: Option<Instant>,
+    /// The last open that reached the map: how long it took, and how many `A` presses.
+    opened: Option<(std::time::Duration, u8)>,
 }
 
 impl MapShortcut {
     const MENU_PULSE_MS: u64 = 120;
-    const PAUSE_SETTLE_MS: u64 = 380;
+    /// After the pause menu shows. Test #15 needed 380 ms with retries as
+    /// the safety net; a press the menu drops is pressed again 180 ms later,
+    /// up to 4 times (still ~1.3 s of tries in all, as before).
+    const PAUSE_SETTLE_MS: u64 = 240;
     const FALLBACK_WAIT_MS: u64 = 460;
-    const RETRY_WAIT_MS: u64 = 260;
+    const RETRY_WAIT_MS: u64 = 180;
     const CONFIRM_PULSE_MS: u64 = 140;
-    const MAX_ATTEMPTS: u8 = 3;
+    const MAX_ATTEMPTS: u8 = 4;
 
     fn step(
         &mut self,
@@ -3065,12 +3072,24 @@ impl MapShortcut {
         let rising = down && !self.prev_down;
         self.prev_down = down;
         if map_open || cancel_pressed {
+            let attempts = match self.phase {
+                MapPhase::WaitMenu { attempts, .. } | MapPhase::ConfirmMap { attempts, .. } => attempts,
+                _ => 0,
+            };
+            if let Some(t) = self.started.take()
+                && map_open
+                && attempts > 0
+            {
+                self.opened = Some((now.saturating_duration_since(t), attempts));
+            }
             self.phase = MapPhase::Idle;
             return None;
         }
         match self.phase {
             MapPhase::Idle => {
+                self.started = None;
                 if rising && !pause_open {
+                    self.started = Some(now);
                     self.phase = MapPhase::OpenMenu(now);
                     return Some(MENU);
                 }
@@ -3130,7 +3149,8 @@ impl MapShortcut {
     }
 }
 
-static MAP_SHORTCUT: Mutex<MapShortcut> = Mutex::new(MapShortcut { prev_down: false, phase: MapPhase::Idle });
+static MAP_SHORTCUT: Mutex<MapShortcut> =
+    Mutex::new(MapShortcut { prev_down: false, phase: MapPhase::Idle, started: None, opened: None });
 
 /// Holds a short button pulse for mouse-wheel notches while the vehicle radio wheel is open,
 /// so every scroll step registers cleanly even at 20-30 native FPS.
@@ -3226,10 +3246,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let pause_open = crate::vehicle::is_pause_menu_open();
     let map_key_down = any_bound_vk_held(keys, mb, &cfg.map_vks);
     let cancel_map = key_held(keys, 0x1B) || key_held(keys, 0x08);
-    let map_override = MAP_SHORTCUT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .step(map_key_down, cancel_map, map_open, pause_open, now);
+    let (map_override, map_opened) = {
+        let mut shortcut = MAP_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner());
+        let bits = shortcut.step(map_key_down, cancel_map, map_open, pause_open, now);
+        (bits, shortcut.opened.take())
+    };
+    if let Some((took, presses)) = map_opened {
+        tracing::info!(ms = took.as_millis() as u64, presses, "mouse and keyboard: M opened the map");
+    }
     if let Some(override_bits) = map_override {
         buttons &= !MENU;
         buttons |= override_bits;
@@ -4557,18 +4581,43 @@ mod tests {
         // Rising edge of M in gameplay sends MENU.
         assert_eq!(s.step(true, false, false, false, at(10)), Some(MENU));
         assert_eq!(s.step(true, false, false, false, at(50)), Some(MENU));
-        // Pause menu opens -> releases MENU and waits PAUSE_SETTLE_MS (380 ms).
+        // Pause menu opens -> releases MENU and waits PAUSE_SETTLE_MS (240 ms).
         assert_eq!(s.step(false, false, false, true, at(80)), Some(0));
-        assert_eq!(s.step(false, false, false, true, at(350)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(310)), Some(0));
         // After settle -> sends A to enter map directly.
-        assert_eq!(s.step(false, false, false, true, at(470)), Some(A));
-        // If pause menu took longer and map is not open yet, retries A cleanly.
-        assert_eq!(s.step(false, false, false, true, at(620)), Some(0));
-        assert_eq!(s.step(false, false, false, true, at(890)), Some(A));
-        // Once map is active, disarms cleanly.
-        assert_eq!(s.step(false, false, true, true, at(920)), None);
+        assert_eq!(s.step(false, false, false, true, at(330)), Some(A));
+        // If the menu dropped that press and the map is not open yet, A again 180 ms later.
+        assert_eq!(s.step(false, false, false, true, at(480)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(650)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(670)), Some(A));
+        assert_eq!(s.opened, None);
+        // Once map is active, disarms cleanly and records how it went.
+        assert_eq!(s.step(false, false, true, true, at(700)), None);
+        assert_eq!(s.opened, Some((std::time::Duration::from_millis(690), 2)));
         // Pressing M while already on the map leaves normal MENU to close it.
         assert_eq!(s.step(true, false, true, true, at(1100)), None);
+    }
+
+    #[test]
+    fn direct_map_shortcut_gives_up_after_four_presses_on_the_same_time_budget() {
+        let mut s = MapShortcut::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(s.step(true, false, false, false, t0), Some(MENU));
+        assert_eq!(s.step(false, false, false, true, at(20)), Some(0));
+        // Presses at 260, then every 140 + 180 ms while the pause menu stays up.
+        let mut presses = Vec::new();
+        let mut ms = 20;
+        while ms <= 2_000 {
+            if s.step(false, false, false, true, at(ms)) == Some(A) && !matches!(s.phase, MapPhase::ConfirmMap { start, .. } if start < at(ms)) {
+                presses.push(ms);
+            }
+            ms += 10;
+        }
+        assert_eq!(presses, [260, 580, 900, 1220]);
+        // The last try ends ~1.36 s after the menu showed (1.32 s before), then lets go.
+        assert_eq!(s.phase, MapPhase::Idle);
+        assert_eq!(s.opened, None);
     }
 
     #[test]
