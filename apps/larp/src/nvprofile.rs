@@ -391,7 +391,8 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `{} nv-profile --remove` takes it away.",
+        own_name()
     );
     Ok(())
 }

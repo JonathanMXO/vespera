@@ -278,7 +278,10 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                #[cfg(windows)]
+                advisor::check(heap, &own);
+                #[cfg(not(windows))]
+                advisor::check(heap, "");
                 mods::load_all(host);
             }
             run::run(

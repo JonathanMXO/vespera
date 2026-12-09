@@ -7,8 +7,14 @@
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
+/// The fix line, naming the runtime's own executable: the driver profile
+/// matches executables by name, so a renamed runtime needs its own entry.
+pub fn heap_fix_line(exe: &str) -> String {
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&exe])
+}
+
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, exe: &str) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -17,7 +23,7 @@ pub fn check(heap: Option<Option<u32>>) {
     if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", heap_fix_line(exe));
         }
     }
 
@@ -28,7 +34,7 @@ pub fn check(heap: Option<Option<u32>>) {
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _exe: &str) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -110,7 +116,16 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{heap_fix_line, parse_smbios_ram_below_rated};
+
+    #[test]
+    fn heap_fix_names_the_running_executable() {
+        // A renamed runtime is a new name to the driver's profiles: the line
+        // must point at it, in every language.
+        let line = heap_fix_line("vespera.exe");
+        assert!(line.contains("vespera.exe nv-profile --mb 2048"), "{line}");
+        assert!(!line.contains("larp.exe"), "{line}");
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
