@@ -4,6 +4,7 @@
 param(
     [string]$RuntimePath,
     [string]$LauncherPath,
+    [string]$ShaderReplacePath,
     [switch]$DryRun
 )
 
@@ -45,13 +46,40 @@ $profiles = @(
     '5-Play-SeriesS-Gamepad-PS.bat', '5-Play-SeriesX-Gamepad-PS.bat'
 )
 foreach ($profile in $profiles) { $files.Add($profile, (Join-Path $repo "docs\launchers\$profile")) }
+# The replacement shaders the runtime needs for RT (it stops at startup
+# without them), compiled by apps/larp/build.rs from this tree's own sources
+# into target\shader-replace. Each entry is named from a source under
+# shaders\replace, never from what the output folder happens to hold:
+# <name>.<stage>.hlsl gives <name>.<stage>.dxil, and a .views or .interface
+# file beside a source is copied as it is.
+if (!$ShaderReplacePath) { $ShaderReplacePath = Join-Path $repo 'target\shader-replace' }
+$compiled = @{}
+foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'shaders\replace') -File) {
+    $leaf = switch ($source.Extension) {
+        '.hlsl' { [IO.Path]::ChangeExtension($source.Name, '.dxil') }
+        { $_ -in '.views', '.interface' } { $source.Name }
+        default { $null }
+    }
+    if (!$leaf) { continue }
+    $entry = "bin/shader-replace/$leaf"
+    $files.Add($entry, (Join-Path $ShaderReplacePath $leaf))
+    $compiled[$entry] = $source
+}
 $emptyDirs = @('cache/', 'data/', 'logs/', 'screenshots/')
 $manifest = @($files.Keys) + $emptyDirs
 foreach ($entry in @($files.Keys)) {
     $path = $files[$entry]
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-        if ($DryRun -and $entry -in 'bin/vespera.exe', 'vespera-launcher.exe') { continue }
+        if ($DryRun -and ($entry -in 'bin/vespera.exe', 'vespera-launcher.exe' -or $compiled.ContainsKey($entry))) { continue }
+        if ($compiled.ContainsKey($entry)) { throw "Missing compiled shader $entry ($path): run cargo build --release -p larp" }
         throw "Missing release input for $entry ($path)"
+    }
+    if ($compiled.ContainsKey($entry)) {
+        # A compiled file is no older than its source; a copied one is its source.
+        $source = $compiled[$entry]
+        $stale = if ($source.Extension -eq '.hlsl') { [IO.File]::GetLastWriteTimeUtc($path) -lt $source.LastWriteTimeUtc }
+            else { (Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash }
+        if ($stale) { throw "Compiled shader behind its source: $entry ($path): run cargo build --release -p larp" }
     }
     $file = Get-Item -LiteralPath $path -Force
     if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked input: $path" }
