@@ -22,7 +22,7 @@ Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED
 ## First run
 
 1. Extract the **whole** ZIP into a folder you can write to. Open **`vespera-launcher.exe`** and select your GAME TITLE executable. The runtime is `bin/vespera.exe`.
-2. To keep RT shadows and reflections, put the compiled shader replacements from **this same revision** in `bin/shader-replace/`. A project build produces them in `target/shader-replace/`. The binary ZIP excludes them. Without a valid folder the runtime stops at startup. For an explicit test with the translated shaders, set `LARP_SHADER_REPLACE=0` in the launcher's **Further switches**; this mode loses RT effects.
+2. The ZIP includes `bin/shader-replace/`: the replacement shaders that keep RT shadows and reflections, compiled from this revision's own sources in `shaders/replace/`. Keep the folder next to `vespera.exe`; without it the runtime stops at startup. When building from source, `cargo build` writes them to `target/shader-replace/`. For an explicit test with the translated shaders, set `LARP_SHADER_REPLACE=0` in the launcher's **Further switches**; this mode loses RT effects.
 3. Pick the console profile and the controls. A **6 GB VRAM (Series S 1080p)** profile is available. Press **Play**. The launcher can close once the game starts. When the initial pipeline compile finishes, Vespera advances past the start screen automatically. To do it yourself with **Enter**, set `LARP_AUTO_START=0`.
 4. The package keeps cache, data, logs and screenshots in `cache/`, `data/`, `logs/` and `screenshots/`. You can choose another folder for cache and data in the launcher. To use a batch profile, first run `1-Select-Game-Folder.bat`, then the `Play` file for Series S/X and your device. Optional libraries come from their vendors. [Components and downloads](CREDITS.md)
 
@@ -43,6 +43,16 @@ Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED
 The editable profile is `controls.ini` in the ZIP root. In the source tree it is `docs/vespera/controls.ini`.
 
 > The launcher and in-game Vespera labels are currently in Spanish; the runtime UI (`F9`/`F10`) supports 11 languages through `--lang` / `LARP_LANGUAGE`.
+
+## Requirements and memory
+
+Windows 10/11 x64, a DirectX 12 GPU with 6 GB VRAM or more, and **16 GB RAM**. The Series S profile gives the game the console's 7.6 GB of title memory, and it fills it as the world streams in: the process reaching **7–8 GB of RAM** after a while of play is expected, not a leak. On a 16 GB PC close browsers and other heavy apps, and let Windows manage the page file (or give it at least 16–20 GB).
+
+## Community and bug reports
+
+- **Bugs:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). Run `bin\vespera.exe zip-logs` and attach the `logs\larp-logs-*.zip` it writes (your Windows user name is stripped), with your GPU, driver, CPU, RAM and profile (`series-s` / `series-x`).
+- **News and help:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx)
+- The LarpCity links in the historical section below belong to the upstream project; please do not send Vespera reports there.
 
 ## Building from source
 
