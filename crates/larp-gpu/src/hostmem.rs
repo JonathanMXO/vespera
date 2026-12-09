@@ -405,10 +405,17 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): past the target, the card's spare heap
+/// of placed buffers goes back once it has stayed empty
+/// (`crate::heaps::trim_card_spare`); and the account's line every
+/// [`EVERY`], and at once when the card's use first passes its budget. The
+/// line is `info`: past the budget, what holds the heaps' free space is
+/// what a release build has to tell (Test #16).
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    crate::heaps::trim_card_spare(crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -458,14 +465,19 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let [buffer_heaps, buffer_heaps_empty, buffer_heaps_free] = crate::heaps::card_heaps();
+    tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}, in {} heaps of placed buffers {}, {} of those heaps empty); in the PC's memory {}: \
+         {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
         mb(a.streamed_free),
+        buffer_heaps,
+        mb(buffer_heaps_free),
+        buffer_heaps_empty,
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),
