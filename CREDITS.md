@@ -16,5 +16,21 @@ Kestrel se construye sobre el trabajo previo de la comunidad de código abierto:
 6. **[OceanDrive](https://oceanport.site/)** / **VIctory-xmem** (`GPL-3.0-or-later`) y **GIMZZY** (`v3.0.0`, `GPL-3.0-or-later`): referencias técnicas de gestión de presión de VRAM y compactación de bloques.
 7. **[XCL](https://github.com/ivall/xcl)** (`ivall` y colaboradores, `GPL-2.0-only`): referencia de comportamiento del runtime.
 
-## Componentes de terceros
-- **D3D12 Memory Allocator (AMD, MIT)**, **NVIDIA Image Scaling (MIT)**, **AMD FidelityFX CAS (MIT)**, **SDL3**, **Direct3D 12 Agility SDK**, y librerías opcionales de escalado/generación de cuadros (**NVIDIA DLSS**, **NVIDIA Streamline**, **AMD FidelityFX SDK**) obtenidas desde sus distribuciones oficiales.
+## Arte del launcher
+
+El fondo costero Vice Noir de `launcher/backdrop.jpg` es una ilustración original del launcher de Kestrel. Se integra como recurso al compilar `kestrel-launcher.exe`. No contiene archivos, capturas ni arte propietario de GAME TITLE.
+
+## Componentes integrados
+
+Los avisos de D3D12 Memory Allocator (AMD, MIT) y NVIDIA Image Scaling (NVIDIA, MIT) acompañan al paquete en `notices/`. También se reconoce AMD FidelityFX CAS (MIT). Los avisos de copyright y licencias de cada componente se conservan con sus fuentes.
+
+## Bibliotecas de ejecución
+
+Estas bibliotecas se descargan por separado desde la distribución oficial del proveedor y se usan bajo sus respectivas licencias. El ZIP portable no incluye sus DLL.
+
+| Componente | Uso y ubicación en el paquete |
+|---|---|
+| SDL3 | Mandos compatibles mediante SDL. Coloca `SDL3.dll` junto a `bin/kestrel.exe` o indica su carpeta con `LARP_SDL_PATH`. [SDL](https://github.com/libsdl-org/SDL/releases) |
+| Microsoft Direct3D 12 Agility SDK | Runtime D3D12 opcional en `bin/D3D12/`. Si está ausente se usa el runtime de Windows. [Microsoft DirectX](https://devblogs.microsoft.com/directx/directx12agility/) |
+| NVIDIA DLSS y Streamline | Escalado, reconstrucción o generación de cuadros según el hardware y el modo elegido. Las carpetas del paquete son `bin/dlss/` y `bin/streamline/`. [DLSS](https://github.com/NVIDIA/DLSS) · [Streamline](https://github.com/NVIDIA/Streamline) |
+| AMD FidelityFX SDK / FSR | Escalado y generación de cuadros mediante el backend FSR en `bin/fsr/`. [AMD GPUOpen](https://gpuopen.com/fidelityfx-sdk/) |
