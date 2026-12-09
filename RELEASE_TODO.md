@@ -1,7 +1,7 @@
 ﻿# Pendientes para Release / Lanzamiento Público
 
 ## Portabilidad y Rutas (CRÍTICO)
-- [ ] **No hardcodear unidad `D:\` ni rutas locales de compilación/caché.** Usar `D:\GAME_TITLE_DEV` es **exclusivamente** la configuración de trabajo de esta PC por espacio disponible en SSD.
+- [x] Los scripts de lanzamiento y empaquetado resuelven las rutas a partir de su propia ubicación o de parámetros de entrada.
 - [ ] En el release / scripts de lanzamiento y compilación:
   - Detectar automáticamente rutas relativas al ejecutable (`$PSScriptRoot`) o permitir elegir la carpeta de caché/datos al usuario (`configure.cmd` / variables de entorno).
   - Documentar requisitos de disco y ofrecer opción voluntaria para mover la caché a otra unidad si el usuario lo desea.
@@ -11,7 +11,7 @@
   - Nombre de paquete/binario, título de ventana y menú `F10`.
   - Documentación (`README.md`, `CREDITS.md` / `LICENSE`).
   - Mantener compatibilidad opcional o migración limpia de `settings.ini`, `controls.ini`, `saves\` y `storage\`.
-- [ ] **Créditos y licencia (`GPL-3.0-or-later`):**
+- [x] **Créditos y licencia (`GPL-3.0-or-later`):**
   - Mantener `LICENSE` (GPL-3.0-or-later) íntegro.
   - Acreditar explícitamente en `README.md` y `CREDITS.md` a:
     - **VIctory** (Marvisak y colaboradores) — base original del runtime.
@@ -28,3 +28,18 @@
 - [ ] Validar sincronización de audio estable sin desfases.
 - [ ] **Launcher nativo ligero "Fire & Exit" (solo fase de release):** evaluar un pequeño lanzador nativo (sin Electron/WebView2, render por software) para elegir carpeta de GAME TITLE, unidad de caché portable, perfil Series S/X, chequeo automático de GPU dedicada + `nv-profile`, y **cerrarse al lanzar `kestrel.exe`** (0 MB RAM / 0 MB VRAM durante juego).
 - [ ] Generar build `--release` limpia, checksums SHA-256 y paquete portable sin datos ni archivos de GAME TITLE.
+
+## Empaquetado de Windows x64
+
+Desde el árbol fuente, con Windows PowerShell 5.1:
+
+```powershell
+.\scripts\package-release.ps1 -DryRun
+.\scripts\build-launcher.ps1
+.\scripts\package-release.ps1
+```
+
+El empaquetador toma el ejecutable compilado de Cargo en `target/release/` (o en el directorio de `CARGO_TARGET_DIR`) y el launcher en `target/launcher/`. Con `-RuntimePath` y `-LauncherPath` puedes seleccionar los binarios de la revisión de release. El runtime se publica como `bin/kestrel.exe`. El modo `-DryRun` verifica el manifiesto incluso si todavía faltan los binarios y no genera archivos. La ejecución ordinaria escribe el ZIP y su `SHA256SUMS.txt` en `target/release-pkg/`.
+
+- [ ] Antes de publicar, asociar los binarios con la revisión exacta y ofrecer su código fuente correspondiente, incluidas las instrucciones de compilación. Conservar los avisos de terceros.
+- [ ] Probar el ZIP extraído en una instalación limpia de Windows, con la copia de GAME TITLE aportada por el usuario.
