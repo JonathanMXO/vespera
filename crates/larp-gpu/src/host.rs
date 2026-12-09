@@ -1581,6 +1581,18 @@ fn named_again(handles: &[u64]) -> u64 {
     handles.iter().filter(|&&h| !once.insert(h)).count() as u64
 }
 
+/// Leaves out of `handles` those named again after their first time, the
+/// rest in their order; the number left out.
+fn once_each(handles: &mut Vec<u64>) -> u64 {
+    if handles.len() < 2 {
+        return 0;
+    }
+    let before = handles.len();
+    let mut once = std::collections::HashSet::with_capacity(before);
+    handles.retain(|&h| once.insert(h));
+    (before - handles.len()) as u64
+}
+
 /// Adds the time from its making to its drop to part `.0` of [`PREP_US`]
 /// (a part inside another phase, on every return of a function).
 struct PrepLap(usize, std::time::Instant);
@@ -1709,8 +1721,20 @@ mod prep_parts_tests {
         COPY_CLASSES, CopyClass, PREP_COPY_CALLS, PREP_COPY_QUEUE, PREP_MIPS, PREP_OPEN_USES, PREP_PARTS,
         PREP_READBACK, PREP_SIGNAL, PREP_TAKE, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
         PREP_DRAIN_SLOTS, PREP_DRAIN_UPLOADS, PREP_DUE, PREP_LINGER, PREP_MIP_COPIES, PREP_MIP_MADE, PREP_MIP_SENT,
-        named_again, prep_parts_line, tex,
+        named_again, once_each, prep_parts_line, tex,
     };
+
+    #[test]
+    fn a_handle_named_again_is_left_out_and_the_rest_keep_their_order() {
+        let mut none: Vec<u64> = Vec::new();
+        assert_eq!(once_each(&mut none), 0);
+        let mut one = vec![7];
+        assert_eq!(once_each(&mut one), 0);
+        assert_eq!(one, [7]);
+        let mut all = vec![9, 7, 8, 7, 7, 9, 5];
+        assert_eq!(once_each(&mut all), 3);
+        assert_eq!(all, [9, 7, 8, 5]);
+    }
 
     #[test]
     fn a_handle_named_again_is_counted_past_its_first_time() {
@@ -8156,12 +8180,22 @@ impl Host {
         drop(uploads);
         let _slots = PrepLap::start(PREP_DRAIN_SLOTS);
         tex_count(tex::DRAIN_SLOTS, (drained.mirrors.len() + drained.remakes.len()) as u64);
-        tex_count(tex::DRAIN_REPEATS, named_again(&drained.mirrors) + named_again(&drained.remakes));
-        for handle in drained.mirrors {
+        let (mut mirrors, mut remakes) = (drained.mirrors, drained.remakes);
+        // A slot named again in the same drain is made from the same record
+        // and holds as at its first making, nothing between them changing
+        // either: made once (`LARP_DRAIN_ONCE`). A slot both mirrored and made
+        // again is still both.
+        let repeats = if crate::perf_flags::opt_drain_once() {
+            once_each(&mut mirrors) + once_each(&mut remakes)
+        } else {
+            named_again(&mirrors) + named_again(&remakes)
+        };
+        tex_count(tex::DRAIN_REPEATS, repeats);
+        for handle in mirrors {
             crate::descriptor::mirror_now(handle);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
+        for handle in remakes {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }

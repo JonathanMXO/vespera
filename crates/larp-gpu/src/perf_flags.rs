@@ -76,6 +76,16 @@ pub(crate) fn opt_move_copies_cap() -> bool {
     env_bool(&ON, "LARP_MOVE_COPIES_CAP", "moves out of nearly empty heaps bounded by their texture copies")
 }
 
+/// A slot the texture events' drain is given more than once to mirror, or
+/// more than once to make again, is made once (`Host::texture_drain`).
+/// `LARP_DRAIN_ONCE=0` makes it every time it is named as before, for A/B.
+/// To be removed once Test #13's A/B confirms the default.
+#[inline]
+pub(crate) fn opt_drain_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_DRAIN_ONCE", "texture events' drain makes a slot named again once")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
