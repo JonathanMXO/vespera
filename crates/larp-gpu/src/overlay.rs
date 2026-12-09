@@ -249,7 +249,7 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Shows the Kestrel startup-ready banner over the title's blank initial
+/// Shows the Vespera startup-ready banner over the title's blank initial
 /// screen (IIS) as soon as pipeline compilation finishes and input unlocks.
 pub fn show_startup_ready() {
     let title = larp_core::i18n::text("overlay.ready_title").to_owned();
@@ -1239,7 +1239,7 @@ mod tests {
 
     #[test]
     fn screenshot_notice_is_visible_only_on_display_frames() {
-        super::screenshot_saved("kestrel-test.png");
+        super::screenshot_saved("vespera-test.png");
         assert!(!super::visible_on(super::Place::Screenshot, true));
         assert!(super::visible_on(super::Place::Screenshot, false));
         super::take_away(super::Place::Screenshot);

@@ -227,7 +227,7 @@ namespace Larp
 
     enum ButtonKind { Primary, Secondary, Ghost }
 
-    // Kestrel Vice Noir palette: pure obsidian black with Vice magenta-pink and electric purple accents.
+    // Vespera Vice Noir palette: pure obsidian black with Vice magenta-pink and electric purple accents.
     static class Theme
     {
         public static readonly Color Back = Color.FromArgb(9, 8, 12);            // deep obsidian black
@@ -303,16 +303,8 @@ namespace Larp
                         return backdrop;
                     }
                 }
-                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("kestrel.backdrop.jpg"))
-                {
-                    if (s != null)
-                    {
-                        MemoryStream ms = new MemoryStream();
-                        s.CopyTo(ms);
-                        ms.Position = 0;
-                        backdrop = Image.FromStream(ms);
-                    }
-                }
+                MemoryStream ms = Resource("vespera.backdrop.jpg");
+                if (ms != null) backdrop = Image.FromStream(ms);
             }
             catch (Exception) { backdrop = null; }
             return backdrop;
@@ -427,61 +419,46 @@ namespace Larp
             g.SmoothingMode = was;
         }
 
-        static PointF At(Rectangle r, double u, double v)
+        // A resource built into the program by scripts\build-launcher.ps1, copied out (null if it is missing).
+        static MemoryStream Resource(string name)
         {
-            return new PointF(r.X + (float)(r.Width * u), r.Y + (float)(r.Height * v));
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            {
+                if (s == null) return null;
+                MemoryStream ms = new MemoryStream();
+                s.CopyTo(ms);
+                ms.Position = 0;
+                return ms;
+            }
         }
 
-        // Kestrel emblem: sleek geometric falcon-wing / K mark on a Vice neon pink-to-purple tile.
+        static Image logo;
+        static bool logoLoaded;
+
+        // The Vespera mark (assets\vespera-logo.png), drawn into `r`; nothing when it is missing.
         public static void Logo(Graphics g, Rectangle r)
         {
-            SmoothingMode was = g.SmoothingMode;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle tile = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
-            int rad = Math.Max(3, r.Width * 11 / 40);
-            using (GraphicsPath p = Round(tile, rad))
-            using (LinearGradientBrush b = new LinearGradientBrush(r, Accent, AccentPurple, 45f))
+            if (!logoLoaded)
             {
-                g.FillPath(b, p);
-                using (Pen rim = new Pen(Color.FromArgb(95, 255, 255, 255), 1f))
-                    g.DrawPath(rim, p);
+                logoLoaded = true;
+                try { MemoryStream ms = Resource("vespera.logo.png"); if (ms != null) logo = Image.FromStream(ms); }
+                catch (Exception) { logo = null; }
             }
-            // Stylized Kestrel wing / K silhouette in crisp white.
-            using (GraphicsPath wing = new GraphicsPath())
-            using (SolidBrush ink = new SolidBrush(OnAccent))
-            {
-                wing.AddPolygon(new PointF[] {
-                    At(r, 0.24, 0.20), At(r, 0.38, 0.20), At(r, 0.38, 0.45),
-                    At(r, 0.67, 0.20), At(r, 0.82, 0.20), At(r, 0.50, 0.50),
-                    At(r, 0.80, 0.80), At(r, 0.62, 0.80), At(r, 0.38, 0.56),
-                    At(r, 0.38, 0.80), At(r, 0.24, 0.80)
-                });
-                g.FillPath(ink, wing);
-            }
-            // Subtle neon highlight slash along the upper wing edge.
-            using (Pen flash = new Pen(Color.FromArgb(180, 255, 205, 236), Math.Max(1.2f, r.Width * 0.045f)))
-            {
-                flash.StartCap = LineCap.Round; flash.EndCap = LineCap.Round;
-                g.DrawLine(flash, At(r, 0.48, 0.36), At(r, 0.72, 0.21));
-            }
-            g.SmoothingMode = was;
+            if (logo == null) return;
+            InterpolationMode was = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(logo, r);
+            g.InterpolationMode = was;
         }
 
         static Icon appIcon;
 
-        // The mark as the windows' icon (null if it cannot be made).
+        // The windows' icon, every size of assets\vespera.ico (null if it cannot be read).
         public static Icon AppIcon()
         {
             if (appIcon != null) return appIcon;
-            try
-            {
-                using (Bitmap b = new Bitmap(32, 32))
-                {
-                    using (Graphics g = Graphics.FromImage(b)) Logo(g, new Rectangle(0, 0, 32, 32));
-                    appIcon = Icon.FromHandle(b.GetHicon());
-                }
-            }
-            catch (Exception) { }
+            try { MemoryStream ms = Resource("vespera.icon.ico"); if (ms != null) appIcon = new Icon(ms); }
+            catch (Exception) { appIcon = null; }
             return appIcon;
         }
 
@@ -1070,7 +1047,7 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
-            Set("Ajustes de Kestrel", "Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.");
+            Set("Ajustes de Vespera", "Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.");
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.

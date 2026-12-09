@@ -10,30 +10,30 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $repo 'target\release-pkg'
-$name = 'Kestrel-windows-x64.zip'
+$name = 'Vespera-windows-x64.zip'
 if (!$RuntimePath) {
     $target = if ($env:CARGO_TARGET_DIR) {
         [IO.Path]::Combine($repo, $env:CARGO_TARGET_DIR)
     } else { Join-Path $repo 'target' }
-    $RuntimePath = Join-Path $target 'release\kestrel.exe'
+    $RuntimePath = Join-Path $target 'release\vespera.exe'
     if (![IO.File]::Exists($RuntimePath)) { $RuntimePath = Join-Path $target 'release\larp.exe' }
 }
-if (!$LauncherPath) { $LauncherPath = Join-Path $repo 'target\launcher\kestrel-launcher.exe' }
-if ((Split-Path -Leaf $RuntimePath) -notin 'larp.exe', 'kestrel.exe' -or
-    (Split-Path -Leaf $LauncherPath) -ne 'kestrel-launcher.exe') {
-    throw 'Expected a compiled larp.exe or kestrel.exe and kestrel-launcher.exe.'
+if (!$LauncherPath) { $LauncherPath = Join-Path $repo 'target\launcher\vespera-launcher.exe' }
+if ((Split-Path -Leaf $RuntimePath) -notin 'larp.exe', 'vespera.exe' -or
+    (Split-Path -Leaf $LauncherPath) -ne 'vespera-launcher.exe') {
+    throw 'Expected a compiled larp.exe or vespera.exe and vespera-launcher.exe.'
 }
 
 # Each key is the complete ZIP entry. No staging directory, glob or recursive copy.
 $files = [ordered]@{
-    'bin/kestrel.exe' = $RuntimePath
-    'kestrel-launcher.exe' = $LauncherPath
+    'bin/vespera.exe' = $RuntimePath
+    'vespera-launcher.exe' = $LauncherPath
     'README.md' = Join-Path $repo 'README.md'
     'README.es.md' = Join-Path $repo 'README.es.md'
     'CREDITS.md' = Join-Path $repo 'CREDITS.md'
     'CREDITS_LARP_DILIH.md' = Join-Path $repo 'CREDITS_LARP_DILIH.md'
     'LICENSE' = Join-Path $repo 'LICENSE'
-    'controls.ini' = Join-Path $repo 'docs\kestrel\controls.ini'
+    'controls.ini' = Join-Path $repo 'docs\vespera\controls.ini'
     'notices/D3D12MA-LICENSE.txt' = Join-Path $repo 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'notices/D3D12MA-NOTICES.txt' = Join-Path $repo 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'notices/NIS-LICENSE.txt' = Join-Path $repo 'crates\larp-gpu\src\nis\LICENSE.txt'
@@ -50,7 +50,7 @@ $manifest = @($files.Keys) + $emptyDirs
 foreach ($entry in @($files.Keys)) {
     $path = $files[$entry]
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-        if ($DryRun -and $entry -in 'bin/kestrel.exe', 'kestrel-launcher.exe') { continue }
+        if ($DryRun -and $entry -in 'bin/vespera.exe', 'vespera-launcher.exe') { continue }
         throw "Missing release input for $entry ($path)"
     }
     $file = Get-Item -LiteralPath $path -Force
@@ -82,7 +82,7 @@ try {
             $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $item.Value, $item.Key, [IO.Compression.CompressionLevel]::Optimal)
         }
-        $stamp = [IO.File]::GetLastWriteTime($files['bin/kestrel.exe'])
+        $stamp = [IO.File]::GetLastWriteTime($files['bin/vespera.exe'])
         foreach ($dir in $emptyDirs) { $zip.CreateEntry($dir).LastWriteTime = $stamp }
     } finally { $zip.Dispose() }
 
