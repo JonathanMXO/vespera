@@ -1527,7 +1527,13 @@ const PREP_DRAIN_UPLOADS: usize = 15;
 const PREP_DRAIN_SLOTS: usize = 16;
 const PREP_DUE: usize = 17;
 const PREP_LINGER: usize = 18;
-const PREP_PARTS: usize = 19;
+/// Of [`PREP_MIP_COPIES`], Test #12 having 4.4-6.0 ms of it for 308-569
+/// texture copies (some 10 us a copy, past what a recorded copy costs): the
+/// host textures made there, as the first that needed them
+/// (`crate::texevents::Hosted::texture`); and the list closed and sent.
+const PREP_MIP_MADE: usize = 19;
+const PREP_MIP_SENT: usize = 20;
+const PREP_PARTS: usize = 21;
 
 /// Of [`PREP_TEXTURES`], since the last line, by the indices of [`tex`].
 static PREP_TEX: [std::sync::atomic::AtomicU64; tex::COUNTS] =
@@ -1546,13 +1552,45 @@ mod tex {
     /// The slots due again, and those nulled at the end of a linger.
     pub(super) const DUE: usize = 4;
     pub(super) const LINGERED: usize = 5;
-    pub(super) const COUNTS: usize = 6;
+    /// Of [`MIP_COPIES`]: those of uploads, of the levels a change keeps
+    /// from the texture shown before, and of moves out of nearly empty
+    /// heaps (`crate::mips` `evacuate`); the host textures made in the
+    /// copies' part ([`super::PREP_MIP_MADE`]); the barrier calls recorded.
+    pub(super) const MIP_UPLOAD_COPIES: usize = 6;
+    pub(super) const MIP_KEPT_COPIES: usize = 7;
+    pub(super) const MIP_MOVE_COPIES: usize = 8;
+    pub(super) const MIP_MADE: usize = 9;
+    pub(super) const MIP_BARRIERS: usize = 10;
+    /// Of [`DRAIN_SLOTS`]: those named again in the same drain.
+    pub(super) const DRAIN_REPEATS: usize = 11;
+    pub(super) const COUNTS: usize = 12;
 }
 
 fn tex_count(at: usize, n: u64) {
     if n != 0 {
         PREP_TEX[at].fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// The handles of `handles` named again after their first time.
+fn named_again(handles: &[u64]) -> u64 {
+    if handles.len() < 2 {
+        return 0;
+    }
+    let mut once = std::collections::HashSet::with_capacity(handles.len());
+    handles.iter().filter(|&&h| !once.insert(h)).count() as u64
+}
+
+/// Leaves out of `handles` those named again after their first time, the
+/// rest in their order; the number left out.
+fn once_each(handles: &mut Vec<u64>) -> u64 {
+    if handles.len() < 2 {
+        return 0;
+    }
+    let before = handles.len();
+    let mut once = std::collections::HashSet::with_capacity(before);
+    handles.retain(|&h| once.insert(h));
+    (before - handles.len()) as u64
 }
 
 /// Adds the time from its making to its drop to part `.0` of [`PREP_US`]
@@ -1627,8 +1665,11 @@ fn prep_parts_line(
          copies taken {:.1}, the copy queue's list recorded and sent {:.1} for {:.0} copies of the fed heap, {:.0} of \
          taken buffers, {:.0} of buffer objects and {:.0} of pieces in {:.0} copy calls, the readback objects' list \
          {:.1} and the copy queue's signal {:.1}), textures {:.1} (of it the mip handles' look and moves {:.1}, their \
-         copies recorded and sent {:.1} for {:.0} texture copies and {:.0} slots made again, the texture events' \
-         uploads {:.1} for {:.0} texture copies, the drain's slots {:.1} for {:.0}, the slots due again {:.1} for \
+         copies recorded and sent {:.1} for {:.0} texture copies and {:.0} slots made again (the copies {:.0} of \
+         uploads, {:.0} of levels changes keep, {:.0} of moves out of nearly empty heaps, in {:.0} barrier calls; of \
+         the time {:.1} making {:.0} host textures and {:.1} closing and sending the list), the texture events' \
+         uploads {:.1} for {:.0} texture copies, the drain's slots {:.1} for {:.0} ({:.0} of them named again in the \
+         same drain), the slots due again {:.1} for \
          {:.0}, the lingered slots made null {:.1} for {:.0}), the card's compare {:.1}; of these, waits for flights \
          in the air {:.1} (not in the preparing figure)",
         ms(PREP_WATCH),
@@ -1653,10 +1694,18 @@ fn prep_parts_line(
         ms(PREP_MIP_COPIES),
         t(tex::MIP_COPIES),
         t(tex::MIP_SLOTS),
+        t(tex::MIP_UPLOAD_COPIES),
+        t(tex::MIP_KEPT_COPIES),
+        t(tex::MIP_MOVE_COPIES),
+        t(tex::MIP_BARRIERS),
+        ms(PREP_MIP_MADE),
+        t(tex::MIP_MADE),
+        ms(PREP_MIP_SENT),
         ms(PREP_DRAIN_UPLOADS),
         t(tex::DRAIN_COPIES),
         ms(PREP_DRAIN_SLOTS),
         t(tex::DRAIN_SLOTS),
+        t(tex::DRAIN_REPEATS),
         ms(PREP_DUE),
         t(tex::DUE),
         ms(PREP_LINGER),
@@ -1671,8 +1720,29 @@ mod prep_parts_tests {
     use super::{
         COPY_CLASSES, CopyClass, PREP_COPY_CALLS, PREP_COPY_QUEUE, PREP_MIPS, PREP_OPEN_USES, PREP_PARTS,
         PREP_READBACK, PREP_SIGNAL, PREP_TAKE, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
-        PREP_DRAIN_SLOTS, PREP_DRAIN_UPLOADS, PREP_DUE, PREP_LINGER, PREP_MIP_COPIES, prep_parts_line, tex,
+        PREP_DRAIN_SLOTS, PREP_DRAIN_UPLOADS, PREP_DUE, PREP_LINGER, PREP_MIP_COPIES, PREP_MIP_MADE, PREP_MIP_SENT,
+        named_again, once_each, prep_parts_line, tex,
     };
+
+    #[test]
+    fn a_handle_named_again_is_left_out_and_the_rest_keep_their_order() {
+        let mut none: Vec<u64> = Vec::new();
+        assert_eq!(once_each(&mut none), 0);
+        let mut one = vec![7];
+        assert_eq!(once_each(&mut one), 0);
+        assert_eq!(one, [7]);
+        let mut all = vec![9, 7, 8, 7, 7, 9, 5];
+        assert_eq!(once_each(&mut all), 3);
+        assert_eq!(all, [9, 7, 8, 5]);
+    }
+
+    #[test]
+    fn a_handle_named_again_is_counted_past_its_first_time() {
+        assert_eq!(named_again(&[]), 0);
+        assert_eq!(named_again(&[7]), 0);
+        assert_eq!(named_again(&[7, 8, 9]), 0);
+        assert_eq!(named_again(&[7, 8, 7, 7, 9, 8]), 3);
+    }
 
     #[test]
     fn the_phases_are_given_in_ms_a_frame_and_nothing_with_no_frames() {
@@ -1729,6 +1799,8 @@ mod prep_parts_tests {
         us[PREP_DRAIN_SLOTS] = 8_000;
         us[PREP_DUE] = 4_000;
         us[PREP_LINGER] = 1_000;
+        us[PREP_MIP_MADE] = 7_000;
+        us[PREP_MIP_SENT] = 2_000;
         let mut texs = [0u64; tex::COUNTS];
         texs[tex::MIP_COPIES] = 3_400;
         texs[tex::MIP_SLOTS] = 120;
@@ -1736,13 +1808,21 @@ mod prep_parts_tests {
         texs[tex::DRAIN_SLOTS] = 900;
         texs[tex::DUE] = 40;
         texs[tex::LINGERED] = 10;
+        texs[tex::MIP_UPLOAD_COPIES] = 1_400;
+        texs[tex::MIP_KEPT_COPIES] = 800;
+        texs[tex::MIP_MOVE_COPIES] = 1_200;
+        texs[tex::MIP_BARRIERS] = 450;
+        texs[tex::MIP_MADE] = 250;
+        texs[tex::DRAIN_REPEATS] = 310;
         let line = prep_parts_line(us, [0, 0], [0; COPY_CLASSES + 1], texs, 10.0);
         assert!(
             line.contains(
                 "textures 5.2 (of it the mip handles' look and moves 0.9, their copies recorded and sent 1.2 for 340 \
-                 texture copies and 12 slots made again, the texture events' uploads 1.5 for 205 texture copies, the \
-                 drain's slots 0.8 for 90, the slots due again 0.4 for 4, the lingered slots made null 0.1 for 1), \
-                 the card's compare"
+                 texture copies and 12 slots made again (the copies 140 of uploads, 80 of levels changes keep, 120 of \
+                 moves out of nearly empty heaps, in 45 barrier calls; of the time 0.7 making 25 host textures and 0.2 \
+                 closing and sending the list), the texture events' uploads 1.5 for 205 texture copies, the drain's \
+                 slots 0.8 for 90 (31 of them named again in the same drain), the slots due again 0.4 for 4, the \
+                 lingered slots made null 0.1 for 1), the card's compare"
             ),
             "{line}"
         );
@@ -8100,11 +8180,22 @@ impl Host {
         drop(uploads);
         let _slots = PrepLap::start(PREP_DRAIN_SLOTS);
         tex_count(tex::DRAIN_SLOTS, (drained.mirrors.len() + drained.remakes.len()) as u64);
-        for handle in drained.mirrors {
+        let (mut mirrors, mut remakes) = (drained.mirrors, drained.remakes);
+        // A slot named again in the same drain is made from the same record
+        // and holds as at its first making, nothing between them changing
+        // either: made once (`LARP_DRAIN_ONCE`). A slot both mirrored and made
+        // again is still both.
+        let repeats = if crate::perf_flags::opt_drain_once() {
+            once_each(&mut mirrors) + once_each(&mut remakes)
+        } else {
+            named_again(&mirrors) + named_again(&remakes)
+        };
+        tex_count(tex::DRAIN_REPEATS, repeats);
+        for handle in mirrors {
             crate::descriptor::mirror_now(handle);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
+        for handle in remakes {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }
@@ -8147,6 +8238,11 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
+            // (Made here: timed and counted apart.)
+            let _making = (!hosted.asked()).then(|| {
+                tex_count(tex::MIP_MADE, 1);
+                PrepLap::start(PREP_MIP_MADE)
+            });
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -8179,9 +8275,11 @@ impl Host {
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
+                                tex_count(tex::MIP_BARRIERS, 1);
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             tex_count(tex::MIP_COPIES, copies.len() as u64);
+                            tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -8196,16 +8294,18 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Copy { from, into, subresources } => {
+                        Op::Copy { from, into, subresources, moved } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
+                                tex_count(tex::MIP_BARRIERS, 1);
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             tex_count(tex::MIP_COPIES, subresources.len() as u64);
+                            tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -8231,9 +8331,11 @@ impl Host {
                     move_to(&mut seen, i, rest, &mut barriers);
                 }
                 if !barriers.is_empty() {
+                    tex_count(tex::MIP_BARRIERS, 1);
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
+                let _sending = PrepLap::start(PREP_MIP_SENT);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);

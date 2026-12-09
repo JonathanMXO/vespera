@@ -580,8 +580,9 @@ pub(crate) enum Op {
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Levels a change keeps, from the texture the handle showed into the
-    /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    /// change's: (source subresource, destination subresource). moved:
+    /// every level, of a move out of a nearly empty heap ([evacuate]).
+    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)>, moved: bool },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -1139,6 +1140,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            make_early(&hosted, d.upload.is_some(), crate::perf_flags::opt_mip_early_textures());
             (id, d, shape, new, origin)
         }
     };
@@ -1182,6 +1184,39 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// A change's host texture is made on the storage worker that detiled a
+/// read of it ([`landed`]), with no lock of the handles' held, if the read
+/// brought an upload into it and `on` (`LARP_MIP_EARLY_TEXTURES`). Else the
+/// drain that first records a copy into it makes it, on the submitting
+/// thread (`Host::mips_send`): Test #12 had 4.4-6.0 ms a frame there for
+/// 308-569 copies, and placing a texture can make a heap. (Counted as the
+/// texture thread's making, `crate::texevents::Maker::Thread`.)
+fn make_early(hosted: &Hosted, upload: bool, on: bool) {
+    if made_early(upload, on) {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+}
+
+/// Whether [`make_early`] makes the texture.
+fn made_early(upload: bool, on: bool) -> bool {
+    upload && on
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::made_early;
+
+    #[test]
+    fn a_change_s_texture_is_made_early_only_for_an_upload_and_with_the_flag() {
+        assert!(made_early(true, true));
+        // A read that brought nothing detiled into it: left to the drain.
+        assert!(!made_early(false, true));
+        // `LARP_MIP_EARLY_TEXTURES=0`: as before.
+        assert!(!made_early(true, false));
+        assert!(!made_early(false, false));
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1553,7 +1588,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources, moved: false });
                 }
             }
             None => {
@@ -2129,6 +2164,9 @@ struct Pace {
     choose_every: u64,
     /// Slots of handles a sweep looks at ([`Mover::sweep`]).
     sweep: usize,
+    /// Texture copies the moves of a pass may take at most, every level of
+    /// every slice of each ([`within_copies`]).
+    copies_most: usize,
     /// A heap may be emptied with at most a `1 / part` of it taken
     /// ([`heap_to_empty`]).
     part: u64,
@@ -2154,9 +2192,18 @@ fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
             choose_every: 1,
             sweep: 4 * SWEEP,
             part: 2,
+            copies_most: HURRY_MOVE_COPIES_MOST,
         }
     } else {
-        Pace { budget_us: PASS_BUDGET_US, move_most: MOVE_MOST, rate, choose_every: CHOOSE_EVERY, sweep: SWEEP, part: 4 }
+        Pace {
+            budget_us: PASS_BUDGET_US,
+            move_most: MOVE_MOST,
+            rate,
+            choose_every: CHOOSE_EVERY,
+            sweep: SWEEP,
+            part: 4,
+            copies_most: MOVE_COPIES_MOST,
+        }
     };
     (pace, hurry)
 }
@@ -2164,6 +2211,38 @@ fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
 /// [`Pace::budget_us`] and [`Pace::move_most`] in a hurry.
 const HURRY_BUDGET_US: u64 = 1_200;
 const HURRY_MOVE_MOST: usize = 12;
+
+/// [`Pace::copies_most`], calm and in a hurry. A move copies every level of
+/// every slice of its texture (`exchange_moved`), each a `CopyTextureRegion`
+/// on the submitting thread (`Host::mips_send`): some 12 for a plain
+/// texture, but 72 for a cube of 12 levels, so twelve moves could be
+/// 144 copies or 864. Test #12 had 308-569 texture copies a frame in the mip
+/// handles' copies, 4.4-6.0 ms of them. These let four or twelve plain
+/// textures move a pass as before; a pass of many-sliced ones stops
+/// earlier, the rest of its bytes carried to the next pass
+/// ([`refill`]'s tokens are not spent on them).
+/// `LARP_MOVE_COPIES_CAP=0` lifts it, for A/B.
+const MOVE_COPIES_MOST: usize = 64;
+const HURRY_MOVE_COPIES_MOST: usize = 144;
+const _: () = assert!(
+    MOVE_MOST * 12 <= MOVE_COPIES_MOST && HURRY_MOVE_MOST * 12 <= HURRY_MOVE_COPIES_MOST,
+    "as many plain textures of 12 levels move a pass as before"
+);
+
+/// Whether a move of `n` texture copies fits a pass that planned `planned`
+/// with [`Pace::copies_most`] `most`; the first always does, so a pass
+/// moves on.
+fn within_copies(planned: usize, n: usize, most: usize) -> bool {
+    planned == 0 || planned.saturating_add(n) <= most
+}
+
+/// The texture copies a move of a texture of `shape` records: every level
+/// of every slice (a volume's one).
+fn move_copies(shape: &Shape) -> usize {
+    let layout = shape.layout();
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    layout.desc.mips as usize * slices as usize
+}
 
 /// Where a shown texture a sweep saw lies: by its handle's slot index.
 #[derive(Clone, Copy, Debug)]
@@ -2388,7 +2467,10 @@ fn evacuate(frame: u64) {
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (pace, hurry) = pace(policy.compact, free, mover.hurrying);
+        let (mut pace, hurry) = pace(policy.compact, free, mover.hurrying);
+        if !crate::perf_flags::opt_move_copies_cap() {
+            pace.copies_most = usize::MAX;
+        }
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -2425,6 +2507,7 @@ fn evacuate(frame: u64) {
         }
         let indices: Vec<u32> = mover.by_unit.get(&unit).map(|u| u.indices.iter().copied().collect()).unwrap_or_default();
         let mut moves = Vec::new();
+        let mut copies = 0;
         for index in indices {
             if moves.len() >= pace.move_most {
                 break;
@@ -2442,7 +2525,13 @@ fn evacuate(frame: u64) {
                 mover.forget(index);
                 continue;
             };
+            // (Still seen: the next pass may move it.)
+            let n = move_copies(&shape);
+            if !within_copies(copies, n, pace.copies_most) {
+                break;
+            }
             let Some(new) = Hosted::for_handle(&shape) else { continue };
+            copies += n;
             mover.tokens -= seen.piece.bytes;
             // Seen again by the next sweep, where it lies then.
             mover.forget(index);
@@ -2516,7 +2605,7 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
     }
     add(CARD_COPIES, subresources.len() as u64);
     add(CARD_BYTES, mv.bytes);
-    let ops = vec![Op::Copy { from: mv.old.clone(), into: mv.new.clone(), subresources }];
+    let ops = vec![Op::Copy { from: mv.old.clone(), into: mv.new.clone(), subresources, moved: true }];
     exchange(mv.handle, r, mv.first, mv.shape.clone(), mv.new.clone(), ops);
     if let Some(s) = r.shown_name.and_then(|name| store.by_name.get_mut(&name))
         && Arc::ptr_eq(&s.hosted, &mv.old)
@@ -2530,8 +2619,9 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
 #[cfg(test)]
 mod mover_tests {
     use super::{
-        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_UNTIL, MOVE_MOST, Mover, PASS_BUDGET_US, Pace, SWEEP, Seen,
-        Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
+        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL, MOVE_COPIES_MOST, MOVE_MOST, Mover,
+        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
+        within_copies,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -2552,6 +2642,7 @@ mod mover_tests {
             choose_every: CHOOSE_EVERY,
             sweep: SWEEP,
             part: 4,
+            copies_most: MOVE_COPIES_MOST,
         };
         assert_eq!(pace(rate, None, false), (calm, false), "no figure, no hurry");
         assert_eq!(pace(rate, None, true), (calm, false));
@@ -2569,6 +2660,21 @@ mod mover_tests {
         assert_eq!(pace(rate, Some(HURRY_UNTIL), true), (hurried, true));
         assert_eq!(pace(rate, Some(HURRY_UNTIL), false), (calm, false));
         assert_eq!(pace(rate, Some(HURRY_UNTIL - 1), true), (calm, false));
+    }
+
+    #[test]
+    fn a_pass_s_moves_stop_at_its_copies_and_the_first_always_moves() {
+        assert!(within_copies(0, 500, MOVE_COPIES_MOST), "the first moves the pass on");
+        assert!(within_copies(48, 12, MOVE_COPIES_MOST));
+        assert!(!within_copies(60, 12, MOVE_COPIES_MOST));
+        // A cube of 12 levels (72 copies): one a calm pass, two in a hurry.
+        assert!(!within_copies(72, 72, MOVE_COPIES_MOST));
+        assert!(within_copies(72, 72, HURRY_MOVE_COPIES_MOST));
+        assert!(!within_copies(144, 72, HURRY_MOVE_COPIES_MOST));
+        // `LARP_MOVE_COPIES_CAP=0`.
+        assert!(within_copies(usize::MAX - 1, 1000, usize::MAX));
+        let (hurried, _) = pace(1, Some(HURRY_FROM), false);
+        assert_eq!(hurried.copies_most, HURRY_MOVE_COPIES_MOST);
     }
 
     #[test]
