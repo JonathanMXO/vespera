@@ -382,6 +382,8 @@
         "menu.when.start": "próximo inicio",
         "overlay.compiling_pipelines": "Compilando pipelines",
         "overlay.loading_pipelines": "Cargando caché de pipelines",
+        "overlay.ready_hint": "Perfil local: Player · F9 Métricas · F10 Ajustes · F12 Captura",
+        "overlay.ready_title": "KESTREL LISTO · Pulsa Enter (o A / Start) para continuar",
         "perf.01pct_low": "0,1% mín.",
         "perf.1pct_low": "1% mín.",
         "perf.compiling": "compilando",

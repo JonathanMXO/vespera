@@ -513,10 +513,29 @@ fn resolve_screenshots_dir(
     PathBuf::from("screenshots")
 }
 
-fn screenshots_dir() -> PathBuf {
-    resolve_screenshots_dir(
+static SCREENSHOT_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn session_folder_name(t: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+fn resolve_session_screenshots_dir(
+    override_dir: Option<&std::ffi::OsStr>,
+    data_dir: Option<&std::ffi::OsStr>,
+    session: &str,
+) -> PathBuf {
+    resolve_screenshots_dir(override_dir, data_dir).join(session)
+}
+
+fn session_screenshots_dir(t: &windows_sys::Win32::Foundation::SYSTEMTIME) -> PathBuf {
+    let session = SCREENSHOT_SESSION.get_or_init(|| session_folder_name(t));
+    resolve_session_screenshots_dir(
         std::env::var_os("LARP_SCREENSHOTS_DIR").as_deref(),
         std::env::var_os("LARP_DATA_DIR").as_deref(),
+        session,
     )
 }
 
@@ -594,7 +613,6 @@ pub(crate) fn save_screenshot_read_back(
         tracing::warn!(format = f.Format.0, "screenshot (F12): unsupported swapchain format");
         return;
     };
-    let dir = screenshots_dir();
     let seq = SCREENSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME {
         wYear: 0,
@@ -608,6 +626,7 @@ pub(crate) fn save_screenshot_read_back(
     };
     // SAFETY: plain Win32 local-time query.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    let dir = session_screenshots_dir(&t);
     let filename = format!(
         "kestrel-{:04}{:02}{:02}-{:02}{:02}{:02}-f{frame}-{seq:02}.png",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
@@ -1878,6 +1897,10 @@ mod screenshot_tests {
             PathBuf::from("pkg").join("screenshots")
         );
         assert_eq!(resolve_screenshots_dir(None, None), PathBuf::from("screenshots"));
+        assert_eq!(
+            resolve_session_screenshots_dir(None, Some(OsStr::new("pkg/data")), "2026-12-08_23-30-00"),
+            PathBuf::from("pkg").join("screenshots").join("2026-12-08_23-30-00")
+        );
     }
 
     #[test]

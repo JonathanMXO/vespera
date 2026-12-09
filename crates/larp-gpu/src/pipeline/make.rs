@@ -1758,6 +1758,8 @@ fn progress() {
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
+                    shown = None;
+                    crate::overlay::show_startup_ready();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1804,7 +1806,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, [255, 46, 147])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)

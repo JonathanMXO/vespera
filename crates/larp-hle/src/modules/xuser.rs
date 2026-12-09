@@ -117,6 +117,7 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
+    larp_gpu::overlay::dismiss_startup_ready();
     tracing::debug!(options, "XUserAddAsync: the offline local user");
     xasync::XAsyncBegin(
         block,

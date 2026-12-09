@@ -234,15 +234,49 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+static STARTUP_READY: AtomicBool = AtomicBool::new(false);
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
+    STARTUP_READY.store(false, Ordering::Release);
     put(Place::Top, panel);
 }
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
+    STARTUP_READY.store(false, Ordering::Release);
     take_away(Place::Top);
+}
+
+/// Shows the Kestrel startup-ready banner over the title's blank initial
+/// screen (IIS) as soon as pipeline compilation finishes and input unlocks.
+pub fn show_startup_ready() {
+    let title = larp_core::i18n::text("overlay.ready_title").to_owned();
+    let hint = larp_core::i18n::text("overlay.ready_hint").to_owned();
+    let cols = (larp_core::i18n::display_width(&title).max(larp_core::i18n::display_width(&hint)) as u16).max(40);
+    let panel = Panel {
+        columns: cols,
+        rows: vec![
+            Row { band: Band::Title, spans: vec![Span { column: 0, text: title, tone: Tone::Value }] },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint, tone: Tone::Dim }] },
+        ],
+    };
+    STARTUP_READY.store(true, Ordering::Release);
+    put(Place::Top, panel);
+}
+
+/// Whether the startup-ready IIS banner is currently active.
+pub fn startup_ready_shown() -> bool {
+    STARTUP_READY.load(Ordering::Acquire)
+}
+
+/// Hides the startup-ready banner if it is showing, without disturbing a
+/// later pipeline-compilation progress bar.
+pub fn dismiss_startup_ready() {
+    if STARTUP_READY.swap(false, Ordering::AcqRel) {
+        take_away(Place::Top);
+    }
 }
 
 #[derive(Default)]
@@ -1064,7 +1098,15 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top | Place::Screenshot => {
+                Place::Top => {
+                    let mut look = Look::corner(corner_scale(height));
+                    look.margin = 10;
+                    look.border = true;
+                    let (w, h) = size(panel, &look);
+                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    (raster(panel, look), look.px(CORNER_INSET))
+                }
+                Place::Corner | Place::Screenshot => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1201,6 +1243,21 @@ mod tests {
         assert!(!super::visible_on(super::Place::Screenshot, true));
         assert!(super::visible_on(super::Place::Screenshot, false));
         super::take_away(super::Place::Screenshot);
+    }
+
+    #[test]
+    fn startup_ready_banner_shows_and_dismisses_cleanly() {
+        super::show_startup_ready();
+        assert!(super::startup_ready_shown());
+        assert!(super::visible_on(super::Place::Top, false));
+        super::dismiss_startup_ready();
+        assert!(!super::startup_ready_shown());
+        assert!(!super::visible_on(super::Place::Top, false));
+        // Dismissing when a pipeline progress bar occupies Top must not hide the progress bar.
+        super::show_at_top(Panel { columns: 10, rows: vec![row(&[(0, "busy")])] });
+        super::dismiss_startup_ready();
+        assert!(super::visible_on(super::Place::Top, false));
+        super::hide_top();
     }
 
     fn row(spans: &[(u16, &str)]) -> Row {

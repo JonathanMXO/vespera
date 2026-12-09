@@ -1010,6 +1010,12 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else if larp_gpu::overlay::startup_ready_shown() {
+            let enter_or_space = keys.iter().any(|k| matches!(k.virtual_key, 0x0D | 0x20));
+            let pad_confirm = pads.iter().flatten().any(|p| p.buttons & (A | MENU) != 0);
+            if enter_or_space || pad_confirm {
+                larp_gpu::overlay::dismiss_startup_ready();
+            }
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();

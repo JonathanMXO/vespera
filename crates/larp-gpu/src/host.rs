@@ -2519,7 +2519,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        tracing::info!(build = build_name(), "Kestrel (based on LarpCity v1.2.4, GPL-3.0-or-later): build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -14270,6 +14270,9 @@ impl Meter {
                 }
             }
         }
+        if draws > 40.0 {
+            crate::overlay::dismiss_startup_ready();
+        }
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -14279,7 +14282,10 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let build = build_name();
+        let prefix = if caption.is_empty() { "Kestrel" } else { " | Kestrel" };
+        let tag = if build == "dev" { String::new() } else { format!(" {build}") };
+        let text = format!("{prefix}{tag} · {fps:.0} fps · {ms:.1} ms · {draws:.0} draws");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

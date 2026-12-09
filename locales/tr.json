@@ -381,6 +381,8 @@
         "menu.when.start": "sonraki açılış",
         "overlay.compiling_pipelines": "Ardışık düzenler derleniyor",
         "overlay.loading_pipelines": "Önbellekteki ardışık düzenler yükleniyor",
+        "overlay.ready_hint": "Local profile: Player · F9 Stats · F10 Settings · F12 Shot",
+        "overlay.ready_title": "KESTREL READY · Press Enter (or A / Start) to continue",
         "perf.01pct_low": "%0,1 düşük",
         "perf.1pct_low": "%1 düşük",
         "perf.compiling": "derleniyor",

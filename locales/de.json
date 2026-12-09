@@ -384,6 +384,8 @@
         "menu.when.start": "nächster Start",
         "overlay.compiling_pipelines": "Kompiliere Pipelines",
         "overlay.loading_pipelines": "Lade Pipeline-Cache",
+        "overlay.ready_hint": "Local profile: Player · F9 Stats · F10 Settings · F12 Shot",
+        "overlay.ready_title": "KESTREL READY · Press Enter (or A / Start) to continue",
         "perf.01pct_low": "0,1%-Low",
         "perf.1pct_low": "1%-Low",
         "perf.compiling": "kompiliert",

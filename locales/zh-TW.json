@@ -383,6 +383,8 @@
         "menu.when.start": "下次啟動",
         "overlay.compiling_pipelines": "正在編譯管線",
         "overlay.loading_pipelines": "正在載入管線快取",
+        "overlay.ready_hint": "Local profile: Player · F9 Stats · F10 Settings · F12 Shot",
+        "overlay.ready_title": "KESTREL READY · Press Enter (or A / Start) to continue",
         "perf.01pct_low": "0.1% 低幀",
         "perf.1pct_low": "1% 低幀",
         "perf.compiling": "編譯中",
