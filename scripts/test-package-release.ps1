@@ -7,7 +7,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $missing = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 $plan = @(& (Join-Path $PSScriptRoot 'package-release.ps1') -DryRun -RuntimePath (Join-Path $missing 'kestrel.exe') -LauncherPath (Join-Path $missing 'kestrel-launcher.exe'))
 $entries = @($plan | Where-Object { $_ -notlike 'Dry run:*' })
-$allowed = @('bin/kestrel.exe', 'kestrel-launcher.exe', 'README.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
+$allowed = @('bin/kestrel.exe', 'kestrel-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
     'LICENSE', 'controls.ini', 'notices/D3D12MA-LICENSE.txt', 'notices/D3D12MA-NOTICES.txt',
     'notices/NIS-LICENSE.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
 foreach ($console in 'SeriesS', 'SeriesX') {
