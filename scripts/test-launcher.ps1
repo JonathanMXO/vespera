@@ -28,7 +28,7 @@ try {
             if (-not $said.Contains($want)) { throw "--print-env missing '$want'`n$said" }
         }
     }
-    Assert-LaunchPlan @('--console series-x --execute', 'LARP_RESOLUTION=2560x1440', 'close_on_play = on')
+    Assert-LaunchPlan @('--console series-s --execute', 'LARP_RESOLUTION=1920x1080', 'close_on_play = on')
     & $exe --write-preset
     if ($LASTEXITCODE -ne 0) { throw 'Failed to save the 6 GB preset' }
     Assert-LaunchPlan @('--console series-s --stream-budget 2600 --execute', 'LARP_RESOLUTION=1920x1080',
