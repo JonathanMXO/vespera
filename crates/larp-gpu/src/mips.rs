@@ -1140,6 +1140,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            make_early(&hosted, d.upload.is_some(), crate::perf_flags::opt_mip_early_textures());
             (id, d, shape, new, origin)
         }
     };
@@ -1183,6 +1184,39 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// A change's host texture is made on the storage worker that detiled a
+/// read of it ([`landed`]), with no lock of the handles' held, if the read
+/// brought an upload into it and `on` (`LARP_MIP_EARLY_TEXTURES`). Else the
+/// drain that first records a copy into it makes it, on the submitting
+/// thread (`Host::mips_send`): Test #12 had 4.4-6.0 ms a frame there for
+/// 308-569 copies, and placing a texture can make a heap. (Counted as the
+/// texture thread's making, `crate::texevents::Maker::Thread`.)
+fn make_early(hosted: &Hosted, upload: bool, on: bool) {
+    if made_early(upload, on) {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+}
+
+/// Whether [`make_early`] makes the texture.
+fn made_early(upload: bool, on: bool) -> bool {
+    upload && on
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::made_early;
+
+    #[test]
+    fn a_change_s_texture_is_made_early_only_for_an_upload_and_with_the_flag() {
+        assert!(made_early(true, true));
+        // A read that brought nothing detiled into it: left to the drain.
+        assert!(!made_early(false, true));
+        // `LARP_MIP_EARLY_TEXTURES=0`: as before.
+        assert!(!made_early(true, false));
+        assert!(!made_early(false, false));
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.

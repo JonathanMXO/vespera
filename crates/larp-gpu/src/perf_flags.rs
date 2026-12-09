@@ -55,6 +55,17 @@ pub(crate) fn opt_fed_unlocked() -> bool {
     env_bool(&ON, "LARP_FED_UNLOCKED", "fed graphics heap written with its lock let go")
 }
 
+/// A mip handle's change has its host texture made on the storage worker
+/// that detiles its read (`crate::mips` `landed`), not by the submitting
+/// thread's drain that first records a copy into it (`Host::mips_send`).
+/// `LARP_MIP_EARLY_TEXTURES=0` leaves it to the drain as before, for A/B.
+/// To be removed once Test #13's A/B confirms the default.
+#[inline]
+pub(crate) fn opt_mip_early_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MIP_EARLY_TEXTURES", "mip handles' change textures made on the storage worker")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
