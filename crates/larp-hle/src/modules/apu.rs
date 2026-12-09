@@ -532,8 +532,9 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
 
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
-/// read between neighbouring input frames (linear), the pitch moving toward
-/// each command's target by its ramp rate per output frame.
+/// read between neighbouring input frames (a cubic through the frame before
+/// and the frame after them, [`catmull_rom`]), the pitch moving toward each
+/// command's target by its ramp rate per output frame.
 struct Converter {
     channels: usize,
     start_pitch: f32,
@@ -543,6 +544,9 @@ struct Converter {
     input: Vec<f32>,
     input_head: usize,
     pos: f64,
+    /// The last input frame used up (the cubic's point before the first
+    /// frame kept), `None` from the start or a reset.
+    prev: Option<[f32; 2]>,
     /// Converted frames not given out yet (interleaved).
     output: VecDeque<f32>,
 }
@@ -557,6 +561,7 @@ impl Converter {
             input: Vec::new(),
             input_head: 0,
             pos: 0.0,
+            prev: None,
             output: VecDeque::new(),
         }
     }
@@ -566,6 +571,7 @@ impl Converter {
         self.input.clear();
         self.input_head = 0;
         self.pos = 0.0;
+        self.prev = None;
         self.output.clear();
     }
 
@@ -575,7 +581,16 @@ impl Converter {
 
     /// Converts as far as the input reaches (an output frame needs the
     /// input frame after its position); the input frames used up.
-    // shortcut: linear interpolation, not the hardware's filter.
+    ///
+    /// Each output frame is a cubic through four input frames: the two it
+    /// lies between, the one before (kept across commands in `prev`) and
+    /// the one after. Linear interpolation (before) dulls the highs and
+    /// folds images of them back as the pitch moves: an engine's whine, a
+    /// passing car's Doppler. Where the frame before or after is not there
+    /// (a stream's first frame, the last frame given so far), the line
+    /// through the two is carried on, so the converter stays one frame
+    /// behind its input as before, and a straight line comes out straight.
+    // shortcut: a cubic, not the hardware's filter.
     fn run(&mut self, target: f32, ramp: f32) -> usize {
         let channels = self.channels;
         let active = &self.input[self.input_head..];
@@ -586,8 +601,14 @@ impl Converter {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
-                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
+                let (p1, p2) = (active[i * channels + c], active[(i + 1) * channels + c]);
+                let p0 = match (i, self.prev) {
+                    (0, Some(prev)) => prev[c],
+                    (0, None) => 2.0 * p1 - p2,
+                    _ => active[(i - 1) * channels + c],
+                };
+                let p3 = if i + 2 < frames { active[(i + 2) * channels + c] } else { 2.0 * p2 - p1 };
+                self.output.push_back(catmull_rom(p0, p1, p2, p3, t));
             }
             self.pos += f64::from(self.pitch);
             // No ramp: straight to the target.
@@ -600,6 +621,11 @@ impl Converter {
             };
         }
         let used = (self.pos as usize).min(frames);
+        if used > 0 {
+            let mut prev = [0.0; 2];
+            prev[..channels].copy_from_slice(&active[(used - 1) * channels..used * channels]);
+            self.prev = Some(prev);
+        }
         self.input_head += used * channels;
         self.pos -= used as f64;
         self.compact_input();
@@ -623,6 +649,16 @@ impl Converter {
             self.input_head = 0;
         }
     }
+}
+
+/// The Catmull-Rom cubic through `p0`..`p3` at `t` (0..1) between `p1` and
+/// `p2`: `p1` at 0, `p2` at 1, the slope at each the line through its
+/// neighbours'.
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = 0.5 * (p2 - p0);
+    ((a * t + b) * t + c) * t + p1
 }
 
 /// `LARP_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
@@ -814,6 +850,72 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    /// A tone at `freq` (cycles per input frame) read at `pitch`: the cubic
+    /// against the exact tone, and linear interpolation's error alongside.
+    fn tone_errors(freq: f64, pitch: f32, chunk: usize) -> (f64, f64) {
+        let tone = |x: f64| (x * freq * std::f64::consts::TAU).sin() as f32;
+        let mut c = Converter::new(1, pitch);
+        for start in (0..4000).step_by(chunk) {
+            c.input.extend((start..start + chunk).map(|i| tone(i as f64)));
+            c.run(pitch, 0.0);
+        }
+        let (mut cubic, mut linear) = (0.0f64, 0.0f64);
+        // Past the first frames (the start's line carried back).
+        for (n, &out) in c.output.iter().enumerate().skip(8) {
+            let x = n as f64 * f64::from(pitch);
+            let (i, t) = (x.floor(), x - x.floor());
+            let lerp = f64::from(tone(i)) * (1.0 - t) + f64::from(tone(i + 1.0)) * t;
+            let exact = f64::from(tone(x));
+            cubic = cubic.max((f64::from(out) - exact).abs());
+            linear = linear.max((lerp - exact).abs());
+        }
+        (cubic, linear)
+    }
+
+    #[test]
+    fn the_cubic_reads_a_tone_closer_than_a_line() {
+        // A bright tone (about 5 kHz at 48 kHz) read at an engine's pitches.
+        for pitch in [0.83, 1.07, 1.61] {
+            let (cubic, linear) = tone_errors(0.104, pitch, 4000);
+            assert!(cubic < linear * 0.5, "pitch {pitch}: cubic {cubic} vs linear {linear}");
+        }
+    }
+
+    #[test]
+    fn the_cubic_carries_its_frame_before_across_commands() {
+        // The same tone in one command or in commands of 37 frames: the
+        // frame before is kept, so only the last frame of each command (whose
+        // frame after is not there yet) may come out a little apart.
+        let whole = {
+            let mut c = Converter::new(2, 1.13);
+            let tone: Vec<f32> = (0..2000).flat_map(|i| {
+                let s = (i as f32 * 0.02).sin();
+                [s, -s]
+            }).collect();
+            c.input.extend_from_slice(&tone);
+            c.run(1.13, 0.0);
+            (c, tone)
+        };
+        let (whole, tone) = whole;
+        let mut chunked = Converter::new(2, 1.13);
+        for piece in tone.chunks(37 * 2) {
+            chunked.input.extend_from_slice(piece);
+            chunked.run(1.13, 0.0);
+        }
+        let n = whole.output.len().min(chunked.output.len());
+        assert!(n > 3000);
+        let most = (0..n).map(|i| (whole.output[i] - chunked.output[i]).abs()).fold(0.0f32, f32::max);
+        assert!(most < 1e-3, "{most}");
+        // A reset forgets the frame before.
+        chunked.reset();
+        assert!(chunked.prev.is_none());
+        // A straight line comes out straight from the very first frame.
+        let mut c = Converter::new(1, 0.25);
+        c.input.extend([0.0, 4.0, 8.0]);
+        c.run(0.25, 0.0);
+        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {
