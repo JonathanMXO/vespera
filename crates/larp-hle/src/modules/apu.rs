@@ -263,7 +263,9 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    let asked = std::time::Instant::now();
     let mut state = lock(connection);
+    let _timed = Timed::new(asked, id.kind == PROCESS);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
         return INVALID_STREAM;
@@ -346,6 +348,56 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { SetEvent(connection.event) };
     }
     S_OK
+}
+
+/// What the commands cost the title's thread that queues them, since the
+/// last look ([`figures`]): commands, process commands and their time
+/// (decoding and converting, under the connection's lock), the longest of
+/// them, the longest wait for the lock, and waits of 1 ms or more.
+static FIGURES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+const COMMANDS: usize = 0;
+const PROCESSED: usize = 1;
+const PROCESS_US: usize = 2;
+const PROCESS_MOST_US: usize = 3;
+const WAIT_MOST_US: usize = 4;
+const WAITS_LONG: usize = 5;
+
+/// Times a command from its wait for the lock (`asked`) to its end.
+struct Timed {
+    asked: std::time::Instant,
+    held: std::time::Instant,
+    process: bool,
+}
+
+impl Timed {
+    fn new(asked: std::time::Instant, process: bool) -> Timed {
+        Timed { asked, held: std::time::Instant::now(), process }
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let wait = self.held.saturating_duration_since(self.asked).as_micros() as u64;
+        FIGURES[COMMANDS].fetch_add(1, Relaxed);
+        FIGURES[WAIT_MOST_US].fetch_max(wait, Relaxed);
+        if wait >= 1000 {
+            FIGURES[WAITS_LONG].fetch_add(1, Relaxed);
+        }
+        if self.process {
+            let took = self.held.elapsed().as_micros() as u64;
+            FIGURES[PROCESSED].fetch_add(1, Relaxed);
+            FIGURES[PROCESS_US].fetch_add(took, Relaxed);
+            FIGURES[PROCESS_MOST_US].fetch_max(took, Relaxed);
+        }
+    }
+}
+
+/// The figures since the last call (`crate::modules::audio`'s line):
+/// commands, process commands, their microseconds, the longest, the longest
+/// wait for a connection's lock, and waits of 1 ms or more.
+pub(crate) fn figures() -> [u64; 6] {
+    std::array::from_fn(|i| FIGURES[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
