@@ -375,6 +375,20 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Whether the title's pause menu or front-end UI is currently open (build 1.0.2.1).
+pub fn is_pause_menu_open() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the validated 1.0.2.1 image.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature is on.
 pub fn seat() -> Seat {

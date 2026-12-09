@@ -584,6 +584,8 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
     focus_vks: Vec<u8>,
+    /// Keys bound to direct map toggle (default M).
+    map_vks: Vec<u8>,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
     move_up: Vec<u8>,
@@ -1068,6 +1070,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
+        map_vks: key_for(&["map"], b'M'),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
         move_up: key_list(custom, &["moveup", "move_up"], b'W'),
@@ -2704,14 +2707,26 @@ fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
+    // Cruise modifier (`drive_cruise`, default Ctrl) only suppresses its regular binding (`B`,
+    // which is also phone Back / hang up) while throttle (`move_up`) is held, so pressing Ctrl
+    // inside a car to back out of the phone or hang up a call works as prompted on screen.
     let in_vehicle = driving;
-    let vehicle_key = |vk| cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)
-        || cfg.headlights_vks.contains(&vk) || cfg.cruise_vks.contains(&vk);
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let gas_held = any_bound_vk_held(keys, mb, &cfg.move_up);
+    let radio_held = in_vehicle && any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let cruise_active = in_vehicle && gas_held;
+    let vehicle_key = |vk| {
+        cfg.horn_vks.contains(&vk)
+            || cfg.radio_vks.contains(&vk)
+            || cfg.headlights_vks.contains(&vk)
+            || (cruise_active && cfg.cruise_vks.contains(&vk))
+    };
+    // At the wheel Shift leans forward; Ctrl leans back only when it is not used as `drive_cruise`.
+    // The configurable handbrake key (default Space) acts as Xbox A handbrake instead of its
+    // on-foot binding — yielding back to Xbox X in Cinematic Camera for Auto Drive.
+    let ctrl_is_cruise = cfg.cruise_vks.iter().any(|&k| matches!(k, 0x11 | 0xA2 | 0xA3));
+    let lean_key = |vk: u8| {
+        matches!(vk, 0x10 | 0xA0 | 0xA1) || (!ctrl_is_cruise && matches!(vk, 0x11 | 0xA2 | 0xA3))
+    };
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -2721,6 +2736,8 @@ fn eval_buttons(
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle && vehicle_key(vk))
+                // While holding radio wheel (Q), E cycles to the next station (RB) instead of melee/X.
+                && !(radio_held && vk == b'E')
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -2729,8 +2746,12 @@ fn eval_buttons(
             buttons |= LEFT_STICK;
         }
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        if radio_held {
             buttons |= LEFT;
+            // Q is held to keep the radio wheel open, so E serves as RB (next station) beside Tab (LB).
+            if bound_vk_held(keys, mb, b'E') {
+                buttons |= RIGHT_SHOULDER;
+            }
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
             buttons |= B;
@@ -3007,6 +3028,125 @@ fn movement_pad(cfg: &Bindings, keys: &[KeyState], mb: u32, buttons: u32) -> Pad
     }
 }
 
+/// Direct map shortcut (`M` by default): opens the pause menu and automatically
+/// presses `A` once it settles so the world map opens in a single keypress.
+/// Pressing `M` while already on the map or in pause simply closes it via `MENU`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MapPhase {
+    #[default]
+    Idle,
+    OpenMenu(Instant),
+    WaitMenu { since: Instant, pause_seen: Option<Instant> },
+    ConfirmMap(Instant),
+}
+
+#[derive(Default)]
+struct MapShortcut {
+    prev_down: bool,
+    phase: MapPhase,
+}
+
+impl MapShortcut {
+    const MENU_PULSE_MS: u64 = 100;
+    const PAUSE_SETTLE_MS: u64 = 150;
+    const FALLBACK_WAIT_MS: u64 = 260;
+    const CONFIRM_PULSE_MS: u64 = 130;
+
+    fn step(
+        &mut self,
+        down: bool,
+        map_open: bool,
+        pause_open: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        let rising = down && !self.prev_down;
+        self.prev_down = down;
+        if map_open {
+            self.phase = MapPhase::Idle;
+            return None;
+        }
+        match self.phase {
+            MapPhase::Idle => {
+                if rising && !pause_open {
+                    self.phase = MapPhase::OpenMenu(now);
+                    return Some(MENU);
+                }
+                None
+            }
+            MapPhase::OpenMenu(start) => {
+                if pause_open || now.saturating_duration_since(start).as_millis() >= u128::from(Self::MENU_PULSE_MS) {
+                    self.phase = MapPhase::WaitMenu {
+                        since: now,
+                        pause_seen: pause_open.then_some(now),
+                    };
+                    return Some(0);
+                }
+                Some(MENU)
+            }
+            MapPhase::WaitMenu { since, mut pause_seen } => {
+                if pause_open && pause_seen.is_none() {
+                    pause_seen = Some(now);
+                    self.phase = MapPhase::WaitMenu { since, pause_seen };
+                }
+                let ready = match pause_seen {
+                    Some(t) => now.saturating_duration_since(t).as_millis() >= u128::from(Self::PAUSE_SETTLE_MS),
+                    None => now.saturating_duration_since(since).as_millis() >= u128::from(Self::FALLBACK_WAIT_MS),
+                };
+                if ready {
+                    self.phase = MapPhase::ConfirmMap(now);
+                    return Some(A);
+                }
+                Some(0)
+            }
+            MapPhase::ConfirmMap(start) => {
+                if now.saturating_duration_since(start).as_millis() >= u128::from(Self::CONFIRM_PULSE_MS) {
+                    self.phase = MapPhase::Idle;
+                    return None;
+                }
+                Some(A)
+            }
+        }
+    }
+}
+
+static MAP_SHORTCUT: Mutex<MapShortcut> = Mutex::new(MapShortcut { prev_down: false, phase: MapPhase::Idle });
+
+/// Holds a short button pulse for mouse-wheel notches while the vehicle radio wheel is open,
+/// so every scroll step registers cleanly even at 20-30 native FPS.
+#[derive(Default)]
+struct RadioWheelPulse {
+    bit: u32,
+    until: Option<Instant>,
+}
+
+impl RadioWheelPulse {
+    const PULSE_MS: u64 = 90;
+
+    fn step(&mut self, radio_held: bool, wheel: i32, now: Instant) -> u32 {
+        if !radio_held {
+            self.bit = 0;
+            self.until = None;
+            return 0;
+        }
+        if wheel > 0 {
+            self.bit = LEFT_SHOULDER;
+            self.until = Some(now + std::time::Duration::from_millis(Self::PULSE_MS));
+        } else if wheel < 0 {
+            self.bit = RIGHT_SHOULDER;
+            self.until = Some(now + std::time::Duration::from_millis(Self::PULSE_MS));
+        }
+        if self.until.is_some_and(|u| now < u) {
+            self.bit
+        } else {
+            self.bit = 0;
+            self.until = None;
+            0
+        }
+    }
+}
+
+static RADIO_WHEEL_PULSE: Mutex<RadioWheelPulse> = Mutex::new(RadioWheelPulse { bit: 0, until: None });
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3061,8 +3201,27 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
+    let now = Instant::now();
+    let pause_open = crate::vehicle::is_pause_menu_open();
+    let map_key_down = any_bound_vk_held(keys, mb, &cfg.map_vks);
+    let map_override = MAP_SHORTCUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(map_key_down, map_open, pause_open, now);
+    if let Some(override_bits) = map_override {
+        buttons &= !MENU;
+        buttons |= override_bits;
+    }
+
+    let radio_held = driving && any_bound_vk_held(keys, mb, &cfg.radio_vks);
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    let radio_wheel_btn = RADIO_WHEEL_PULSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(radio_held, wheel, now);
+    if radio_held {
+        buttons |= radio_wheel_btn;
+    } else if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
         buttons |= RIGHT;
@@ -3070,7 +3229,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let mut pad = movement_pad(&cfg, keys, mb, buttons);
     DRIVE_RAMPS.lock().unwrap_or_else(|e| e.into_inner()).apply(
-        &cfg, *DRIVE_TUNING.get().unwrap_or(&DriveTuning::DEFAULT), keys, mb, Instant::now(),
+        &cfg, *DRIVE_TUNING.get().unwrap_or(&DriveTuning::DEFAULT), keys, mb, now,
         driving, wheel_open, cinematic, &mut pad,
     );
     let PadState { mut left_trigger, mut right_trigger, mut left_x, mut left_y, mut buttons, .. } = pad;
@@ -3216,9 +3375,13 @@ mod tests {
                                 (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT)] {
             assert_eq!(press(key, false), expected, "key {key:#x}");
         }
-        for (key, expected) in [(0x20, A), (b'Q', LEFT), (0xa2, 0), (b'G', LEFT_STICK), (b'H', B)] {
-            assert_eq!(press(key, true), expected);
+        // At the wheel: Ctrl alone passes B (phone Back / hang up); W + Ctrl suppresses B for cruise.
+        for (key, expected) in [(0x20, A), (b'Q', LEFT), (0xa2, B), (b'G', LEFT_STICK), (b'H', B)] {
+            assert_eq!(press(key, true), expected, "driving key {key:#x}");
         }
+        assert_eq!(eval_buttons(&cfg, &[ks(b'W'), ks(0xa2)], 0, true, false, false), 0);
+        // Holding radio wheel (Q) while driving maps E to RB (next station) instead of melee/X.
+        assert_eq!(eval_buttons(&cfg, &[ks(b'Q'), ks(b'E')], 0, true, false, false), LEFT | RIGHT_SHOULDER);
         for (key, expected) in [(b'I', (0., 1.)), (b'J', (-1., 0.)), (b'K', (0., -1.)), (b'L', (1., 0.))] {
             assert_eq!(keyboard_right_stick(&cfg, |vks| f32::from(vks.contains(&key))), expected);
         }
@@ -3719,6 +3882,7 @@ mod tests {
                 (b'C', RIGHT_STICK),
             ],
             focus_vks: vec![0x14],
+            map_vks: vec![b'M'],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
             move_up: vec![b'W'],
@@ -4347,5 +4511,38 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+    }
+
+    #[test]
+    fn direct_map_shortcut_opens_menu_waits_and_confirms_a() {
+        let mut s = MapShortcut::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(s.step(false, false, false, t0), None);
+        // Rising edge of M in gameplay sends MENU.
+        assert_eq!(s.step(true, false, false, at(10)), Some(MENU));
+        assert_eq!(s.step(true, false, false, at(50)), Some(MENU));
+        // Pause menu opens -> releases MENU and waits to settle.
+        assert_eq!(s.step(false, false, true, at(80)), Some(0));
+        assert_eq!(s.step(false, false, true, at(180)), Some(0));
+        // After PAUSE_SETTLE_MS -> sends A to enter map directly.
+        assert_eq!(s.step(false, false, true, at(240)), Some(A));
+        // Once map is active, disarms cleanly.
+        assert_eq!(s.step(false, true, true, at(280)), None);
+        // Pressing M while already on the map leaves normal MENU to close it.
+        assert_eq!(s.step(true, true, true, at(400)), None);
+    }
+
+    #[test]
+    fn radio_wheel_scroll_pulses_shoulders_only_while_held() {
+        let mut p = RadioWheelPulse::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(p.step(false, 1, t0), 0);
+        assert_eq!(p.step(true, 1, at(10)), LEFT_SHOULDER);
+        assert_eq!(p.step(true, 0, at(50)), LEFT_SHOULDER);
+        assert_eq!(p.step(true, 0, at(110)), 0);
+        assert_eq!(p.step(true, -1, at(120)), RIGHT_SHOULDER);
+        assert_eq!(p.step(false, 0, at(140)), 0);
     }
 }
