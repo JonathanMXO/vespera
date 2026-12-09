@@ -104,9 +104,9 @@ namespace Larp
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
             Action<string, string> pick = delegate(string k, string v) { picks.Add(new KeyValuePair<string, string>(k, v)); };
             // Under 10 GB of card memory: the Series S profile and 1080p, the lightest on memory (DILIH's rule);
-            // a monitor under 1440 lines gets 1080p too. Otherwise larp's default, 1440p.
+            // a monitor under 1440 lines, or a card not found, gets 1080p too. Otherwise 1440p.
             if (small) pick("console", "series-s");
-            pick("resolution", small || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
+            pick("resolution", small || card == null || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
             if (card != null)
             {
                 pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
@@ -295,7 +295,7 @@ namespace Larp
             list.Add(new Opt(Group.Main, "close_on_play", "Cerrar launcher al iniciar", "on",
                 new string[] { "on", "off" }, new string[] { "Sí", "No" },
                 "Si lo activas, Vespera cierra el launcher al jugar y guarda el registro en logs\\play.log. Si lo dejas abierto, supervisa la sesión y puede mover la ventana a la pantalla elegida."));
-            Opt resolution = new Opt(Group.Main, "resolution", "Resolución", "2560x1440", sizes.ToArray(), sizes.ToArray(),
+            Opt resolution = new Opt(Group.Main, "resolution", "Resolución", "1920x1080", sizes.ToArray(), sizes.ToArray(),
                 "En un monitor 21:9 o 32:9, elige su resolución nativa y el modo sin bordes. La interfaz queda centrada. Puedes mover el radar en Ajustes avanzados. Una salida 16:9 en ese monitor deja bandas laterales.")
                 { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "esta pantalla" : Shape(v) + ", esta pantalla").ToArray() };
             list.Add(resolution);
@@ -319,7 +319,7 @@ namespace Larp
                 { Ini = "upscaler", Notes = new string[] { "Para tarjetas NVIDIA RTX.", "FSR 4 en GPU compatibles. En las demás, FSR 3.1.", "Requiere la carpeta dittosr junto al ejecutable.", "Usa el reescalado interno desde dos tercios de la resolución de salida." } });
             string[] qualityLabels = { "Nativa", "Calidad ultra", "Calidad", "Equilibrada", "Rendimiento", "Rendimiento ultra" };
             list.Add(new Opt(Group.Main, "upscaler_mode", "Calidad de reescalado", "performance",
-                new string[] { "native", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440", qualityLabels),
+                new string[] { "native", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("1920x1080", qualityLabels),
                 "Cada modo muestra el porcentaje y la resolución a la que se dibuja la escena. Reducirlos alivia la carga de la GPU. Si el límite es el procesador, apenas cambiarán los FPS." + f10)
                 { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s), qualityLabels),
                   Notes = new string[] { "Resolución completa. Solo suaviza bordes.", "Entre Nativa y Calidad.", "Más detalle, con mayor carga para la GPU.", "Equilibrio entre detalle y rendimiento.", "Menor carga para la GPU.", "Máximo rendimiento con menor nitidez." } });
@@ -351,7 +351,7 @@ namespace Larp
                     Notes = new string[] { "Usa los valores de la consola elegida.", "Máximo detalle en sombras solares y locales.", "Más detalle y carga que el nivel medio.", "Perfil medio de referencia.",
                         "Sombras solares medias, luces locales y BVH en bajo. Desactiva las sombras de luces lejanas.", "Sombras solares de Series S, luces locales y BVH en bajo.", "Conserva la combinación elegida en F10." }
                 });
-            list.Add(new Opt(Group.Main, "console", "Consola", "series-x",
+            list.Add(new Opt(Group.Main, "console", "Consola", "series-s",
                 new string[] { "series-x", "series-s" },
                 new string[] { "Xbox Series X", "Xbox Series S (menor carga)" },
                 "Elige la consola que reconoce GAME TITLE. Series S usa ajustes más ligeros y reserva menos memoria para cargar texturas."));

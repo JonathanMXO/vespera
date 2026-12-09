@@ -238,7 +238,7 @@ namespace Larp
             Check("NVIDIA GeForce RTX 4090", 24, 64, 32, 2160, "resolution=2560x1440 upscaler=dlss upscaler_mode=quality framegen=off fps=60");
             // No RTX: FSR.
             Check("NVIDIA GeForce GTX 1080 Ti", 11, 32, 12, 1440, "resolution=2560x1440 upscaler=fsr upscaler_mode=balanced framegen=off fps=60");
-            Check(null, 0, 16, 8, 0, "resolution=2560x1440 framegen=off fps=30");
+            Check(null, 0, 16, 8, 0, "resolution=1920x1080 framegen=off fps=30");
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
@@ -248,7 +248,7 @@ namespace Larp
 
             // The variables: nothing chosen, every row changed, a stored value no list has (the default runs, as
             // the list shows), Further switches.
-            const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_RESOLUTION=2560x1440";
+            const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_RESOLUTION=1920x1080";
             Same("env defaults", Env(new Store(), opts), defaults);
             Same("unsupported stored choices fall back", Env(Stored("kept_mips", "invalid", "audio_lock", "bad"), opts), defaults);
             Same("decoded UI text", Array.Find(opts, o => o.Key == "heap_block").Label, "Tama\u00f1o de bloques VRAM");
@@ -258,7 +258,7 @@ namespace Larp
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
                 "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_REFLEX=boost LARP_RESOLUTION=1920x1080");
             Same("runtime switches", Env(Stored("fg_backend", "ngx", "mouse_mode", "stick", "audio_lock", "off", "shadow_replace", "od", "kept_mips", "256"), opts),
-                "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=2560x1440");
+                "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=1920x1080");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "Native 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
             Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "Native 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
@@ -267,8 +267,8 @@ namespace Larp
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "native", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
                 defaults);
             Same("arguments", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute -- -skipToIIS");
-            Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
-            Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
+            Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-s --execute");
+            Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
 
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
             string dir = Path.Combine(Path.GetTempPath(), "larp-launcher-test-" + Guid.NewGuid().ToString("N"));
