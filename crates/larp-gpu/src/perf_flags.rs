@@ -66,6 +66,16 @@ pub(crate) fn opt_mip_early_textures() -> bool {
     env_bool(&ON, "LARP_MIP_EARLY_TEXTURES", "mip handles' change textures made on the storage worker")
 }
 
+/// The moves out of nearly empty heaps (`crate::mips` `evacuate`) bounded
+/// by the texture copies a pass records (`MOVE_COPIES_MOST`).
+/// `LARP_MOVE_COPIES_CAP=0` bounds them by textures and bytes alone as
+/// before, for A/B. To be removed once Test #13's A/B confirms the default.
+#[inline]
+pub(crate) fn opt_move_copies_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MOVE_COPIES_CAP", "moves out of nearly empty heaps bounded by their texture copies")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

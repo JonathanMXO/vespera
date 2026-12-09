@@ -2164,6 +2164,9 @@ struct Pace {
     choose_every: u64,
     /// Slots of handles a sweep looks at ([`Mover::sweep`]).
     sweep: usize,
+    /// Texture copies the moves of a pass may take at most, every level of
+    /// every slice of each ([`within_copies`]).
+    copies_most: usize,
     /// A heap may be emptied with at most a `1 / part` of it taken
     /// ([`heap_to_empty`]).
     part: u64,
@@ -2189,9 +2192,18 @@ fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
             choose_every: 1,
             sweep: 4 * SWEEP,
             part: 2,
+            copies_most: HURRY_MOVE_COPIES_MOST,
         }
     } else {
-        Pace { budget_us: PASS_BUDGET_US, move_most: MOVE_MOST, rate, choose_every: CHOOSE_EVERY, sweep: SWEEP, part: 4 }
+        Pace {
+            budget_us: PASS_BUDGET_US,
+            move_most: MOVE_MOST,
+            rate,
+            choose_every: CHOOSE_EVERY,
+            sweep: SWEEP,
+            part: 4,
+            copies_most: MOVE_COPIES_MOST,
+        }
     };
     (pace, hurry)
 }
@@ -2199,6 +2211,38 @@ fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
 /// [`Pace::budget_us`] and [`Pace::move_most`] in a hurry.
 const HURRY_BUDGET_US: u64 = 1_200;
 const HURRY_MOVE_MOST: usize = 12;
+
+/// [`Pace::copies_most`], calm and in a hurry. A move copies every level of
+/// every slice of its texture (`exchange_moved`), each a `CopyTextureRegion`
+/// on the submitting thread (`Host::mips_send`): some 12 for a plain
+/// texture, but 72 for a cube of 12 levels, so twelve moves could be
+/// 144 copies or 864. Test #12 had 308-569 texture copies a frame in the mip
+/// handles' copies, 4.4-6.0 ms of them. These let four or twelve plain
+/// textures move a pass as before; a pass of many-sliced ones stops
+/// earlier, the rest of its bytes carried to the next pass
+/// ([`refill`]'s tokens are not spent on them).
+/// `LARP_MOVE_COPIES_CAP=0` lifts it, for A/B.
+const MOVE_COPIES_MOST: usize = 64;
+const HURRY_MOVE_COPIES_MOST: usize = 144;
+const _: () = assert!(
+    MOVE_MOST * 12 <= MOVE_COPIES_MOST && HURRY_MOVE_MOST * 12 <= HURRY_MOVE_COPIES_MOST,
+    "as many plain textures of 12 levels move a pass as before"
+);
+
+/// Whether a move of `n` texture copies fits a pass that planned `planned`
+/// with [`Pace::copies_most`] `most`; the first always does, so a pass
+/// moves on.
+fn within_copies(planned: usize, n: usize, most: usize) -> bool {
+    planned == 0 || planned.saturating_add(n) <= most
+}
+
+/// The texture copies a move of a texture of `shape` records: every level
+/// of every slice (a volume's one).
+fn move_copies(shape: &Shape) -> usize {
+    let layout = shape.layout();
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    layout.desc.mips as usize * slices as usize
+}
 
 /// Where a shown texture a sweep saw lies: by its handle's slot index.
 #[derive(Clone, Copy, Debug)]
@@ -2423,7 +2467,10 @@ fn evacuate(frame: u64) {
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (pace, hurry) = pace(policy.compact, free, mover.hurrying);
+        let (mut pace, hurry) = pace(policy.compact, free, mover.hurrying);
+        if !crate::perf_flags::opt_move_copies_cap() {
+            pace.copies_most = usize::MAX;
+        }
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -2460,6 +2507,7 @@ fn evacuate(frame: u64) {
         }
         let indices: Vec<u32> = mover.by_unit.get(&unit).map(|u| u.indices.iter().copied().collect()).unwrap_or_default();
         let mut moves = Vec::new();
+        let mut copies = 0;
         for index in indices {
             if moves.len() >= pace.move_most {
                 break;
@@ -2477,7 +2525,13 @@ fn evacuate(frame: u64) {
                 mover.forget(index);
                 continue;
             };
+            // (Still seen: the next pass may move it.)
+            let n = move_copies(&shape);
+            if !within_copies(copies, n, pace.copies_most) {
+                break;
+            }
             let Some(new) = Hosted::for_handle(&shape) else { continue };
+            copies += n;
             mover.tokens -= seen.piece.bytes;
             // Seen again by the next sweep, where it lies then.
             mover.forget(index);
@@ -2565,8 +2619,9 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
 #[cfg(test)]
 mod mover_tests {
     use super::{
-        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_UNTIL, MOVE_MOST, Mover, PASS_BUDGET_US, Pace, SWEEP, Seen,
-        Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
+        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL, MOVE_COPIES_MOST, MOVE_MOST, Mover,
+        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
+        within_copies,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -2587,6 +2642,7 @@ mod mover_tests {
             choose_every: CHOOSE_EVERY,
             sweep: SWEEP,
             part: 4,
+            copies_most: MOVE_COPIES_MOST,
         };
         assert_eq!(pace(rate, None, false), (calm, false), "no figure, no hurry");
         assert_eq!(pace(rate, None, true), (calm, false));
@@ -2604,6 +2660,21 @@ mod mover_tests {
         assert_eq!(pace(rate, Some(HURRY_UNTIL), true), (hurried, true));
         assert_eq!(pace(rate, Some(HURRY_UNTIL), false), (calm, false));
         assert_eq!(pace(rate, Some(HURRY_UNTIL - 1), true), (calm, false));
+    }
+
+    #[test]
+    fn a_pass_s_moves_stop_at_its_copies_and_the_first_always_moves() {
+        assert!(within_copies(0, 500, MOVE_COPIES_MOST), "the first moves the pass on");
+        assert!(within_copies(48, 12, MOVE_COPIES_MOST));
+        assert!(!within_copies(60, 12, MOVE_COPIES_MOST));
+        // A cube of 12 levels (72 copies): one a calm pass, two in a hurry.
+        assert!(!within_copies(72, 72, MOVE_COPIES_MOST));
+        assert!(within_copies(72, 72, HURRY_MOVE_COPIES_MOST));
+        assert!(!within_copies(144, 72, HURRY_MOVE_COPIES_MOST));
+        // `LARP_MOVE_COPIES_CAP=0`.
+        assert!(within_copies(usize::MAX - 1, 1000, usize::MAX));
+        let (hurried, _) = pace(1, Some(HURRY_FROM), false);
+        assert_eq!(hurried.copies_most, HURRY_MOVE_COPIES_MOST);
     }
 
     #[test]
