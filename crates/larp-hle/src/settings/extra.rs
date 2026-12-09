@@ -559,6 +559,14 @@ pub(super) fn restart() -> bool {
     }
 }
 
+/// Gracefully constrains and suspends the title, saves the pipeline cache,
+/// releases DualSense haptics/triggers, and exits the process cleanly.
+pub(super) fn quit() {
+    println!("settings       menu: quitting");
+    larp_gpu::overlay::hide();
+    crate::modules::lifecycle::end_title("quit from F10 menu", Box::new(|| {}));
+}
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for larp.exe as read at the start: none if it

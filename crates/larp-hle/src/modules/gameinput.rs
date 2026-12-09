@@ -815,8 +815,119 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+/// Automatic advance past the title's blank initial screen (IIS) once pipeline
+/// compilation finishes and input unlocks. Disabled via `LARP_AUTO_START=0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AutoStart {
+    #[default]
+    Idle,
+    Waiting(u64),
+    Pulsing {
+        start: u64,
+        attempts: u8,
+    },
+    Cooldown {
+        ended: u64,
+        attempts: u8,
+    },
+    Done,
+}
+
+impl AutoStart {
+    const WAIT_US: u64 = 350_000;
+    const PULSE_US: u64 = 160_000;
+    const RETRY_US: u64 = 1_800_000;
+    const MAX_ATTEMPTS: u8 = 4;
+
+    fn enabled() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| {
+            !matches!(
+                std::env::var("LARP_AUTO_START")
+                    .ok()
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "off" | "false" | "no")
+            )
+        });
+        *ON
+    }
+
+    fn step(&mut self, now: u64, ready_shown: bool, blocked: bool, enabled: bool) -> bool {
+        match *self {
+            AutoStart::Done => false,
+            AutoStart::Idle => {
+                if !enabled {
+                    *self = AutoStart::Done;
+                } else if !blocked && ready_shown {
+                    *self = AutoStart::Waiting(now);
+                }
+                false
+            }
+            AutoStart::Waiting(armed) => {
+                if !ready_shown {
+                    *self = AutoStart::Done;
+                    return false;
+                }
+                if blocked {
+                    *self = AutoStart::Waiting(now);
+                    return false;
+                }
+                if now.saturating_sub(armed) >= Self::WAIT_US {
+                    *self = AutoStart::Pulsing { start: now, attempts: 1 };
+                    tracing::info!(
+                        attempt = 1,
+                        "startup: auto-advancing blank IIS screen (LARP_AUTO_START=0 to disable)"
+                    );
+                    return true;
+                }
+                false
+            }
+            AutoStart::Pulsing { start, attempts } => {
+                if !ready_shown {
+                    *self = AutoStart::Done;
+                    return false;
+                }
+                if blocked {
+                    *self = AutoStart::Cooldown { ended: now, attempts };
+                    return false;
+                }
+                if now.saturating_sub(start) < Self::PULSE_US {
+                    return true;
+                }
+                *self = AutoStart::Cooldown { ended: now, attempts };
+                false
+            }
+            AutoStart::Cooldown { ended, attempts } => {
+                if !ready_shown {
+                    *self = AutoStart::Done;
+                    return false;
+                }
+                if blocked {
+                    *self = AutoStart::Cooldown { ended: now, attempts };
+                    return false;
+                }
+                if now.saturating_sub(ended) >= Self::RETRY_US {
+                    if attempts < Self::MAX_ATTEMPTS {
+                        let next = attempts + 1;
+                        *self = AutoStart::Pulsing { start: now, attempts: next };
+                        tracing::info!(
+                            attempt = next,
+                            "startup: retrying auto-advance on blank IIS screen"
+                        );
+                        return true;
+                    }
+                    *self = AutoStart::Done;
+                }
+                false
+            }
+        }
+    }
+}
+
 struct State {
     mapped: bool,
+    auto_start: AutoStart,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -873,6 +984,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                auto_start: AutoStart::Idle,
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1015,7 +1127,22 @@ impl State {
             let pad_confirm = pads.iter().flatten().any(|p| p.buttons & (A | MENU) != 0);
             if enter_or_space || pad_confirm {
                 larp_gpu::overlay::dismiss_startup_ready();
+                self.auto_start = AutoStart::Done;
             }
+        }
+        let auto_pulse = self.auto_start.step(
+            now,
+            larp_gpu::overlay::startup_ready_shown(),
+            blocked,
+            AutoStart::enabled(),
+        );
+        if auto_pulse && !keys.iter().any(|k| k.virtual_key == 0x0D) {
+            keys.push(KeyState {
+                scan_code: 0x1C,
+                code_point: 0x0D,
+                virtual_key: 0x0D,
+                dead_key: false,
+            });
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1024,7 +1151,10 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        if auto_pulse {
+            typed.buttons |= A;
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1999,5 +2129,37 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod auto_start_tests {
+    use super::AutoStart;
+
+    #[test]
+    fn waits_pulses_once_and_disarms_once_dismissed() {
+        let mut a = AutoStart::Idle;
+        assert!(!a.step(0, false, false, true));
+        // Armed when startup_ready shows.
+        assert!(!a.step(100_000, true, false, true));
+        // Still waiting before WAIT_US.
+        assert!(!a.step(400_000, true, false, true));
+        // Pulses cleanly after WAIT_US for PULSE_US.
+        assert!(a.step(450_000, true, false, true));
+        assert!(a.step(550_000, true, false, true));
+        // Releases cleanly after PULSE_US.
+        assert!(!a.step(620_000, true, false, true));
+        // Dismissed by game transition -> permanently disarmed.
+        assert!(!a.step(700_000, false, false, true));
+        assert_eq!(a, AutoStart::Done);
+        assert!(!a.step(5_000_000, true, false, true));
+    }
+
+    #[test]
+    fn disabled_mode_never_pulses() {
+        let mut a = AutoStart::Idle;
+        assert!(!a.step(0, true, false, false));
+        assert_eq!(a, AutoStart::Done);
+        assert!(!a.step(1_000_000, true, false, false));
     }
 }

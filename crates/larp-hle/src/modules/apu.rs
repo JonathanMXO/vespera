@@ -359,6 +359,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     let (frames, bytes, input) = (result.frames, result.input_length, result.input);
     if error == S_OK {
         if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
+            larp_gpu::overlay::dismiss_startup_ready();
             tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
         }
         return;

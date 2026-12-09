@@ -177,6 +177,7 @@ extern "system" fn license_for_durables_async(
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());
+        larp_gpu::overlay::dismiss_startup_ready();
         tracing::info!(store_id = %id, owned, "store: durable licence asked");
     }
     drop(said);

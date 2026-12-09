@@ -59,6 +59,7 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    Quit,
     /// Keyboard driving (applies live when build 1.0.2.1 image base is registered).
     KeyboardDriving,
     /// Controls keybind profile (Classic PC, Modern PC, Custom).
@@ -89,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*theme", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*theme", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
         ],
     ),
     (
@@ -189,6 +190,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return vec![Item::Restart];
+                            }
+                            if k == "*quit" {
+                                return vec![Item::Quit];
                             }
                             if k == "*export" {
                                 return vec![Item::Export];
@@ -315,7 +319,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::ControlProfile => menu::set_profile(s, to),
-        Item::Restart | Item::Export | Item::Import | Item::ControlBind(_) | Item::ControlReset => {}
+        Item::Restart | Item::Quit | Item::Export | Item::Import | Item::ControlBind(_) | Item::ControlReset => {}
     }
 }
 
@@ -329,6 +333,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_quit = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -398,6 +403,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if !armed_quit {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
+                    } else {
+                        super::extra::quit();
                     }
                 }
             }
@@ -663,6 +677,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = !crate::vehicle::keyboard_driving_live() && on != crate::vehicle::keyboard_driving();
@@ -834,6 +856,12 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
