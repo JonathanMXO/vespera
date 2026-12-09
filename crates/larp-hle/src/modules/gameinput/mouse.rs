@@ -3044,8 +3044,11 @@ enum MapPhase {
 struct MapShortcut {
     prev_down: bool,
     phase: MapPhase,
-    /// When `M` started the open under way.
+    /// When `M` started the last open, and the `A` presses it made: kept
+    /// [`Self::OPEN_WINDOW_MS`] past the machine's end, since the pause
+    /// flags drop before the map's hooks see it open (Test #16 logged none).
     started: Option<Instant>,
+    presses: u8,
     /// The last open that reached the map: how long it took, and how many `A` presses.
     opened: Option<(std::time::Duration, u8)>,
 }
@@ -3060,6 +3063,8 @@ impl MapShortcut {
     const RETRY_WAIT_MS: u64 = 180;
     const CONFIRM_PULSE_MS: u64 = 140;
     const MAX_ATTEMPTS: u8 = 4;
+    /// How long after `M` a map that opens is counted as its open.
+    const OPEN_WINDOW_MS: u64 = 3_000;
 
     fn step(
         &mut self,
@@ -3072,24 +3077,20 @@ impl MapShortcut {
         let rising = down && !self.prev_down;
         self.prev_down = down;
         if map_open || cancel_pressed {
-            let attempts = match self.phase {
-                MapPhase::WaitMenu { attempts, .. } | MapPhase::ConfirmMap { attempts, .. } => attempts,
-                _ => 0,
-            };
             if let Some(t) = self.started.take()
                 && map_open
-                && attempts > 0
+                && self.presses > 0
+                && now.saturating_duration_since(t).as_millis() <= u128::from(Self::OPEN_WINDOW_MS)
             {
-                self.opened = Some((now.saturating_duration_since(t), attempts));
+                self.opened = Some((now.saturating_duration_since(t), self.presses));
             }
             self.phase = MapPhase::Idle;
             return None;
         }
         match self.phase {
             MapPhase::Idle => {
-                self.started = None;
                 if rising && !pause_open {
-                    self.started = Some(now);
+                    (self.started, self.presses) = (Some(now), 0);
                     self.phase = MapPhase::OpenMenu(now);
                     return Some(MENU);
                 }
@@ -3125,6 +3126,7 @@ impl MapShortcut {
                     }
                 };
                 if ready {
+                    self.presses = attempts + 1;
                     self.phase = MapPhase::ConfirmMap { start: now, attempts: attempts + 1 };
                     return Some(A);
                 }
@@ -3150,7 +3152,7 @@ impl MapShortcut {
 }
 
 static MAP_SHORTCUT: Mutex<MapShortcut> =
-    Mutex::new(MapShortcut { prev_down: false, phase: MapPhase::Idle, started: None, opened: None });
+    Mutex::new(MapShortcut { prev_down: false, phase: MapPhase::Idle, started: None, presses: 0, opened: None });
 
 /// Holds a short button pulse for mouse-wheel notches while the vehicle radio wheel is open,
 /// so every scroll step registers cleanly even at 20-30 native FPS.
@@ -4596,6 +4598,34 @@ mod tests {
         assert_eq!(s.opened, Some((std::time::Duration::from_millis(690), 2)));
         // Pressing M while already on the map leaves normal MENU to close it.
         assert_eq!(s.step(true, false, true, true, at(1100)), None);
+    }
+
+    #[test]
+    fn direct_map_shortcut_logs_a_map_that_shows_after_the_pause_flags_drop() {
+        let mut s = MapShortcut::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(s.step(true, false, false, false, t0), Some(MENU));
+        assert_eq!(s.step(false, false, false, true, at(20)), Some(0));
+        assert_eq!(s.step(false, false, false, true, at(260)), Some(A));
+        // The map takes it: the pause flags drop before its hooks see it.
+        assert_eq!(s.step(false, false, false, false, at(400)), None);
+        assert_eq!(s.phase, MapPhase::Idle);
+        assert_eq!(s.step(false, false, false, false, at(520)), None);
+        // Seen open: counted, once.
+        assert_eq!(s.step(false, false, true, false, at(600)), None);
+        assert_eq!(s.opened, Some((std::time::Duration::from_millis(600), 1)));
+        s.opened = None;
+        assert_eq!(s.step(false, false, true, false, at(700)), None);
+        assert_eq!(s.opened, None);
+        // A map opened long after an M that gave up is not counted.
+        let mut s = MapShortcut::default();
+        s.step(true, false, false, false, t0);
+        s.step(false, false, false, true, at(20));
+        s.step(false, false, false, true, at(260));
+        s.step(false, false, false, false, at(400));
+        s.step(false, false, true, false, at(4_000));
+        assert_eq!(s.opened, None);
     }
 
     #[test]
