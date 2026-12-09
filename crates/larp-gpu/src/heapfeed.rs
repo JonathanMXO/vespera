@@ -19,6 +19,19 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
+//! Where the host has GPU upload heaps (the card's memory over the large
+//! BAR), the card buffer is placed in one and mapped ([`InPlace`]): an
+//! announcement's bytes are taken from title memory straight into the card
+//! buffer where they go, under the feed's lock, and no copy is queued, so
+//! the copy queue records nothing for the heap (Test #10: 7,600 copies a
+//! frame at the median, 16,300 at most, 5.5-11.2 ms of the preparing spent
+//! recording them). The same bytes are written, the card's own ranges
+//! refused the same way; they reach the card when the announcement is made
+//! rather than at the next submission's copies, which is when the title
+//! states them final. The card buffer is the same buffer in the card's
+//! memory, so shaders read and write it as before and nothing is added to
+//! the card's memory. `LARP_FED_IN_PLACE=0` keeps the copy queue's path.
+//!
 //! The feed's lock protects what the feed holds; upload memory is made with
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
@@ -197,6 +210,69 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// The card buffer mapped for the CPU, where it is placed in a GPU upload
+/// heap (write-combined over the large BAR: written, never read): the
+/// feed writes each announced range into it where it goes, under its lock,
+/// and queues no copy ([`Feed::queue`]). `len` bytes from `data`.
+#[derive(Clone, Copy)]
+struct InPlace {
+    data: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping lives as long as the card buffer, which the feed
+// holds for the run (`FED`); it is written only under the feed's lock.
+unsafe impl Send for InPlace {}
+
+impl InPlace {
+    /// Where `len` bytes at offset `at` of the card buffer go in the
+    /// mapping, if they lie in it.
+    fn at(&self, at: usize, len: usize) -> Option<*mut u8> {
+        let end = at.checked_add(len)?;
+        (end <= self.len).then(|| self.data.wrapping_add(at))
+    }
+}
+
+/// The fed heap's card buffer mapped, if it is placed in a GPU upload heap
+/// (`crate::shadow`, `Shadow::fed_copy`); `None` for one in the card's own
+/// heap, or a mapping refused (its bytes then go up through the copy queue).
+fn map_in_place(shadow: &Shadow) -> Option<InPlace> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+    let buffer = &shadow.buffer;
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query of a live placed buffer.
+    unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.ok()?;
+    if heap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD {
+        return None;
+    }
+    // The CPU reads nothing of it.
+    let read = D3D12_RANGE { Begin: 0, End: 0 };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live buffer in a heap the CPU maps; mapped once, for the run.
+    if let Err(e) = unsafe { buffer.Map(0, Some(&read), Some(&mut data)) } {
+        tracing::warn!(error = %e, "the fed graphics heap: its card buffer could not be mapped; its bytes go up through the copy queue");
+        return None;
+    }
+    // SAFETY: a plain query of a live buffer.
+    let len = unsafe { buffer.GetDesc() }.Width as usize;
+    (!data.is_null()).then(|| InPlace { data: data.cast(), len })
+}
+
+/// Since the last line, of the ranges written in place ([`InPlace`]): the
+/// ranges, their bytes, and the microseconds announcements held the feed's
+/// lock.
+static IN_PLACE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the card buffer is written in place ([`fill`]).
+static IN_PLACE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether the fed heap's card buffer is to be placed in a GPU upload heap
+/// and written in place, where the host has one (`LARP_FED_IN_PLACE`, on
+/// unless `0`).
+pub(crate) fn in_place_wanted() -> bool {
+    crate::perf_flags::opt_fed_in_place()
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -217,6 +293,9 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The card buffer mapped, where it is written in place: then nothing
+    /// is queued or staged.
+    in_place: Option<InPlace>,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -235,18 +314,25 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            in_place: None,
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -385,25 +471,94 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// Written in place ([`InPlace`]): the bytes go straight into the card
+    /// buffer at their offset, nothing is cut or queued, and it never wants
+    /// upload memory.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(card) = self.in_place {
+            let Some(dst) = card.at(from - start, to - from) else {
+                outside_the_mapping(from - start, to - from, card.len);
+                return Ok(());
+            };
+            self.take_into(start, from, to, dst);
+            IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
+            IN_PLACE[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        self.take_into(start, from, to, data);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        Ok(())
+    }
+
+    /// Title bytes `[from, to)` of the heap into `dst` (upload memory, or
+    /// the card buffer mapped: write-combined, not read back). With the
+    /// check: taken into the model, and from there into `dst`.
+    fn take_into(&mut self, start: usize, from: usize, to: usize, dst: *mut u8) {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            // SAFETY: `dst` is mapped memory of `to - from` bytes, apart
+            // from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return;
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        let _ = start;
+        take(from, dst, to - from);
     }
+
+    /// An announcement `event`'s bytes `[from, to)` of the heap (cut to it,
+    /// `from < to`) but the card's own ranges ([`cards_own`]), each piece
+    /// taken and its copy queued or written in place ([`Feed::queue`]):
+    /// the bytes kept, and where a piece wants upload memory not yet made,
+    /// what is wanted and where that piece begins (the pieces before it are
+    /// done, it and those after it are not).
+    fn announce(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        event: Event,
+        made: &mut Option<Made>,
+    ) -> (usize, Option<(Want, usize)>) {
+        let pieces = outside(from, to, &self.cards_own);
+        let mut kept = 0;
+        for (a, b) in pieces {
+            match self.queue(start, a, b, made) {
+                Ok(()) => {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    // With the check: the differing runs this covers are stated.
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = self {
+                        follow.stated(a, b, event, model, start);
+                    }
+                }
+                Err(want) => return (kept, Some((want, a))),
+            }
+        }
+        (kept, None)
+    }
+}
+
+/// A range of the heap past the card buffer's mapping was not written (said
+/// once; the mapping covers the heap's whole title buffer, so never).
+fn outside_the_mapping(at: usize, len: usize, mapped: usize) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("the fed graphics heap: {len} bytes at {at:#x} lie past its mapping of {mapped:#x} bytes, not written (said once)")
+    });
+}
+
+/// After ranges are written in place: the CPU's write-combined stores into
+/// the card buffer leave this core before the feed's lock is let go, so a
+/// submission that follows has them in the card's memory.
+fn in_place_written() {
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -425,6 +580,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
+    // Mapped with no lock held (a host call).
+    let in_place = map_in_place(shadow);
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -436,7 +593,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        feed.in_place = in_place;
+        let queued = feed.queue(start, start, end, &mut made);
+        if in_place.is_some() {
+            in_place_written();
+        }
+        if let Err(want) = queued {
+            feed.in_place = None;
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -466,11 +629,17 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        IN_PLACE_ON.store(in_place.is_some(), Ordering::Relaxed);
         drop(feed);
         drop(made);
+        let how = if in_place.is_some() {
+            "written in place at the title's announcements (a GPU upload heap: no copies)"
+        } else {
+            "fed from title memory at the title's announcements through the copy queue"
+        };
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, {how}; nothing compared, \
+             nothing fetched back, no guards"
         );
         return true;
     }
@@ -661,26 +830,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                }
-            }
+            let kept;
+            (kept, wanted) = feed.announce(start, from, to, event, &mut made);
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -691,8 +842,16 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let in_place = feed.in_place.is_some();
+        if in_place {
+            in_place_written();
+        }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let held_us = held.elapsed().as_micros() as u64;
+        count(HELD_US, held_us);
+        if in_place {
+            IN_PLACE[2].fetch_add(held_us, Ordering::Relaxed);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1747,6 +1906,28 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// For the frame line, when the card buffer is written in place
+/// ([`InPlace`]): per frame, the ranges written and their megabytes, and the
+/// milliseconds announcements held the feed's lock (the cost the copy
+/// queue's recording had, now on the title's threads).
+pub(crate) fn in_place_line(frames: f64) {
+    let c = IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if IN_PLACE_ON.load(Ordering::Relaxed) {
+        tracing::info!("{}", in_place_words(c, frames));
+    }
+}
+
+fn in_place_words([ranges, bytes, held_us]: [u64; 3], frames: f64) -> String {
+    let per = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
+    format!(
+        "  the fed graphics heap written in place (a GPU upload heap, no copies), per frame: {:.0} ranges, {:.2} MB; \
+         the feed's lock held by announcements {:.2} ms",
+        per(ranges),
+        per(bytes) / 1e6,
+        per(held_us) / 1e3,
+    )
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -2162,5 +2343,98 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// What the card holds before the feed writes: bytes the card wrote
+    /// (a shader's), which only an announcement outside the card's own
+    /// ranges may replace.
+    const CARDS: u8 = 0xEE;
+
+    /// Title memory of `len` bytes of a known pattern, and a card buffer of
+    /// the same size full of [`CARDS`], with a feed that writes it in place.
+    fn in_place_feed(len: usize) -> (Vec<u8>, Vec<u8>, Feed) {
+        let title: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card = vec![CARDS; len];
+        let mut feed = Feed::new();
+        feed.in_place = Some(InPlace { data: card.as_mut_ptr(), len: card.len() });
+        (title, card, feed)
+    }
+
+    #[test]
+    fn in_place_writes_each_range_where_it_goes_and_queues_nothing() {
+        let (title, card, mut feed) = in_place_feed(4096);
+        let start = title.as_ptr() as usize;
+        let mut made = None;
+        // Odd sizes and offsets, one byte, the first and the last bytes.
+        let ranges = [(0, 1), (3, 19), (100, 357), (1024, 3000), (4095, 4096)];
+        for (a, b) in ranges {
+            assert!(feed.queue(start, start + a, start + b, &mut made).is_ok());
+        }
+        assert!(feed.queued.is_empty(), "nothing goes to the copy queue");
+        assert!(made.is_none());
+        for (i, (&is, &was)) in card.iter().zip(&title).enumerate() {
+            let written = ranges.iter().any(|&(a, b)| (a..b).contains(&i));
+            assert_eq!(is, if written { was } else { CARDS }, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn in_place_never_writes_the_card_s_own_ranges() {
+        let (title, card, mut feed) = in_place_feed(8192);
+        let start = title.as_ptr() as usize;
+        let own = [(512, 1024), (2048, 2050), (6000, 8192)];
+        feed.cards_own = own.iter().map(|&(a, b)| (start + a, start + b)).collect();
+        let mut made = None;
+        let (kept, wanted) = feed.announce(start, start + 256, start + 7000, Event::WriteBack, &mut made);
+        assert!(wanted.is_none(), "written in place, it never wants upload memory");
+        assert_eq!(kept, (7000 - 256) - (1024 - 512) - (2050 - 2048) - (7000 - 6000));
+        assert!(feed.queued.is_empty());
+        for (i, (&is, &was)) in card.iter().zip(&title).enumerate() {
+            let announced = (256..7000).contains(&i);
+            let cards = own.iter().any(|&(a, b)| (a..b).contains(&i));
+            let expected = if announced && !cards { was } else { CARDS };
+            assert_eq!(is, expected, "byte {i}: the card's own bytes stay the card's");
+        }
+    }
+
+    #[test]
+    fn a_range_past_the_mapping_is_not_written() {
+        let card = InPlace { data: std::ptr::null_mut::<u8>().wrapping_add(0x1000), len: 64 };
+        assert_eq!(card.at(0, 0), Some(card.data));
+        assert_eq!(card.at(64, 0), Some(card.data.wrapping_add(64)));
+        assert_eq!(card.at(63, 1), Some(card.data.wrapping_add(63)));
+        assert_eq!(card.at(0, 64), Some(card.data));
+        assert_eq!(card.at(64, 1), None);
+        assert_eq!(card.at(1, 64), None);
+        assert_eq!(card.at(usize::MAX, 2), None);
+        // Through the feed: nothing written, nothing queued.
+        let (title, card, mut feed) = in_place_feed(64);
+        feed.in_place = Some(InPlace { data: feed.in_place.unwrap().data, len: 32 });
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 16, start + 48, &mut None).is_ok());
+        assert!(feed.queued.is_empty());
+        assert!(card.iter().all(|&b| b == CARDS));
+    }
+
+    #[test]
+    fn without_in_place_a_range_wants_upload_memory_and_nothing_is_taken() {
+        let title = vec![1u8; 256];
+        let start = title.as_ptr() as usize;
+        let mut feed = Feed::new();
+        let mut made = None;
+        // No arena yet: the first piece wants one, and says where it begins.
+        let (kept, wanted) = feed.announce(start, start + 16, start + 128, Event::Material, &mut made);
+        assert_eq!(kept, 0);
+        assert_eq!(wanted.map(|w| w.1), Some(start + 16));
+        assert!(feed.queued.is_empty());
+    }
+
+    #[test]
+    fn the_in_place_line_is_per_frame() {
+        let line = in_place_words([76_000, 52_000_000, 3_500], 10.0);
+        assert!(line.contains("per frame: 7600 ranges, 5.20 MB;"), "{line}");
+        assert!(line.contains("lock held by announcements 0.35 ms"), "{line}");
+        let none = in_place_words([5, 5, 5], 0.0);
+        assert!(none.contains("0 ranges, 0.00 MB") && none.contains("0.00 ms"), "{none}");
     }
 }

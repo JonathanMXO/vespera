@@ -14249,6 +14249,7 @@ impl Meter {
                     line_frames
                 )
             );
+            crate::heapfeed::in_place_line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15809,6 +15810,25 @@ impl Host {
         }
     }
 
+    /// Whether the host has GPU upload heaps (`GPUUploadHeapSupported`: the
+    /// card's memory over the large BAR, which the CPU maps write-combined
+    /// and shaders read and write as the card's own). Asked once.
+    pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
@@ -16071,15 +16091,26 @@ impl Host {
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     /// The heap is counted in `pool` (`crate::hostmem`).
+    ///
+    /// `cpu_maps`: the heap is a GPU upload heap (the card's memory over the
+    /// large BAR, write-combined for the CPU), so the buffer can be mapped
+    /// and written by the CPU in place; only where the host has such heaps
+    /// ([`Host::gpu_upload_heaps`]). `None` if it could not be made.
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        cpu_maps: bool,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: if cpu_maps { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT },
                 ..Default::default()
             },
             Alignment: 0,
@@ -16091,7 +16122,11 @@ impl Host {
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
-                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                tracing::warn!(
+                    size,
+                    cpu_maps,
+                    "host buffers: no heap in the card's memory for an unordered-access buffer"
+                );
                 return None;
             }
         };

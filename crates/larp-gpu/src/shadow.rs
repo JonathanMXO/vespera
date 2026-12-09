@@ -2392,9 +2392,23 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
+    ///
+    /// Where the host has GPU upload heaps and the feed writes in place
+    /// (`crate::heapfeed::in_place_wanted`), the host heap is one: the same
+    /// bytes in the card's memory, which the feed maps and writes at each
+    /// announcement instead of queueing copies (`crate::heapfeed::fill`).
+    /// Otherwise, or if that heap cannot be made, a heap of the card's own.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let pool = crate::hostmem::Pool::FedHeap;
+        let mapped = (crate::heapfeed::in_place_wanted() && host.gpu_upload_heaps())
+            .then(|| host.uav_buffer_in_heap(pool, size, LEAD, true))
+            .flatten();
+        let (buffer, heap) = match mapped {
+            Some(made) => made,
+            None => host.uav_buffer_in_heap(pool, size, LEAD, false)?,
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
