@@ -35,6 +35,16 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// The fed graphics heap in a GPU upload heap, written in place by the CPU
+/// at each announcement instead of through the copy queue
+/// (`crate::heapfeed`). `LARP_FED_IN_PLACE=0` keeps the copy queue's path,
+/// for A/B against it.
+#[inline]
+pub(crate) fn opt_fed_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FED_IN_PLACE", "fed graphics heap written in place (GPU upload heap)")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
