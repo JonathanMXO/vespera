@@ -17,7 +17,9 @@
 //! - the wheel zooms around the cursor (`LARP_MAP_WHEEL_INVERT=1` turns
 //!   it around); in an interior, wheel down leaves the interior view;
 //! - a middle click presses X, a right click B (back), the side buttons LB
-//!   and RB.
+//!   and RB;
+//! - the drag and the wheel set the map's own pan and zoom sounds, as the
+//!   pad's stick and triggers do.
 //!
 //! `LARP_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
 //! cursor shows, moving the mouse does nothing on the map, the map is moved
@@ -87,6 +89,16 @@ const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// The map's zoom sound level (`MapInputHandler` passes the zoom factor, at most 1).
+const MAP_SFX_ZOOM: usize = 0x043d_da90;
+const MAP_SFX_ZOOM_PROLOGUE: [u8; 12] = [0xc6, 0x05, 0xa4, 0x60, 0x76, 0x06, 0x01, 0xc5, 0xe8, 0x57, 0xd2, 0xc5];
+/// The map's pan sound level (`MapInputHandler` passes the pan's length; the
+/// title multiplies it by the tunable at `MAP_SFX_PAN_SCALE` and keeps 0 to 1).
+/// The bytes also hold that tunable's address.
+const MAP_SFX_PAN: usize = 0x043d_dad0;
+const MAP_SFX_PAN_PROLOGUE: [u8; 14] = [0x0f, 0xb6, 0x0d, 0x35, 0x48, 0x90, 0x05, 0x48, 0x8d, 0x05, 0x22, 0x48, 0x90, 0x05];
+/// The pan sound's tunable: two `f32` values, the one in use chosen by the byte at `+0xc`.
+const MAP_SFX_PAN_SCALE: usize = 0x09ce_2300;
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
@@ -163,6 +175,8 @@ static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
+static SFX_OK: AtomicBool = AtomicBool::new(false);
+static SFX: Mutex<MapSfx> = Mutex::new(MapSfx::new());
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_DRAG: AtomicBool = AtomicBool::new(false);
@@ -342,6 +356,7 @@ fn forget_map() {
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    *lock(&SFX) = MapSfx::new();
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -566,6 +581,95 @@ unsafe fn after_pan_or_zoom(base: usize, map_cam: u64, handler: u64) {
     }
 }
 
+/// The map's own pan and zoom sounds. `MapInputHandler` sets their levels
+/// each frame the pad pans or zooms; the mouse moves the `MapCam` directly,
+/// so the levels are set here: the zoom factor held a little after each
+/// wheel notch (a short trigger pull), the pan level from the cursor's
+/// speed, eased out so a drag that skips a frame does not chop the sound.
+struct MapSfx {
+    last: Option<Instant>,
+    pan: f32,
+    zoom: Option<(f32, Instant)>,
+}
+
+impl MapSfx {
+    /// How long one wheel notch keeps the zoom sound.
+    const ZOOM_HOLD_MS: u64 = 150;
+    /// Cursor speed (screen fractions per second) at which the pan sound is full.
+    const PAN_FULL_SPEED: f32 = 1.0;
+    /// How fast the pan sound eases out once the cursor stops (level per second).
+    const PAN_FADE_PER_S: f32 = 6.0;
+    /// A gap this long between map frames (the map closed, a hitch) starts over.
+    const GAP_MS: u64 = 250;
+
+    const fn new() -> Self {
+        Self { last: None, pan: 0.0, zoom: None }
+    }
+
+    /// One map frame: how far the mouse dragged the map (cursor distance in
+    /// screen fractions) and the zoom factor applied, if any. Returns the
+    /// zoom and pan levels to set this frame (`None`: leave it silent).
+    fn frame(&mut self, moved: f32, zoom: Option<f32>, now: Instant) -> (Option<f32>, Option<f32>) {
+        let gap = self.last.map(|t| now.saturating_duration_since(t));
+        self.last = Some(now);
+        let secs = match gap {
+            Some(d) if d.as_millis() < u128::from(Self::GAP_MS) => d.as_secs_f32().max(1.0 / 480.0),
+            _ => {
+                self.pan = 0.0;
+                self.zoom = None;
+                1.0 / 60.0
+            }
+        };
+        let speed = if moved.is_finite() && moved > 0.0 { (moved / secs / Self::PAN_FULL_SPEED).min(1.0) } else { 0.0 };
+        self.pan = speed.max(self.pan - Self::PAN_FADE_PER_S * secs).max(0.0);
+        if let Some(f) = zoom.filter(|f| f.is_finite() && *f > 0.0) {
+            // What the title passes: the factor, at most 1.
+            self.zoom = Some((f.min(1.0), now + std::time::Duration::from_millis(Self::ZOOM_HOLD_MS)));
+        }
+        let zoom = match self.zoom {
+            Some((f, until)) if now < until => Some(f),
+            _ => {
+                self.zoom = None;
+                None
+            }
+        };
+        (zoom, (self.pan > 0.0).then_some(self.pan))
+    }
+}
+
+/// What to hand the pan sound so that, after the title multiplies it by
+/// its tunable (`values[index]`), the sound's level is `level`.
+fn pan_sfx_value(level: f32, values: [f32; 2], index: u8) -> Option<f32> {
+    let scale = *values.get(usize::from(index))?;
+    (scale.is_finite() && scale > 0.0 && level.is_finite()).then(|| level.clamp(0.0, 1.0) / scale)
+}
+
+/// Sets the map's pan and zoom sound levels for this frame, on the title's
+/// map thread (where `MapInputHandler` sets them for the pad).
+unsafe fn feed_map_sfx(base: usize, moved: f32, zoom: Option<f32>) {
+    if !SFX_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    let (zoom, pan) = lock(&SFX).frame(moved, zoom, Instant::now());
+    type SfxLevelFn = unsafe extern "C" fn(f32);
+    // SAFETY: both setters' bytes matched at install (they only store the
+    // level and a flag); the tunable is a `.data` global of that build.
+    unsafe {
+        if let Some(z) = zoom {
+            let set_zoom: SfxLevelFn = std::mem::transmute(base + MAP_SFX_ZOOM);
+            set_zoom(z);
+        }
+        if let Some(level) = pan {
+            let at = base + MAP_SFX_PAN_SCALE;
+            let values = [(at as *const f32).read_unaligned(), ((at + 4) as *const f32).read_unaligned()];
+            if let Some(v) = pan_sfx_value(level, values, ((at + 0xc) as *const u8).read()) {
+                let set_pan: SfxLevelFn = std::mem::transmute(base + MAP_SFX_PAN);
+                set_pan(v);
+            }
+        }
+    }
+}
+
 fn take_map_inputs() -> (Option<DragStep>, i32) {
     (lock(&DRAG_STEP).take(), WHEEL_DELTA.swap(0, Ordering::AcqRel))
 }
@@ -603,10 +707,13 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let (drag_step, wheel_delta) = take_map_inputs();
     let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
+        // SAFETY: the title's map thread, with a validated live map.
+        unsafe { feed_map_sfx(base, 0.0, None) };
         return;
     }
 
-    let _ = std::panic::catch_unwind(|| {
+    let fed = std::panic::catch_unwind(|| {
+        let (mut moved, mut zoomed) = (0.0_f32, None);
         // SAFETY: `handler` and `rax` are validated this frame, and every
         // helper's prologue matched at install.
         unsafe {
@@ -637,7 +744,9 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     let delta = AlignedVec4([world[0], world[1], 0.0, 0.0]);
                     type AddTargetDeltaFn = unsafe extern "C" fn(u64, *const [f32; 4]) -> u8;
                     let add_delta: AddTargetDeltaFn = std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
-                    let _ = add_delta(rax, &delta.0);
+                    if add_delta(rax, &delta.0) != 0 {
+                        moved = (drag.cur_norm[0] - drag.prev_norm[0]).hypot(drag.cur_norm[1] - drag.prev_norm[1]);
+                    }
                     after_pan_or_zoom(base, rax, handler);
                     if !LOGGED_DRAG.swap(true, Ordering::Relaxed) {
                         tracing::info!(
@@ -678,7 +787,9 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         let pivot = AlignedVec4([nx, ny, 0.0, 0.0]);
                         type ZoomStepPivotFn = unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
                         let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
-                        let _ = zoom_step(rax, factor, &pivot.0);
+                        if zoom_step(rax, factor, &pivot.0) != 0 {
+                            zoomed = Some(factor);
+                        }
                         after_pan_or_zoom(base, rax, handler);
                         if !LOGGED_ZOOM.swap(true, Ordering::Relaxed) {
                             tracing::info!(wheel_delta, factor, nx, ny, "mouse and keyboard: map zoomed at the cursor");
@@ -687,7 +798,11 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 }
             }
         }
+        (moved, zoomed)
     });
+    let (moved, zoomed) = fed.unwrap_or((0.0, None));
+    // SAFETY: the title's map thread, with a validated live map.
+    unsafe { feed_map_sfx(base, moved, zoomed) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,6 +1220,10 @@ pub unsafe fn install(base: usize) {
         && bytes_match(base, MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
         && bytes_match(base, MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
     HELPERS_OK.store(helpers_ok, Ordering::Release);
+    let sounds_ok = bytes_match(base, MAP_SFX_ZOOM, &MAP_SFX_ZOOM_PROLOGUE)
+        && bytes_match(base, MAP_SFX_PAN, &MAP_SFX_PAN_PROLOGUE)
+        && MAP_SFX_PAN_SCALE + 0x10 <= image_size(base);
+    SFX_OK.store(sounds_ok, Ordering::Release);
     let cursor_kept = helpers_ok
         // SAFETY: the caller's promise; `redirect_call` checks the call's target.
         && match unsafe {
@@ -1121,6 +1240,7 @@ pub unsafe fn install(base: usize) {
         zoom_ok,
         raycast_ok,
         helpers_ok,
+        sounds_ok,
         cursor_kept,
         drag_sens = *DRAG_SENS,
         "mouse and keyboard: map mouse hooks installed (click = A, drag pans, wheel zooms, right click = B)"
@@ -1130,6 +1250,50 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_sounds_follow_the_wheel_and_the_drag_then_ease_out() {
+        let mut s = MapSfx::new();
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        // Nothing moved: silent.
+        assert_eq!(s.frame(0.0, None, t0), (None, None));
+        // A wheel notch in (factor 1.24): the zoom sound at 1, held ~150 ms.
+        assert_eq!(s.frame(0.0, Some(1.24), at(16)), (Some(1.0), None));
+        assert_eq!(s.frame(0.0, None, at(150)), (Some(1.0), None));
+        assert_eq!(s.frame(0.0, None, at(170)), (None, None));
+        // Out (factor 0.806): passed as it is, as the title does.
+        assert_eq!(s.frame(0.0, Some(0.806), at(186)).0, Some(0.806));
+        // A fast drag (a full screen in a second, or more) is full.
+        let mut s = MapSfx::new();
+        assert_eq!(s.frame(0.0, None, t0), (None, None));
+        assert_eq!(s.frame(0.02, None, at(16)).1, Some(1.0));
+        // A slow one is quieter.
+        let (_, slow) = s.frame(0.002, None, at(32));
+        assert!(slow.is_some_and(|l| l > 0.0 && l < 1.0), "{slow:?}");
+        // A frame without movement eases out instead of cutting the sound...
+        let mut s = MapSfx::new();
+        s.frame(0.0, None, t0);
+        s.frame(0.02, None, at(16));
+        let (_, easing) = s.frame(0.0, None, at(32));
+        assert!(easing.is_some_and(|l| l > 0.5 && l < 1.0), "{easing:?}");
+        // ...and is silent ~170 ms after the cursor stops.
+        assert_eq!(s.frame(0.0, None, at(200)), (None, None));
+        // A long gap (the map closed) starts over silent.
+        s.frame(0.02, None, at(216));
+        assert_eq!(s.frame(0.0, None, at(900)), (None, None));
+    }
+
+    #[test]
+    fn pan_sound_undoes_the_titles_tunable() {
+        // The title multiplies by values[index] (30 by default) and keeps 0..1.
+        let v = pan_sfx_value(0.6, [30.0, 1.0], 0).unwrap();
+        assert!((v * 30.0 - 0.6).abs() < 1e-6, "{v}");
+        assert_eq!(pan_sfx_value(2.0, [0.0, 4.0], 1), Some(0.25));
+        assert_eq!(pan_sfx_value(0.5, [30.0, 1.0], 2), None);
+        assert_eq!(pan_sfx_value(0.5, [0.0, 1.0], 0), None);
+        assert_eq!(pan_sfx_value(0.5, [f32::NAN, 1.0], 0), None);
+    }
 
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
