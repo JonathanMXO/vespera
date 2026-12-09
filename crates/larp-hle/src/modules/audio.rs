@@ -926,6 +926,16 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        // The mixer took up to the decoder's write block: nothing decoded
+        // is left for its next read (the voice not at its end).
+        let slot = &self.slots[index as usize];
+        if blocks > 0
+            && context.field(0, 27, 5) % size == read
+            && slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
+            && slot.voice.try_lock().is_ok_and(|v| v.as_ref().is_some_and(|v| !v.ended))
+        {
+            count(RINGS_EMPTIED, 1);
+        }
         drop(taken);
         wake_decoder();
     }
@@ -1231,23 +1241,25 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: highest, 2). The GPU's helper
+/// and submission threads run above normal (`LARP_HELPER_PRIORITY=1`), and
+/// on a CPU of 8 cores their ten-odd threads starved the decoder: a voice's
+/// output ring ran dry under a submission's load and the audio lagged and
+/// stuttered (#1970). At the helpers' level (1) it took its turn again, but
+/// tied with them: driving on a 6-core CPU (Test #16, 400 texture copies
+/// and 11,000 heap ranges a frame) the audio still broke up for fractions
+/// of a second. One step above them it wakes ahead of them; it decodes
+/// only until the rings are full and then sleeps, so it takes no more of
+/// the CPU than before. A user of many cores who rather keeps the decoder
+/// out of the way of everything sets 0. If the thread does not start, the
+/// log says so and there is nothing to wake. How late it woke and the rings
+/// the mixer emptied are in the audio line ([`audio_line`]).
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+        let priority = decoder_priority(std::env::var("LARP_XMA_PRIORITY").ok().as_deref());
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
@@ -1263,7 +1275,10 @@ fn wake_decoder() {
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
+                    let pass = Instant::now();
                     xma().pump(&mut busy);
+                    most(PASS_MOST_US, pass.elapsed().as_micros() as u64);
+                    audio_line();
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }
@@ -1273,6 +1288,15 @@ fn wake_decoder() {
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
                     PARKED.store(false, Ordering::Release);
+                    let woken = WOKEN_AT_US.swap(0, Ordering::AcqRel);
+                    if woken != 0 {
+                        let late = now_us().saturating_sub(woken);
+                        count(WAKES, 1);
+                        most(WAKE_MOST_US, late);
+                        if late >= WAKE_LATE_US {
+                            count(WAKES_LATE, 1);
+                        }
+                    }
                 }
             }))
     }) else {
@@ -1280,8 +1304,80 @@ fn wake_decoder() {
     };
     DIRTY.store(true, Ordering::SeqCst);
     if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
+        let _ = WOKEN_AT_US.compare_exchange(0, now_us().max(1), Ordering::AcqRel, Ordering::Relaxed);
         thread.unpark();
     }
+}
+
+/// The decoder thread's priority from `LARP_XMA_PRIORITY` ([`wake_decoder`]):
+/// -2 to 2, highest (2) when not given or not a number.
+fn decoder_priority(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse::<i32>().ok()).map_or(2, |p| p.clamp(-2, 2))
+}
+
+/// When a sleeping decoder was last asked to wake, in microseconds from
+/// [`now_us`]'s start (0: none pending).
+static WOKEN_AT_US: AtomicU64 = AtomicU64::new(0);
+
+/// The audio line's figures since the last line ([`audio_line`]).
+static FIGURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Wakes of the sleeping decoder, the latest of them, those of
+/// [`WAKE_LATE_US`] or more, its longest pass, and the rings of voices not
+/// at their end the mixer emptied (read up to the decoder's write block).
+const WAKES: usize = 0;
+const WAKE_MOST_US: usize = 1;
+const WAKES_LATE: usize = 2;
+const PASS_MOST_US: usize = 3;
+const RINGS_EMPTIED: usize = 4;
+/// A wake this late is more than an output block at 48 kHz (2.7 ms).
+const WAKE_LATE_US: u64 = 4_000;
+/// How often the audio line is written.
+const LINE_EVERY_US: u64 = 30_000_000;
+
+fn count(what: usize, n: u64) {
+    FIGURES[what].fetch_add(n, Ordering::Relaxed);
+}
+
+fn most(what: usize, v: u64) {
+    FIGURES[what].fetch_max(v, Ordering::Relaxed);
+}
+
+fn now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Every [`LINE_EVERY_US`], from the decoder thread: how its wakes and
+/// passes went and what the audio decoder's commands cost the title
+/// (`super::apu::figures`), so a stutter in a run's log can be told apart:
+/// a decoder woken late, rings the mixer emptied, or decoding held up.
+fn audio_line() {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let now = now_us();
+    let last = WRITTEN.load(Ordering::Relaxed);
+    if now < last + LINE_EVERY_US || WRITTEN.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let f: [u64; 5] = std::array::from_fn(|i| FIGURES[i].swap(0, Ordering::Relaxed));
+    let [commands, processed, process_us, process_most, wait_most, waits_long] = super::apu::figures();
+    tracing::info!(
+        "audio: XMA decoder woken {} times, the latest {:.1} ms, {} of them {} ms or later; its longest pass {:.1} ms; \
+         {} rings of playing voices emptied by the mixer; the audio decoder's commands {} ({} of them decoding or \
+         converting, {:.1} ms in all, the longest {:.2} ms), the longest wait for a connection {:.2} ms, {} waits of 1 \
+         ms or more",
+        f[WAKES],
+        f[WAKE_MOST_US] as f64 / 1e3,
+        f[WAKES_LATE],
+        WAKE_LATE_US / 1000,
+        f[PASS_MOST_US] as f64 / 1e3,
+        f[RINGS_EMPTIED],
+        commands,
+        processed,
+        process_us as f64 / 1e3,
+        process_most as f64 / 1e3,
+        wait_most as f64 / 1e3,
+        waits_long,
+    );
 }
 
 /// The decoder thread `spawned`, if it started. One that did not start is
@@ -1589,6 +1685,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_xma_decoder_runs_one_step_above_the_gpu_helpers_by_default() {
+        // Not given (or not a number): highest, above LARP_HELPER_PRIORITY=1.
+        assert_eq!(decoder_priority(None), 2);
+        assert_eq!(decoder_priority(Some("fast")), 2);
+        // Given: as asked, within Windows' -2..2 steps.
+        assert_eq!(decoder_priority(Some(" 1 ")), 1);
+        assert_eq!(decoder_priority(Some("0")), 0);
+        assert_eq!(decoder_priority(Some("9")), 2);
+        assert_eq!(decoder_priority(Some("-7")), -2);
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
