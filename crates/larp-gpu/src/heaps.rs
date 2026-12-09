@@ -42,6 +42,14 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! Past the layer's target the spare of the card's memory goes back too
+//! once it has stayed empty [`SPARE_IDLE`] ([`trim_card_spare`], once a
+//! second): on a 6 GB card the use stays past the target, and a spare of
+//! 128 MiB kept there is memory the textures the title shows lose to the
+//! PC's (Test #16: the card's use from 5,890 to 6,018 MB of 5,920 at a heap
+//! made, the frame from 24 to 305 ms on the card). Empty that long, it is
+//! no boundary a frame's buffers cross every frame.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -91,6 +99,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Since when it is empty, kept as its kind's spare.
+    empty_since: Option<std::time::Instant>,
 }
 
 impl Heap {
@@ -160,6 +170,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -206,7 +217,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -253,6 +264,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
+            if let Some(h) = pool.heaps[heap].as_mut().filter(|h| h.empty()) {
+                h.empty_since.get_or_insert_with(std::time::Instant::now);
+            }
             None
         }
     };
@@ -263,6 +277,46 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// How long the card's spare heap stays empty, past the target, before it
+/// goes back ([`trim_card_spare`]).
+const SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a spare empty since `since` goes back at `now`, the card's use
+/// past the layer's target or not (`over`).
+fn spare_goes_back(since: Option<std::time::Instant>, over: bool, now: std::time::Instant) -> bool {
+    over && since.is_some_and(|t| now.saturating_duration_since(t) >= SPARE_IDLE)
+}
+
+/// Once a second: past the target (`over`), the card's empty heap of placed
+/// buffers kept as the spare goes back once it has stayed empty
+/// [`SPARE_IDLE`] (module comment, "Heaps go back"). True if one went.
+pub(crate) fn trim_card_spare(over: bool) -> bool {
+    let now = std::time::Instant::now();
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let at = pool
+            .heaps
+            .iter()
+            .position(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(h.empty_since, over, now)));
+        at.and_then(|i| pool.heaps[i].take())
+    };
+    // Dropped outside the lock: the host's release of the heap.
+    let Some(h) = released else { return false };
+    crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(h);
+    true
+}
+
+/// The card's heaps of placed buffers: how many, how many empty, and their
+/// free bytes (for the account's line, `crate::hostmem`).
+pub(crate) fn card_heaps() -> [u64; 3] {
+    let pools = pools();
+    let heaps = pools[Kind::Card as usize].heaps.iter().flatten();
+    heaps.fold([0, 0, 0], |[n, empty, free], h| [n + 1, empty + u64::from(h.empty()), free + h.free_bytes])
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -463,4 +517,24 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPARE_IDLE, spare_goes_back};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_card_spare_goes_back_past_the_target_once_empty_long_enough() {
+        let t0 = Instant::now();
+        let after = |d: Duration| t0 + d;
+        // Under the target it is kept, however long it is empty.
+        assert!(!spare_goes_back(Some(t0), false, after(Duration::from_secs(600))));
+        // Past it, not while it may be the boundary a frame's buffers cross...
+        assert!(!spare_goes_back(Some(t0), true, after(SPARE_IDLE - Duration::from_millis(1))));
+        // ...but once it has stayed empty that long.
+        assert!(spare_goes_back(Some(t0), true, after(SPARE_IDLE)));
+        // A heap with a piece taken is not empty: never.
+        assert!(!spare_goes_back(None, true, after(Duration::from_secs(600))));
+    }
 }
