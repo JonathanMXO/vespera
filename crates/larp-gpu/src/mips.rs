@@ -580,8 +580,9 @@ pub(crate) enum Op {
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Levels a change keeps, from the texture the handle showed into the
-    /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    /// change's: (source subresource, destination subresource). moved:
+    /// every level, of a move out of a nearly empty heap ([evacuate]).
+    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)>, moved: bool },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -1553,7 +1554,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources, moved: false });
                 }
             }
             None => {
@@ -2516,7 +2517,7 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
     }
     add(CARD_COPIES, subresources.len() as u64);
     add(CARD_BYTES, mv.bytes);
-    let ops = vec![Op::Copy { from: mv.old.clone(), into: mv.new.clone(), subresources }];
+    let ops = vec![Op::Copy { from: mv.old.clone(), into: mv.new.clone(), subresources, moved: true }];
     exchange(mv.handle, r, mv.first, mv.shape.clone(), mv.new.clone(), ops);
     if let Some(s) = r.shown_name.and_then(|name| store.by_name.get_mut(&name))
         && Arc::ptr_eq(&s.hosted, &mv.old)

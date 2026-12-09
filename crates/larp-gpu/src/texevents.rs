@@ -615,6 +615,12 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
     }
 
+    /// Whether something asked for the texture ([`Hosted::texture`]): it
+    /// was made, or the host had no memory for it.
+    pub(crate) fn asked(&self) -> bool {
+        self.made.get().is_some()
+    }
+
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
