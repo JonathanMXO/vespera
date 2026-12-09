@@ -1140,7 +1140,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            make_early(&hosted, d.upload.is_some(), crate::perf_flags::opt_mip_early_textures());
+            make_early(&hosted, d.upload.is_some());
             (id, d, shape, new, origin)
         }
     };
@@ -1188,20 +1188,21 @@ pub fn landed(into: Destination, ok: bool) {
 
 /// A change's host texture is made on the storage worker that detiled a
 /// read of it ([`landed`]), with no lock of the handles' held, if the read
-/// brought an upload into it and `on` (`LARP_MIP_EARLY_TEXTURES`). Else the
-/// drain that first records a copy into it makes it, on the submitting
-/// thread (`Host::mips_send`): Test #12 had 4.4-6.0 ms a frame there for
-/// 308-569 copies, and placing a texture can make a heap. (Counted as the
-/// texture thread's making, `crate::texevents::Maker::Thread`.)
-fn make_early(hosted: &Hosted, upload: bool, on: bool) {
-    if made_early(upload, on) {
+/// brought an upload into it. Else the drain that first records a copy into
+/// it makes it, on the submitting thread (`Host::mips_send`), where placing
+/// a texture can make a heap: Test #14's A/B had there 28 textures a frame
+/// (median, 1.2 ms) without this and 8 (0.3 ms) with it, the textures phase's
+/// 90th percentile 7.5 ms against 4.9. (Counted as the texture thread's
+/// making, `crate::texevents::Maker::Thread`.)
+fn make_early(hosted: &Hosted, upload: bool) {
+    if made_early(upload) {
         let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
 }
 
 /// Whether [`make_early`] makes the texture.
-fn made_early(upload: bool, on: bool) -> bool {
-    upload && on
+fn made_early(upload: bool) -> bool {
+    upload
 }
 
 #[cfg(test)]
@@ -1209,13 +1210,10 @@ mod early_tests {
     use super::made_early;
 
     #[test]
-    fn a_change_s_texture_is_made_early_only_for_an_upload_and_with_the_flag() {
-        assert!(made_early(true, true));
+    fn a_change_s_texture_is_made_early_only_for_an_upload() {
+        assert!(made_early(true));
         // A read that brought nothing detiled into it: left to the drain.
-        assert!(!made_early(false, true));
-        // `LARP_MIP_EARLY_TEXTURES=0`: as before.
-        assert!(!made_early(true, false));
-        assert!(!made_early(false, false));
+        assert!(!made_early(false));
     }
 }
 
@@ -2220,8 +2218,8 @@ const HURRY_MOVE_MOST: usize = 12;
 /// handles' copies, 4.4-6.0 ms of them. These let four or twelve plain
 /// textures move a pass as before; a pass of many-sliced ones stops
 /// earlier, the rest of its bytes carried to the next pass
-/// ([`refill`]'s tokens are not spent on them).
-/// `LARP_MOVE_COPIES_CAP=0` lifts it, for A/B.
+/// ([`refill`]'s tokens are not spent on them). Test #14 never met them
+/// (10 move copies a frame at most), so they only bound a burst.
 const MOVE_COPIES_MOST: usize = 64;
 const HURRY_MOVE_COPIES_MOST: usize = 144;
 const _: () = assert!(
@@ -2467,10 +2465,7 @@ fn evacuate(frame: u64) {
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (mut pace, hurry) = pace(policy.compact, free, mover.hurrying);
-        if !crate::perf_flags::opt_move_copies_cap() {
-            pace.copies_most = usize::MAX;
-        }
+        let (pace, hurry) = pace(policy.compact, free, mover.hurrying);
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -2671,8 +2666,8 @@ mod mover_tests {
         assert!(!within_copies(72, 72, MOVE_COPIES_MOST));
         assert!(within_copies(72, 72, HURRY_MOVE_COPIES_MOST));
         assert!(!within_copies(144, 72, HURRY_MOVE_COPIES_MOST));
-        // `LARP_MOVE_COPIES_CAP=0`.
-        assert!(within_copies(usize::MAX - 1, 1000, usize::MAX));
+        // The sum of copies does not overflow past the bound.
+        assert!(!within_copies(usize::MAX - 1, 1000, MOVE_COPIES_MOST));
         let (hurried, _) = pace(1, Some(HURRY_FROM), false);
         assert_eq!(hurried.copies_most, HURRY_MOVE_COPIES_MOST);
     }

@@ -1572,15 +1572,6 @@ fn tex_count(at: usize, n: u64) {
     }
 }
 
-/// The handles of `handles` named again after their first time.
-fn named_again(handles: &[u64]) -> u64 {
-    if handles.len() < 2 {
-        return 0;
-    }
-    let mut once = std::collections::HashSet::with_capacity(handles.len());
-    handles.iter().filter(|&&h| !once.insert(h)).count() as u64
-}
-
 /// Leaves out of `handles` those named again after their first time, the
 /// rest in their order; the number left out.
 fn once_each(handles: &mut Vec<u64>) -> u64 {
@@ -1721,7 +1712,7 @@ mod prep_parts_tests {
         COPY_CLASSES, CopyClass, PREP_COPY_CALLS, PREP_COPY_QUEUE, PREP_MIPS, PREP_OPEN_USES, PREP_PARTS,
         PREP_READBACK, PREP_SIGNAL, PREP_TAKE, PREP_TEXTURES, PREP_TILES, PREP_UPLOADS, PREP_WAITS, PREP_WATCH,
         PREP_DRAIN_SLOTS, PREP_DRAIN_UPLOADS, PREP_DUE, PREP_LINGER, PREP_MIP_COPIES, PREP_MIP_MADE, PREP_MIP_SENT,
-        named_again, once_each, prep_parts_line, tex,
+        once_each, prep_parts_line, tex,
     };
 
     #[test]
@@ -1734,14 +1725,9 @@ mod prep_parts_tests {
         let mut all = vec![9, 7, 8, 7, 7, 9, 5];
         assert_eq!(once_each(&mut all), 3);
         assert_eq!(all, [9, 7, 8, 5]);
-    }
-
-    #[test]
-    fn a_handle_named_again_is_counted_past_its_first_time() {
-        assert_eq!(named_again(&[]), 0);
-        assert_eq!(named_again(&[7]), 0);
-        assert_eq!(named_again(&[7, 8, 9]), 0);
-        assert_eq!(named_again(&[7, 8, 7, 7, 9, 8]), 3);
+        let mut distinct = vec![7, 8, 9];
+        assert_eq!(once_each(&mut distinct), 0);
+        assert_eq!(distinct, [7, 8, 9]);
     }
 
     #[test]
@@ -8183,13 +8169,8 @@ impl Host {
         let (mut mirrors, mut remakes) = (drained.mirrors, drained.remakes);
         // A slot named again in the same drain is made from the same record
         // and holds as at its first making, nothing between them changing
-        // either: made once (`LARP_DRAIN_ONCE`). A slot both mirrored and made
-        // again is still both.
-        let repeats = if crate::perf_flags::opt_drain_once() {
-            once_each(&mut mirrors) + once_each(&mut remakes)
-        } else {
-            named_again(&mirrors) + named_again(&remakes)
-        };
+        // either: made once. A slot both mirrored and made again is still both.
+        let repeats = once_each(&mut mirrors) + once_each(&mut remakes);
         tex_count(tex::DRAIN_REPEATS, repeats);
         for handle in mirrors {
             crate::descriptor::mirror_now(handle);

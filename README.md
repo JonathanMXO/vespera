@@ -17,7 +17,7 @@ Reference hardware: Ryzen 5 7535HS · RTX 4050 Laptop 6 GB · 16 GB RAM · 1080p
 - **UX:** native C# launcher (Vespera "Vice Noir" theme, 6 GB VRAM profile, folder pickers), redesigned `F9` overlay with RAM/VRAM, `F10` menu with live theme switcher and **Quit Game**, auto-advance past the blank startup screen once pipelines are ready, and per-session screenshot folders with an on-screen `F12` toast.
 - **Packaging:** a manifest-driven portable ZIP (`scripts/package-release.ps1`) that ships only the runtime, launcher, docs and notices, with SHA-256 verification.
 
-Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED`, `LARP_DRAIN_ONCE`, …) that default to the new behavior and are documented in their commit messages.
+Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED`, …) that default to the new behavior and are documented in their commit messages. Once a test confirms the new behavior, its flag is removed: Test #14 retired `LARP_MIP_EARLY_TEXTURES`, `LARP_MOVE_COPIES_CAP` and `LARP_DRAIN_ONCE`.
 
 ## First run
 
