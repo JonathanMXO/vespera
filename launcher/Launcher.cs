@@ -417,10 +417,10 @@ namespace Larp
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 "Cambia el tamaño del radar en resoluciones 21:9 y 32:9. El radar permanece anclado a la esquina inferior izquierda." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
-            list.Add(new Opt(Group.Advanced, "intro", "Introducción", "skip",
-                new string[] { "skip", "play" },
-                new string[] { "Menú directo", "Reproducir" },
-                "Elige Menú directo para iniciar con -skipToIIS y omitir la introducción, o Reproducir para verla."));
+            list.Add(new Opt(Group.Advanced, "intro", "Introducción", "auto",
+                new string[] { "auto", "skip", "play" },
+                new string[] { "Automático", "Menú directo", "Reproducir" },
+                "Automático reproduce la introducción en el primer arranque, mientras se preparan los shaders de tu tarjeta, y después inicia en el menú. Menú directo inicia siempre con -skipToIIS; Reproducir muestra siempre la introducción."));
             list.Add(new Opt(Group.Advanced, "movies", "Vídeos", "play",
                 new string[] { "play", "1", "all" },
                 new string[] { "Reproducir", "Omitir logos e introducciones", "Omitir todos" },
@@ -654,11 +654,24 @@ namespace Larp
             return path;
         }
 
-        // larp.exe's arguments for a run.
-        public static string Arguments(Store s, Opt[] opts)
+        // larp.exe's arguments for a run. With the intro on auto it is played on a first run (cache, the run's
+        // cache folder, holds no pipelines made to the end: FirstRun) and skipped after.
+        public static string Arguments(Store s, Opt[] opts, string cache = null)
         {
             string budget = Value(s, opts, "stream_budget");
-            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + " --execute" + (Value(s, opts, "intro") == "play" ? "" : " -- -skipToIIS");
+            string intro = Value(s, opts, "intro");
+            bool play = intro == "play" || (intro == "auto" && FirstRun(cache));
+            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + " --execute" + (play ? "" : " -- -skipToIIS");
+        }
+
+        // The file larp writes in the cache's pipelines folder once the pipelines of the title's menu are all made.
+        public const string PipelinesReady = "pipelines-ready.txt";
+
+        // Whether a run with this cache folder is a first run: the pipelines were never all made there. Unknown
+        // (no folder given): not a first run.
+        public static bool FirstRun(string cache)
+        {
+            return cache != null && !File.Exists(Path.Combine(Path.Combine(cache, "pipelines"), PipelinesReady));
         }
 
         // The variables of a run: the folders, the rows that have a variable, then Further switches (which win).
@@ -727,7 +740,7 @@ namespace Larp
         {
             Pull(s, opts, IniFile(s, larp));
             StringBuilder b = new StringBuilder();
-            b.AppendLine("> \"" + larp + "\" " + Arguments(s, opts));
+            b.AppendLine("> \"" + larp + "\" " + Arguments(s, opts, Environment_(s, opts, larp)["LARP_CACHE_DIR"]));
             List<string> lines = new List<string>();
             foreach (KeyValuePair<string, string> p in Environment_(s, opts, larp)) lines.Add(p.Key + "=" + p.Value);
             lines.Sort(StringComparer.Ordinal);
@@ -1013,7 +1026,7 @@ namespace Larp
                 Directory.CreateDirectory(env["LARP_DATA_DIR"]);
                 Directory.CreateDirectory(Store.LogDir);
                 Push();
-                string arguments = Settings.Arguments(store, opts);
+                string arguments = Settings.Arguments(store, opts, env["LARP_CACHE_DIR"]);
                 if (Settings.Value(store, opts, "close_on_play") == "on")
                 {
                     Detached.Start(Start(larp, arguments, env), Path.Combine(Store.LogDir, "play.log"), Settings.Value(store, opts, "priority"));
