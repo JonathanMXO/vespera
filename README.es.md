@@ -29,6 +29,13 @@ El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente es
 
 ## Requisitos y memoria
 
+**Espacio en un SSD.** Juego ~224 GB, Vespera 0,2 GB, la caché de pipelines de `cache/` unos 6 GB y la caché de shaders del controlador de la tarjeta hasta ~25 GB en la unidad del sistema. Con un archivo de paginación de 20 GB, deja unos **50 GB libres en C:** además del espacio del juego. Medido en un Ryzen 5 7535HS con 16 GB de RAM y una RTX 4050 Laptop de 6 GB: la memoria comprometida del sistema llegó a 28,8 GB, así que la RAM más la paginación deben sumar al menos 36 GB.
+
+## Problemas conocidos
+
+- **Texturas que tardan en aparecer en los montajes de cortes rápidos con tarjetas de 6 GB** (por ejemplo, la cinemática anterior a la lancha del capítulo 1). Cada corte salta a un lugar distinto y el juego tiene que cargar texturas y modelos nuevos de golpe. Con 6 GB, la memoria para cargarlos ya está llena con la toma anterior, así que durante unos segundos se ven personas sin textura o con el modelo de menor detalle. En el juego normal, la cámara se mueve de forma continua y da tiempo a liberar y cargar, por eso solo ocurre en esas escenas. Las tarjetas con 8 GB o más tienen margen para evitarlo.
+
+
 Windows 10/11 x64, una GPU DirectX 12 con 6 GB de VRAM o más y **16 GB de RAM**. El perfil Series S le da al juego los 7.6 GB de memoria de título de la consola, y el juego los va llenando a medida que carga el mundo: que el proceso llegue a **7–8 GB de RAM** tras un rato de juego es lo esperado, no una fuga. En un PC de 16 GB cierra navegadores y otras apps pesadas, y deja que Windows administre el archivo de paginación (o dale al menos 16–20 GB).
 
 ## Comunidad y reporte de errores

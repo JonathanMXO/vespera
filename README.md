@@ -46,6 +46,13 @@ The editable profile is `controls.ini` in the ZIP root. In the source tree it is
 
 ## Requirements and memory
 
+**Space on an SSD.** The game ~224 GB, Vespera 0.2 GB, the pipeline cache in `cache/` about 6 GB, and the graphics driver's shader cache up to ~25 GB on the system drive. With a 20 GB page file, keep about **50 GB free on C:** besides the game's space. Measured on a Ryzen 5 7535HS with 16 GB of RAM and a 6 GB RTX 4050 Laptop: the system's committed memory reached 28.8 GB, so RAM plus page file should add up to at least 36 GB.
+
+## Known issues
+
+- **Textures that take a moment to appear in fast-cut montages on 6 GB cards** (for example, the cinematic before the boat in chapter 1). Each cut jumps to a different place and the game must load new textures and models at once. With 6 GB, the memory for loading them is still full with the previous shot, so for a few seconds people show untextured or with their lowest-detail model. In normal play the camera moves continuously, which leaves time to free and load, so it only happens in those scenes. Cards with 8 GB or more have room to avoid it.
+
+
 Windows 10/11 x64, a DirectX 12 GPU with 6 GB VRAM or more, and **16 GB RAM**. The Series S profile gives the game the console's 7.6 GB of title memory, and it fills it as the world streams in: the process reaching **7–8 GB of RAM** after a while of play is expected, not a leak. On a 16 GB PC close browsers and other heavy apps, and let Windows manage the page file (or give it at least 16–20 GB).
 
 ## Community and bug reports
