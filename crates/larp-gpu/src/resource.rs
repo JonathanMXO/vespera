@@ -2076,6 +2076,25 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
+/// The textures kept for the run ([`PLACED_TEXTURES`]) at addresses of the
+/// alias pool, and how many of them have a host copy: such a copy placed in
+/// the pool's heap of a placement holds that heap for the run
+/// (`crate::poolheap::earlier`).
+pub(crate) fn placed_in_pool() -> [u64; 2] {
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|((address, _), _)| crate::regions::pool_range_of(*address as usize).is_some())
+        .map(|(_, &r)| r)
+        .collect();
+    let made = placed
+        .iter()
+        .filter(|&&r| resource(r as This).host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        .count();
+    [placed.len() as u64, made as u64]
+}
+
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
