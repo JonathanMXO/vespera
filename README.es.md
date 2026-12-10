@@ -59,7 +59,7 @@ Windows 10/11 x64, una GPU con **trazado de rayos DXR 1.1** (NVIDIA RTX 20 o má
 
 ## Comunidad y reporte de errores
 
-- **Errores:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). Ejecuta `bin\vespera.exe zip-logs` y adjunta el `logs\larp-logs-*.zip` que genera (se quita tu nombre de usuario de Windows), junto con tu GPU, driver, CPU, RAM y perfil (`series-s` / `series-x`).
+- **Errores:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). En el launcher, **Preparar registros para reportar** crea el ZIP, lo muestra en su carpeta y copia los datos de tu equipo para pegarlos junto a él (o ejecuta `bin\vespera.exe zip-logs`); adjunta el `logs\larp-logs-*.zip` que genera (se quita tu nombre de usuario de Windows), junto con tu GPU, driver, CPU, RAM y perfil (`series-s` / `series-x`).
 - **Novedades y ayuda:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx) (también los botones **Fluxer** y **Telegram** sobre **Jugar** en el launcher)
 - Los enlaces de LarpCity de la sección histórica de abajo son del proyecto de origen; por favor, no envíes allí reportes de Vespera.
 

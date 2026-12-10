@@ -240,6 +240,12 @@ namespace Larp
             Same("heap, default", Machine.HeapMB("vespera.exe: in no profile, shader heap not set (the driver's 512 MiB)\r\n", "vespera.exe")
                 + " " + Machine.HeapMB("vespera.exe: profile \"x\", shader heap not set (the driver's 512 MiB)", "vespera.exe"), "0 0");
             Same("heap, not named", Machine.HeapMB("larp.exe: in no profile, shader heap not set (the driver's 512 MiB)", "vespera.exe") + " " + Machine.HeapMB(null, "vespera.exe"), "-1 -1");
+            // A report's ZIP from zip-logs' output, and the PC's facts.
+            Same("report zip", Report.Zip("in the zip: logs/play.log\r\nLogs zipped (12 KB, Windows username stripped): D:\\V\\logs\\larp-logs-1.zip\r\n") + "|" + Report.Zip("No log files found yet.\r\n"), "D:\\V\\logs\\larp-logs-1.zip|");
+            Same("report facts, NVIDIA", Report.Facts("1.1.0", "NVIDIA GeForce RTX 4050 Laptop GPU", 6, 15.7, 35.2, 12, 0, "24H2, build 26100"),
+                "Vespera 1.1.0 · NVIDIA GeForce RTX 4050 Laptop GPU (6 GB) · RAM 16 GB · RAM + page file 35 GB · 12 threads · NVIDIA shader heap 512 MiB · Windows 24H2, build 26100");
+            Same("report facts, GTX and others", Report.Facts("0", "NVIDIA GeForce GTX 1660 Ti", 6, 16, 23, 12, 2048, null) + " | " + Report.Facts("1.1.0", "AMD Radeon RX 6600", 8, 32, 0, 12, -2, null),
+                "Vespera 0 · NVIDIA GeForce GTX 1660 Ti (6 GB), no DXR 1.1 · RAM 16 GB · RAM + page file 23 GB · 12 threads · NVIDIA shader heap 2048 MiB | Vespera 1.1.0 · AMD Radeon RX 6600 (8 GB) · RAM 32 GB · 12 threads");
             Same("steady FPS", Recommended.Fps(16, 12) + Recommended.Fps(32, 8) + Recommended.Fps(32, 12) + Recommended.Fps(64, 32), "30306060");
         }
 
