@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The first start, before the main window: the language (English unless Spanish is picked), the game's
+// executable and the essentials for this PC, set from what it has: upscaling (DLSS on an RTX, FSR on the
+// others), frame generation where the card has it (DLSS on an RTX 40 or 50, FSR on the others), the FPS limit,
+// the icons of the game's prompts and update checks; with what the PC has, and whether its memory (RAM plus
+// page file) and its free space are enough. Shown once (launcher.ini's setup_done); every choice stays a row of
+// the main or the Advanced window.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+namespace Larp
+{
+    static class Setup
+    {
+        public static bool Needed(Store s) { return s.Get("setup_done", "") != "1"; }
+
+        // Frame generation on where the card has it, unless the player already chose (a setting from before:
+        // kept). Returns the generator ("dlss", "fsr", null: none) and the most frames it makes of one.
+        public static string FrameGeneration(Store s, out int most)
+        {
+            double vram;
+            string card = Machine.Card(out vram);
+            string by = Machine.FrameGeneration(card, vram, out most);
+            if (by != null && !s.Has("framegen_set_up") && (!s.Has("framegen") || s.Get("framegen", "") == "off")) s.Set("framegen", "2x");
+            s.Set("framegen_set_up", "1");
+            return by;
+        }
+
+        // Shown again in the new language when the player changes it.
+        public static void Run()
+        {
+            while (true)
+            {
+                Store store = Store.Load();
+                if (!store.Has("language")) store.Set("language", "en");
+                L.Code = L.For(store.Get("language", ""));
+                using (SetupForm f = new SetupForm(store))
+                {
+                    f.ShowDialog();
+                    if (!f.Again) return;
+                }
+            }
+        }
+    }
+
+    class SetupForm : ScaledForm
+    {
+        readonly Store store;
+        readonly Opt[] opts = Settings.Options();
+        readonly TextBox gameBox;
+        readonly Label fgNote, status;
+        readonly string generator;
+        readonly int most;
+        public bool Again;   // the language changed: the window is shown again in it
+
+        public SetupForm(Store store)
+        {
+            this.store = store;
+            Text = L.T("Vespera · Primer inicio");
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            Recommended.ApplyIfNew(store);
+            generator = Setup.FrameGeneration(store, out most);
+            store.Save();
+
+            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
+            Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."));
+            HelpPane help = new HelpPane();
+
+            // Language and game: the language row is the Advanced window's (larp's F9 and F10 too), with the two
+            // languages the launcher has, each named in itself.
+            Section basics = new Section(L.T("Idioma y juego"));
+            Opt language = new Opt(Group.Advanced, "language", L.T("Idioma"), "en", new string[] { "en", "es" }, new string[] { "English", "Español" },
+                L.T("Elige el idioma del launcher y de los menús F9 y F10 de Vespera. El idioma del propio juego se elige dentro del juego."));
+            OptionsPanel languageRow = new OptionsPanel(store, help, w, new Opt[] { language }, delegate
+            {
+                if (L.For(store.Get("language", "")) == L.Code) return;
+                Again = true;
+                Close();
+            });
+            languageRow.Location = new Point(pad, 38);
+            basics.Controls.Add(languageRow);
+            gameBox = MainForm.PathRow(basics, L.T("Ejecutable"), pad, 38 + 34, w, PickGame);
+            OptionsPanel updates = new OptionsPanel(store, help, w, Pick("auto_update"), delegate { });
+            updates.Location = new Point(pad, 38 + 68);
+            basics.Controls.Add(updates);
+            basics.SetBounds(m, top, leftW, updates.Bottom + 18);
+
+            // Graphics for this PC: the main window's rows, set for it above.
+            Section graphics = new Section(L.T("Gráficos para tu equipo"));
+            OptionsPanel rows = null;
+            rows = new OptionsPanel(store, help, w, Pick("upscaler", "upscaler_mode", "framegen", "fps"), delegate { rows.Fill(); SayFrameGeneration(); });
+            rows.Location = new Point(pad, 38);
+            graphics.Controls.Add(rows);
+            fgNote = Theme.Label("", Theme.Small, Theme.AccentSoft);
+            fgNote.AutoSize = false;
+            fgNote.SetBounds(pad, rows.Bottom + 6, w, 48);
+            graphics.Controls.Add(fgNote);
+            graphics.SetBounds(m, basics.Bottom + gap, leftW, fgNote.Bottom + 12);
+
+            Section controls = new Section(L.T("Controles"));
+            OptionsPanel prompts = new OptionsPanel(store, help, w, Pick("prompts"), delegate { });
+            prompts.Location = new Point(pad, 38);
+            controls.Controls.Add(prompts);
+            Label promptsNote = Theme.Label(L.T("Qué iconos muestran las indicaciones del juego. Automático usa las teclas y cambia a los botones del mando cuando lo usas."), Theme.Small, Theme.Text);
+            promptsNote.AutoSize = false;
+            promptsNote.SetBounds(pad, prompts.Bottom + 6, w, 34);
+            controls.Controls.Add(promptsNote);
+            controls.SetBounds(m, graphics.Bottom + gap, leftW, promptsNote.Bottom + 12);
+
+            // The PC: what it has, and its memory and space against what a run needs.
+            Section pc = new Section(L.T("Tu equipo"));
+            Label facts = Theme.Label(Facts(), Theme.Small, Theme.Text);
+            facts.AutoSize = false;
+            facts.SetBounds(pad, 38, helpW - 2 * pad, 250);
+            pc.Controls.Add(facts);
+            int pcH = 300;
+            pc.SetBounds(m + leftW + gap, top, helpW, pcH);
+            help.Place(m + leftW + gap, top + pcH + gap, helpW, controls.Bottom - top - pcH - gap);
+
+            status = Theme.Label("", Theme.Small, Theme.AccentSoft);
+            status.AutoSize = false;
+            status.SetBounds(m, controls.Bottom + 10, full - 260, 34);
+            Button skip = Theme.Button(L.T("Omitir"), false);
+            skip.SetBounds(m + full - 250, controls.Bottom + 10, 110, 34);
+            skip.Click += delegate { Done(); };
+            Button go = Theme.Button(L.T("Continuar"), true);
+            go.SetBounds(m + full - 130, controls.Bottom + 10, 130, 34);
+            go.Click += delegate
+            {
+                if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { status.Text = L.T("Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después."); return; }
+                Done();
+            };
+            Controls.AddRange(new Control[] { basics, graphics, controls, pc, help, status, skip, go });
+            ClientSize = new Size(full + 2 * m, go.Bottom + 18);
+            AcceptButton = go;
+            ActiveControl = go;
+            ShowGame();
+            SayFrameGeneration();
+        }
+
+        // The main window's rows of these keys, as they are there.
+        Opt[] Pick(params string[] keys)
+        {
+            List<Opt> found = new List<Opt>();
+            foreach (string k in keys) { Opt o = Array.Find(opts, x => x.Key == k); if (o != null) found.Add(o); }
+            return found.ToArray();
+        }
+
+        void Done()
+        {
+            store.Set("setup_done", "1");
+            store.Save();
+            string larp = Settings.LarpExe();
+            if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp));   // a settings.ini from before takes these
+            Close();
+        }
+
+        void ShowGame()
+        {
+            string exe = Settings.SelectedPath(store, "game_exe");
+            gameBox.Text = exe.Length > 0 ? exe : L.T("(sin seleccionar)");
+        }
+
+        void PickGame()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = L.T("Selecciona el ejecutable de tu copia de GAME TITLE");
+                d.Filter = L.T("Ejecutables (*.exe)|*.exe");
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                Settings.SelectPath(store, "game_exe", d.FileName);
+                store.Save();
+                ShowGame();
+                status.Text = "";
+            }
+        }
+
+        // What frame generation does here, with the FPS limit picked.
+        void SayFrameGeneration()
+        {
+            int fps;
+            int.TryParse(Settings.Value(store, opts, "fps"), out fps);
+            string fg = Settings.Value(store, opts, "framegen");
+            int times = fg == "off" ? 1 : Math.Min(fg[0] - '0', Math.Max(most, 1));
+            string text = generator == "dlss" ? L.F("Tu tarjeta admite la generación de fotogramas DLSS (hasta {0}x). Con un límite de {1} fps verás unos {2} fps.", most, fps, fps * times)
+                : generator == "fsr" ? L.F("Tu tarjeta usa la generación de fotogramas FSR (2x). Con un límite de {0} fps verás unos {1} fps.", fps, fps * times)
+                : L.T("No se encontró una tarjeta con generación de fotogramas.");
+            double vram;
+            Machine.Card(out vram);
+            if (generator != null && vram > 0 && vram < 8) text += L.T(" Usa algo más de memoria de vídeo: si notas tirones, desactívala.");
+            string upscaler = Settings.Value(store, opts, "upscaler");
+            fgNote.Text = (upscaler == "dlss" && generator == "dlss" ? L.T("DLSS en tu NVIDIA RTX: imagen nítida dibujando menos píxeles.") + " "
+                : upscaler == "fsr" ? L.T("FSR en tu tarjeta: imagen nítida dibujando menos píxeles.") + " " : "") + text;
+        }
+
+        // The PC's card, memory and threads; its RAM plus page file and the free space where a run writes,
+        // against what a run needs.
+        static string Facts()
+        {
+            double vram, ram = Machine.RamGB(), commit = Machine.CommitLimitGB();
+            string card = Machine.Card(out vram) ?? L.T("GPU sin detectar");
+            List<string> lines = new List<string>();
+            lines.Add(L.F("Tarjeta: {0} ({1:0} GB) · RAM: {2:0} GB · Hilos: {3}", card, vram, Math.Ceiling(ram), Environment.ProcessorCount));
+            if (commit > 0)
+                lines.Add(commit + 0.5 < Machine.CommitNeeded
+                    ? L.F("RAM más paginación: {0:0} GB. Se necesitan al menos 36 GB: aumenta el archivo de paginación de Windows (en un SSD) a {1:0} GB o más.", commit, Math.Ceiling(Machine.CommitNeeded - ram))
+                    : L.F("RAM más paginación: {0:0} GB (se necesitan 36 GB).", commit));
+            string system = Path.GetPathRoot(Environment.SystemDirectory);
+            double free = Machine.FreeGB(system);
+            if (free >= 0) lines.Add(L.F("Espacio libre en {0}: {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free));
+            string here = Path.GetPathRoot(Path.GetFullPath(Application.ExecutablePath));
+            double freeHere = Machine.FreeGB(here);
+            if (freeHere >= 0 && !string.Equals(here, system, StringComparison.OrdinalIgnoreCase))
+                lines.Add(L.F("Espacio libre en {0}: {1:0} GB.", here.TrimEnd('\\'), freeHere));
+            return string.Join("\n\n", lines.ToArray());
+        }
+    }
+}

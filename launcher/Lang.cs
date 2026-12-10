@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The launcher's language: English unless the player picked Spanish (the "language" row, which is also the
+// language of larp's F9 and F10 menus). The texts are written in Spanish in the code; each one shown goes
+// through L.T, which gives its English text from the table below when the launcher is in English. A text the
+// table lacks shows as written (launcher\tests checks that no row is left in Spanish).
+using System;
+using System.Collections.Generic;
+
+namespace Larp
+{
+    static class L
+    {
+        // "en" or "es".
+        public static string Code = "en";
+
+        // The launcher's language for a value of the "language" row: Spanish only when Spanish was picked.
+        public static string For(string language) { return language == "es" ? "es" : "en"; }
+
+        public static string T(string es)
+        {
+            if (es == null || Code == "es") return es;
+            string en;
+            if (En.TryGetValue(es, out en)) return en;
+            foreach (string suffix in Suffixes)
+                if (es.Length > suffix.Length && es.EndsWith(suffix, StringComparison.Ordinal))
+                    return T(es.Substring(0, es.Length - suffix.Length)) + T(suffix);
+            return es;
+        }
+
+        public static string F(string es, params object[] args) { return string.Format(T(es), args); }
+
+        public static string[] All(string[] es)
+        {
+            if (es == null) return null;
+            string[] en = new string[es.Length];
+            for (int n = 0; n < es.Length; n++) en[n] = T(es[n]);
+            return en;
+        }
+
+        // Endings added to many texts: translated on their own.
+        static readonly string[] Suffixes = { " También puedes cambiarlo en F10." };
+
+        static readonly Dictionary<string, string> En = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            // ---- words and values ----
+            { "Sí", "Yes" }, { "No", "No" }, { "Auto", "Auto" }, { "Automático", "Automatic" }, { "Original", "Original" },
+            { "Activada", "On" }, { "Desactivada", "Off" }, { "Normal", "Normal" }, { "Superior", "Above normal" }, { "Alta", "High" },
+            { "Ultra", "Ultra" }, { "Alto", "High" }, { "Medio", "Medium" }, { "Bajo", "Low" },
+            { "Nativa", "Native" }, { "Calidad ultra", "Ultra quality" }, { "Calidad", "Quality" }, { "Equilibrada", "Balanced" },
+            { "Rendimiento", "Performance" }, { "Rendimiento ultra", "Ultra performance" },
+            { "Completo", "Full" }, { "−1 nivel", "−1 level" }, { "−2 niveles", "−2 levels" },
+            { "Sin filtro", "No filter" }, { "0,3 (suave)", "0.3 (soft)" }, { "0,5 (media)", "0.5 (medium)" }, { "0,8 (alta)", "0.8 (strong)" },
+            { "predeterminado", "default" }, { " y ", " and " }, { "esta pantalla", "this screen" }, { " (principal)", " (main)" },
+            { "{0} · {1}x{2} en ({3}, {4}){5}", "{0} · {1}x{2} at ({3}, {4}){5}" },
+            { "Español", "Spanish" }, { "Inglés", "English" }, { "Alemán", "German" }, { "Francés", "French" }, { "Polaco", "Polish" },
+            { "Turco", "Turkish" }, { "Chino simplificado", "Simplified Chinese" }, { "Chino tradicional", "Traditional Chinese" },
+            { "Portugués (Brasil)", "Portuguese (Brazil)" }, { "Ruso", "Russian" }, { "Italiano", "Italian" },
+            { " También puedes cambiarlo en F10.", " You can also change it in F10." },
+
+            // ---- the main window's rows ----
+            { "Cerrar launcher al iniciar", "Close the launcher on Play" },
+            { "Si lo activas, Vespera cierra el launcher al jugar y guarda el registro en logs\\play.log. Si lo dejas abierto, supervisa la sesión y puede mover la ventana a la pantalla elegida.",
+              "When on, Vespera closes the launcher on Play and keeps the log in logs\\play.log. Left open, it watches the session and can move the window to the chosen screen." },
+            { "Resolución", "Resolution" },
+            { "En un monitor 21:9 o 32:9, elige su resolución nativa y el modo sin bordes. La interfaz queda centrada. Puedes mover el radar en Ajustes avanzados. Una salida 16:9 en ese monitor deja bandas laterales.",
+              "On a 21:9 or 32:9 monitor, pick its native resolution and borderless mode. The interface stays centered. You can move the radar in Advanced settings. A 16:9 output on that monitor leaves bars at the sides." },
+            { "Modo de pantalla", "Display mode" }, { "Sin bordes", "Borderless" }, { "En ventana", "Windowed" },
+            { "Elige cómo se abre la ventana de GAME TITLE. El modo elegido también se aplica si cierras el launcher al jugar.",
+              "How the GAME TITLE window opens. The mode also applies when the launcher closes on Play." },
+            { "Pantalla", "Screen" },
+            { "Elige el monitor o televisor al que el launcher moverá la ventana. Deja el launcher abierto y usa la resolución nativa de esa pantalla para ver la imagen con nitidez.",
+              "The monitor or TV the launcher moves the window to. Leave the launcher open and use that screen's native resolution for a sharp picture." },
+            { "Desactivado (SDR)", "Off (SDR)" },
+            { "Activa HDR en Windows para usar HDR10. Si Windows usa SDR, la imagen se muestra en SDR. En Variables extra, HDR_PAPER_WHITE ajusta el blanco de la interfaz (80–500 nits, inicialmente 150) y HDR_MAX_NITS fija el brillo máximo.",
+              "Turn on HDR in Windows to use HDR10. While Windows is in SDR, the picture shows in SDR. In Extra variables, HDR_PAPER_WHITE sets the interface's white (80–500 nits, 150 at first) and HDR_MAX_NITS the peak brightness." },
+            { "Reescalado", "Upscaling" }, { "Interno", "Built-in" },
+            { "Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Vespera usa FSR.",
+              "How the picture is enlarged to the output resolution. DLSS needs an NVIDIA RTX. DLSS picked on an AMD or Intel GPU uses FSR." },
+            { "Para tarjetas NVIDIA RTX.", "For NVIDIA RTX cards." },
+            { "FSR 4 en GPU compatibles. En las demás, FSR 3.1.", "FSR 4 on supported GPUs, FSR 3.1 on the others." },
+            { "Requiere la carpeta dittosr junto al ejecutable.", "Needs the dittosr folder beside the executable." },
+            { "Usa el reescalado interno desde dos tercios de la resolución de salida.", "The game's own upscaling from two thirds of the output resolution." },
+            { "Calidad de reescalado", "Upscaling quality" },
+            { "Cada modo muestra el porcentaje y la resolución a la que se dibuja la escena. Reducirlos alivia la carga de la GPU. Si el límite es el procesador, apenas cambiarán los FPS.",
+              "Each mode shows the share and the resolution the scene is drawn at. Lower ones ease the GPU's load. When the processor is the limit, the FPS barely change." },
+            { "Resolución completa. Solo suaviza bordes.", "Full resolution. Only smooths edges." },
+            { "Entre Nativa y Calidad.", "Between Native and Quality." },
+            { "Más detalle, con mayor carga para la GPU.", "More detail, with more GPU load." },
+            { "Equilibrio entre detalle y rendimiento.", "A balance of detail and performance." },
+            { "Menor carga para la GPU.", "Less GPU load." },
+            { "Máximo rendimiento con menor nitidez.", "Most performance, least sharpness." },
+            { "Generación de fotogramas", "Frame generation" },
+            { "Intercala fotogramas generados entre los que dibuja la GPU. Los multiplicadores disponibles dependen de la tarjeta y del generador.",
+              "Generated frames between the ones the GPU draws. The multipliers available depend on the card and the generator." },
+            { "Límite de FPS", "FPS limit" },
+            { "Fija el objetivo de fotogramas por segundo y el intervalo mínimo del reloj de GAME TITLE.",
+              "The frames-per-second target and the shortest tick of the GAME TITLE clock." },
+            { "Trazado de rayos", "Ray tracing" }, { "Personalizado (F10)", "Custom (F10)" },
+            { "Ajusta las sombras del sol, de las luces locales y de los objetos en movimiento, además del detalle de la estructura de trazado (BVH). Las sombras suaves se ajustan por separado en F10.",
+              "Shadows of the sun, local lights and moving objects, and the detail of the tracing structure (BVH). Soft shadows are set apart in F10." },
+            { "Usa los valores de la consola elegida.", "The chosen console's values." },
+            { "Máximo detalle en sombras solares y locales.", "Most detail in sun and local shadows." },
+            { "Más detalle y carga que el nivel medio.", "More detail and load than Medium." },
+            { "Perfil medio de referencia.", "The reference middle profile." },
+            { "Sombras solares medias, luces locales y BVH en bajo. Desactiva las sombras de luces lejanas.", "Medium sun shadows, low local lights and BVH. Distant lights cast no shadows." },
+            { "Sombras solares de Series S, luces locales y BVH en bajo.", "Series S sun shadows, low local lights and BVH." },
+            { "Conserva la combinación elegida en F10.", "Keeps the mix chosen in F10." },
+            { "Consola", "Console" }, { "Xbox Series S (menor carga)", "Xbox Series S (lighter)" },
+            { "Elige la consola que reconoce GAME TITLE. Series S usa ajustes más ligeros y reserva menos memoria para cargar texturas.",
+              "The console GAME TITLE sees. Series S uses lighter settings and keeps less memory for streaming textures." },
+            { "Primera persona", "First person" },
+            { "Muestra la vista del personaje a pie y al conducir. En la versión 1.0.2.1 de GAME TITLE, F7 alterna la cámara en cualquier momento.",
+              "The character's own view on foot and driving. In GAME TITLE 1.0.2.1, F7 switches the camera at any time." },
+            { "Nitidez", "Sharpening" },
+            { "Realza los detalles tras el reescalado. FSR usa su propio filtro y DLSS usa NVIDIA Image Scaling. El reescalado interno de GAME TITLE prescinde de este filtro.",
+              "Brings out detail after upscaling. FSR uses its own filter and DLSS uses NVIDIA Image Scaling. The game's built-in upscaling does without it." },
+            { "Exposición", "Exposure" },
+            { "Ajusta el brillo de la imagen final en pasos de exposición (EV). Los valores negativos oscurecen la imagen y los positivos la aclaran.",
+              "The final picture's brightness in exposure steps (EV). Negative values darken it, positive ones brighten it." },
+            { "Detalle de texturas", "Texture detail" },
+            { "Si se llena la VRAM, reduce el detalle uno o dos niveles. Cada nivel reduce aproximadamente un 75 % la memoria del nivel de textura más detallado.",
+              "When VRAM fills, lower the detail one or two levels. Each level takes about 75% off the memory of the most detailed texture level." },
+
+            // ---- the Advanced window's rows ----
+            { "Conducción con teclado (W/S)", "Keyboard driving (W/S)" },
+            { "W/S aceleran y frenan, A/D giran y Espacio activa el freno de mano en el asiento del conductor. Si controls.ini define keyboard_driving, se usa el valor del archivo.",
+              "In the driver's seat W/S accelerate and brake, A/D steer and Space is the handbrake. When controls.ini sets keyboard_driving, the file's value is used." },
+            { "Presupuesto de streaming (MB)", "Streaming budget (MB)" },
+            { "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, un tercio de la memoria en otras de menos de 10 GB y el de la consola en las demás.",
+              "Memory GAME TITLE may use to stream assets while playing. Auto uses 2600 MB on 6 GB cards, a third of the memory on other cards under 10 GB, and the console's on the rest." },
+            { "Tamaño de bloques VRAM", "VRAM block size" },
+            { "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.", "The size of each VRAM block Vespera reserves for textures. Auto lets Vespera choose." },
+            { "Caché de mips (MiB)", "Mip cache (MiB)" },
+            { "Memoria que Vespera puede conservar para reutilizar niveles de detalle de texturas que ya salieron de la vista.", "Memory Vespera may keep to reuse texture detail levels that left the view." },
+            { "Bloquear memoria de audio", "Lock audio memory" },
+            { "Mantiene los datos de audio en la RAM para reducir las pausas que causa la paginación.", "Keeps audio data in RAM to cut the stalls paging causes." },
+            { "Sombras solares NVIDIA", "NVIDIA sun shadows" }, { "Reemplazo (-Od)", "Replacement (-Od)" }, { "Reemplazo (-O3)", "Replacement (-O3)" },
+            { "Auto elige la variante de sombras para la arquitectura y el controlador.", "Auto picks the shadow variant for the architecture and the driver." },
+            { "Idioma", "Language" },
+            { "Idioma del launcher, de F9, de F10 y del asesor de Vespera. El launcher lo aplica al volver a abrirlo.",
+              "The language of the launcher, F9, F10 and Vespera's advisor. The launcher uses it when opened again." },
+            { "Refuerzo", "Boost" },
+            { "Control de latencia de NVIDIA. Auto conserva la selección de GAME TITLE.", "NVIDIA's latency control. Auto keeps GAME TITLE's own choice." },
+            { "Posición del radar", "Radar position" }, { "Centrado", "Centered" }, { "En el borde izquierdo", "At the left edge" },
+            { "En pantallas 21:9 y 32:9, deja el radar dentro del área central 16:9 o muévelo al borde izquierdo de la pantalla. En 16:9 ocupa la misma posición.",
+              "On 21:9 and 32:9 screens, keep the radar inside the central 16:9 area or move it to the screen's left edge. On 16:9 it stays in place." },
+            { "Tamaño del radar", "Radar size" },
+            { "Cambia el tamaño del radar en resoluciones 21:9 y 32:9. El radar permanece anclado a la esquina inferior izquierda.",
+              "The radar's size at 21:9 and 32:9. It stays anchored to the bottom left corner." },
+            { "Introducción", "Intro" }, { "Reproducir", "Play" }, { "Solo el primer arranque", "First start only" }, { "Menú directo", "Straight to the menu" },
+            { "Reproducir muestra la introducción del juego en cada inicio. Solo el primer arranque la muestra al terminar de preparar los shaders de tu tarjeta y después inicia en el menú. Menú directo inicia siempre con -skipToIIS.",
+              "Play shows the game's intro at every start. First start only shows it once your card's shaders are ready, then starts at the menu. Straight to the menu always starts with -skipToIIS." },
+            { "Vídeos", "Videos" }, { "Omitir logos e introducciones", "Skip logos and intros" }, { "Omitir todos", "Skip all" },
+            { "Elige qué vídeos Bink se reproducen al iniciar y en los menús. Si los omites todos, los fondos animados de los menús quedan oscuros.",
+              "Which Bink videos play at start and in the menus. Skipping all of them leaves the menus' animated backgrounds dark." },
+            { "Reproduce todos los vídeos.", "Plays every video." },
+            { "Omite los vídeos que se reproducen una vez.", "Skips the videos played once." },
+            { "Omite también los fondos animados.", "Also skips the animated backgrounds." },
+            { "Iconos de los controles", "Control icons" }, { "Teclado y ratón", "Keyboard and mouse" },
+            { "Elige al iniciar qué iconos aparecerán en las indicaciones de GAME TITLE.", "The icons GAME TITLE's prompts show, chosen at start." },
+            { "Usa las teclas en modo teclado y ratón o si no hay mando. Con mando, muestra sus botones.", "Keys in keyboard and mouse mode or with no pad. With a pad, its buttons." },
+            { "Usa las asignaciones de controls.ini.", "The keys bound in controls.ini." },
+            { "Cámara con ratón", "Mouse camera" }, { "Cámara directa 1:1", "Direct 1:1 camera" }, { "Stick derecho", "Right stick" },
+            { "En cámara directa, el ratón gira la vista 1:1 sin aceleración ni zona muerta. En menús y ruedas de selección, o al mantener Alt, mueve el stick derecho. El modo Stick derecho lo emula en todo momento.",
+              "With the direct camera, the mouse turns the view 1:1 with no acceleration or dead zone. In menus and selection wheels, or while Alt is held, it moves the right stick. Right stick mode emulates the stick at all times." },
+            { "Sensibilidad del ratón", "Mouse sensitivity" },
+            { "Ajusta cuánto gira la cámara al mover el ratón. Con 1,0 gira 0,086 grados por unidad de movimiento. El valor sensitivity de controls.ini tiene prioridad.",
+              "How far the camera turns as the mouse moves. At 1.0 it turns 0.086 degrees per unit of movement. The sensitivity value in controls.ini wins." },
+            { "Invertir eje Y", "Invert Y axis" },
+            { "Al activarlo, mover el ratón hacia arriba orienta la vista hacia abajo. El valor invert_y de controls.ini tiene prioridad.",
+              "When on, moving the mouse up turns the view down. The invert_y value in controls.ini wins." },
+            { "Cámara del vehículo", "Vehicle camera" }, { "Centrar tras 1,5 s", "Center after 1.5 s" }, { "Mantener ángulo", "Keep the angle" }, { "Como el mando", "Like the pad" },
+            { "Con cámara directa, elige cuándo se centra la vista detrás del vehículo. Puedes dejar el ángulo fijo, centrar tras 1,5 s de inactividad o usar el comportamiento del mando. vehicle_auto_center en controls.ini tiene prioridad.",
+              "With the direct camera, when the view centers behind the vehicle: keep the angle, center after 1.5 s idle, or behave like the pad. vehicle_auto_center in controls.ini wins." },
+            { "Permite a la CPU escribir en la VRAM mediante NVAPI en tarjetas NVIDIA con Resizable BAR. Solo se aplica si Windows carece de memoria de carga directa a la GPU y BAR1 supera los 256 MB.",
+              "Lets the CPU write to VRAM through NVAPI on NVIDIA cards with Resizable BAR. Only applies when Windows lacks direct GPU upload memory and BAR1 is over 256 MB." },
+            { "Generador de fotogramas", "Frame generator" },
+            { "Elige el generador de fotogramas que se usará con el método de reescalado seleccionado.", "The frame generator used with the chosen upscaling." },
+            { "Motor de DLSS FG", "DLSS FG engine" },
+            { "NGX usa el controlador de NVIDIA. Streamline usa su SDK. Indica la carpeta del SDK en Carpetas y archivos o coloca streamline junto al ejecutable de Vespera.",
+              "NGX uses NVIDIA's driver. Streamline uses its SDK: name the SDK's folder in Folders and files, or put a streamline folder beside Vespera's executable." },
+            { "Activa el complemento externo para usar la generación de fotogramas DLSS en tarjetas sin soporte oficial. Debes instalarlo en bin\\mfg o junto al ejecutable de Vespera.",
+              "Turns on the external add-on for DLSS frame generation on cards without official support. Install it in bin\\mfg or beside Vespera's executable." },
+            { "Prioridad del proceso", "Process priority" },
+            { "Prioridad que Windows da a Vespera. Una prioridad mayor puede estabilizar los tiempos entre fotogramas si hay otros programas activos.",
+              "The priority Windows gives Vespera. A higher one can steady frame times while other programs run." },
+            { "Precarga de pipelines", "Pipeline preload" }, { "Al jugar", "While playing" }, { "Antes de jugar", "Before playing" },
+            { "Antes de jugar, ejecuta una precarga independiente de los pipelines registrados en sesiones anteriores.", "Before playing, runs a separate preload of the pipelines recorded in earlier sessions." },
+            { "Nivel de registro", "Log level" }, { "Solo advertencias y errores", "Warnings and errors only" },
+            { "Elige cuánto detalle guardar en el registro. Si el launcher supervisa la sesión, conserva los ocho registros más recientes.",
+              "How much detail the log keeps. When the launcher watches the session, it keeps the eight latest logs." },
+            { "Buscar actualizaciones", "Check for updates" },
+            { "Al abrir el launcher, comprueba si hay una versión nueva de Vespera en su página de GitHub. Solo se instala si la aceptas, y únicamente si su firma digital es la del proyecto.",
+              "When the launcher opens, checks Vespera's GitHub page for a new version. It is installed only if you accept it, and only when its digital signature is the project's." },
+
+            // ---- the PC and its recommendations ----
+            { "GPU sin detectar", "GPU not detected" },
+            { ", {0:0} GB de RAM, {1} hilos", ", {0:0} GB of RAM, {1} threads" },
+            { "{0:0} GB de RAM", "{0:0} GB of RAM" }, { "una GPU con {0:0} GB de VRAM", "a GPU with {0:0} GB of VRAM" },
+            { "Este equipo tiene {0}. Si notas tirones, prueba el perfil ligero en Ajustes avanzados y cierra los programas que consuman memoria.",
+              "This PC has {0}. If you see stutters, try the light profile in Advanced settings and close programs that use a lot of memory." },
+            { "Ajustes aplicados para este equipo ({0}).", "Settings applied for this PC ({0})." },
+            { "Ajustes aplicados para este equipo ({0}). Ajustes personales conservados: {1}.", "Settings applied for this PC ({0}). Your own settings kept: {1}." },
+            { "Perfil ligero aplicado: {0} en modo Rendimiento, texturas un nivel por debajo, 30 fps y generación de fotogramas desactivada.",
+              "Light profile applied: {0} in Performance mode, textures one level down, 30 fps and frame generation off." },
+
+            // ---- the main window ----
+            { "Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego", "Vice Noir · Tuned for 6 GB of VRAM · Uses your own copy of the game" },
+            { "Perfil 6 GB (1080p)", "6 GB profile (1080p)" }, { "Perfil de 6 GB aplicado.", "6 GB profile applied." },
+            { "Avanzado...", "Advanced..." }, { "Abrir registros", "Open logs" },
+            { "No se pudo abrir la carpeta de registros: ", "Could not open the logs folder: " },
+            { "Abre los registros de Vespera. Si el launcher se cierra al jugar, consulta play.log. Si permanece abierto, guarda un archivo por sesión y conserva los últimos ocho.",
+              "Opens Vespera's logs. When the launcher closes on Play, see play.log. When it stays open, it keeps one file a session, the eight latest." },
+            { "F12 / ImprPant: captura PNG", "F12 / PrtScn: PNG screenshot" }, { "Abrir capturas", "Open screenshots" },
+            { "Error al abrir la carpeta de capturas: ", "Could not open the screenshots folder: " },
+            { "Juego", "Game" }, { "Ejecutable", "Executable" }, { "Imagen", "Picture" }, { "Jugar", "Play" },
+            { "Cambiar...", "Change..." }, { "(sin seleccionar)", "(not selected)" },
+            { "Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin.", "Put vespera.exe or larp.exe beside the launcher or in its bin folder." },
+            { "Selecciona el ejecutable de tu copia de GAME TITLE", "Select the executable of your copy of GAME TITLE" },
+            { "Ejecutables (*.exe)|*.exe", "Executables (*.exe)|*.exe" },
+            { "No se encontró el ejecutable de Vespera.", "Vespera's executable was not found." },
+            { "¿Quieres reservar 2048 MiB para los shaders del controlador NVIDIA? Windows pedirá permisos de administrador.",
+              "Reserve 2048 MiB for the NVIDIA driver's shaders? Windows will ask for administrator rights." },
+            { "Memoria para shaders", "Shader memory" }, { "Código de salida de nv-profile: ", "nv-profile exit code: " },
+            { "Selecciona primero el ejecutable de GAME TITLE.", "Select the GAME TITLE executable first." },
+            { "Precompilación terminada.", "Precompiling finished." },
+            { "La precompilación terminó con el código {0}. GAME TITLE compilará lo que falte.", "Precompiling ended with code {0}. GAME TITLE will compile what is missing." },
+            { "La consola muestra el progreso de la precompilación. Puedes cerrarla y continuar en la siguiente ejecución.",
+              "The console shows the precompile's progress. You can close it and go on at the next run." },
+            { "No se pudo iniciar la precompilación: ", "Could not start precompiling: " },
+            { "Iniciando Vespera. La primera compilación de shaders puede tardar varios minutos. Registro: ", "Starting Vespera. The first shader compile can take several minutes. Log: " },
+            { "No se pudo iniciar Vespera: ", "Could not start Vespera: " },
+            { "Vespera terminó (código {0}).", "Vespera ended (code {0})." }, { " Registro: ", " Log: " },
+            { "Vespera Launcher ya está abierto.", "Vespera Launcher is already open." },
+
+            // ---- the Advanced window ----
+            { "Vespera · Ajustes avanzados", "Vespera · Advanced settings" }, { "AJUSTES AVANZADOS", "ADVANCED SETTINGS" },
+            { "Opciones técnicas de memoria, vídeo, entrada y rutas de Vespera", "Vespera's technical options for memory, video, input and folders" },
+            { "Ajustes avanzados", "Advanced settings" }, { "Carpetas y archivos", "Folders and files" },
+            { "Caché", "Cache" }, { "Datos", "Data" }, { "SDK de Streamline", "Streamline SDK" }, { "Controles (.ini)", "Controls (.ini)" },
+            { "Carpeta de cachés de Vespera (shaders y pipelines compilados). Cancela para volver al valor por defecto.", "Vespera's cache folder (compiled shaders and pipelines). Cancel to go back to the default." },
+            { "Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto.", "The folder of saves and settings.ini (F10 uses it too). Cancel to go back to the default." },
+            { "Variables extra", "Extra variables" },
+            { "Una línea CLAVE=valor (se añade LARP_ delante), por ejemplo REFLEX=boost. Tienen prioridad sobre las listas y bloquean esa opción en F10.",
+              "One KEY=value a line (LARP_ is added in front), for example REFLEX=boost. They win over the lists and lock that option in F10." },
+            { "Precompilar shaders", "Precompile shaders" },
+            { "Traduce shaders y compila los pipelines registrados en una ventana de consola con barra de progreso.", "Translates shaders and compiles the recorded pipelines in a console window with a progress bar." },
+            { "Memoria NVIDIA", "NVIDIA memory" },
+            { "Reserva 2048 MiB para shaders en el controlador NVIDIA. Windows pedirá permisos de administrador.", "Reserves 2048 MiB for shaders in the NVIDIA driver. Windows will ask for administrator rights." },
+            { "Perfil ligero", "Light profile" },
+            { "Ajuste rápido para equipos modestos: DLSS/FSR Rendimiento, texturas -1, 30 fps y sin generación de fotogramas.", "A quick setup for modest PCs: DLSS/FSR Performance, textures -1, 30 fps and no frame generation." },
+            { "Buscar actualización", "Check for update" },
+            { "Comprueba ahora si hay una versión nueva de Vespera.", "Checks now for a new Vespera version." },
+            { "Cerrar", "Close" },
+            { "(por defecto: {0})", "(default: {0})" }, { "(carpeta streamline junto al ejecutable de Vespera)", "(streamline folder beside Vespera's executable)" },
+            { "(controles predeterminados)", "(default controls)" },
+            { "Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL. Si cancelas, se usará la carpeta streamline junto al ejecutable de Vespera.",
+              "Select the NVIDIA Streamline SDK folder holding bin\\x64\\sl.interposer.dll, or the DLL's own folder. Cancel to use the streamline folder beside Vespera's executable." },
+            { "No se encontró sl.interposer.dll en esa carpeta ni en sus subcarpetas.", "sl.interposer.dll is not in that folder or its subfolders." },
+            { "Selecciona el archivo de controles de teclado y ratón (controls.ini). Si cancelas, se usarán los controles predeterminados.",
+              "Select the keyboard and mouse controls file (controls.ini). Cancel to use the default controls." },
+            { "Archivos de controles (*.ini)|*.ini|Todos los archivos (*.*)|*.*", "Controls files (*.ini)|*.ini|All files (*.*)|*.*" },
+            { "Ayuda", "Help" }, { "Ajustes de Vespera", "Vespera settings" },
+            { "Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.", "Select a setting to see what it does. Right-click any row to return it to its default." },
+
+            // ---- the first start ----
+            { "Vespera · Primer inicio", "Vespera · First start" }, { "PRIMER INICIO", "FIRST START" },
+            { "Elige lo esencial. Todo se puede cambiar después en el launcher.", "Choose the essentials. Everything can be changed later in the launcher." },
+            { "Idioma y juego", "Language and game" }, { "Gráficos para tu equipo", "Graphics for your PC" }, { "Tu equipo", "Your PC" },
+            { "Controles", "Controls" }, { "Mando Xbox", "Xbox pad" }, { "Mando PlayStation", "PlayStation pad" },
+            { "Qué iconos muestran las indicaciones del juego. Automático usa las teclas y cambia a los botones del mando cuando lo usas.",
+              "Which icons the game's prompts show. Automatic shows keys and switches to the pad's buttons when you use it." },
+            { "Elige el idioma del launcher y de los menús F9 y F10 de Vespera. El idioma del propio juego se elige dentro del juego.",
+              "The language of the launcher and of Vespera's F9 and F10 menus. The game's own language is chosen inside the game." },
+            { "DLSS en tu NVIDIA RTX: imagen nítida dibujando menos píxeles.", "DLSS on your NVIDIA RTX: a sharp picture from fewer pixels." },
+            { "FSR en tu tarjeta: imagen nítida dibujando menos píxeles.", "FSR on your card: a sharp picture from fewer pixels." },
+            { "Tu tarjeta admite la generación de fotogramas DLSS (hasta {0}x). Con un límite de {1} fps verás unos {2} fps.",
+              "Your card supports DLSS frame generation (up to {0}x). With a {1} fps limit you will see about {2} fps." },
+            { "Tu tarjeta usa la generación de fotogramas FSR (2x). Con un límite de {0} fps verás unos {1} fps.",
+              "Your card uses FSR frame generation (2x). With a {0} fps limit you will see about {1} fps." },
+            { "No se encontró una tarjeta con generación de fotogramas.", "No card with frame generation was found." },
+            { " Usa algo más de memoria de vídeo: si notas tirones, desactívala.", " It uses a little more video memory: if you see stutters, turn it off." },
+            { "Tarjeta: {0} ({1:0} GB) · RAM: {2:0} GB · Hilos: {3}", "Card: {0} ({1:0} GB) · RAM: {2:0} GB · Threads: {3}" },
+            { "RAM más paginación: {0:0} GB. Se necesitan al menos 36 GB: aumenta el archivo de paginación de Windows (en un SSD) a {1:0} GB o más.",
+              "RAM plus page file: {0:0} GB. At least 36 GB are needed: raise the Windows page file (on an SSD) to {1:0} GB or more." },
+            { "RAM más paginación: {0:0} GB (se necesitan 36 GB).", "RAM plus page file: {0:0} GB (36 GB needed)." },
+            { "Espacio libre en {0}: {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.",
+              "Free space on {0}: {1:0} GB. The driver's shader cache can take up to 25 GB there." },
+            { "Espacio libre en {0}: {1:0} GB.", "Free space on {0}: {1:0} GB." },
+            { "Continuar", "Continue" }, { "Omitir", "Skip" },
+            { "Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después.", "Select the game's executable to go on, or Skip to do it later." },
+
+            // ---- updates ----
+            { "Actualizar a {0}", "Update to {0}" },
+            { "Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", "A new Vespera version is out: {0}. Press \"Update\" to install it." },
+            { "Vespera está al día ({0}).", "Vespera is up to date ({0})." },
+            { "No se pudo buscar una actualización: {0}", "Could not check for an update: {0}" },
+            { "¿Instalar Vespera {0}?\n\n{1}\n\nSe descargan unos {2:0} MB. Tus ajustes, partidas, caché y registros se conservan. El launcher se cerrará y volverá a abrirse.",
+              "Install Vespera {0}?\n\n{1}\n\nAbout {2:0} MB are downloaded. Your settings, saves, cache and logs are kept. The launcher will close and open again." },
+            { "Actualización", "Update" },
+            { "Descargando {0}: {1:0} de {2:0} MB...", "Downloading {0}: {1:0} of {2:0} MB..." },
+            { "Comprobando e instalando {0}...", "Checking and installing {0}..." },
+            { "La actualización no se instaló: {0}", "The update was not installed: {0}" },
+            { "Cierra el juego antes de actualizar.", "Close the game before updating." },
+        };
+    }
+}

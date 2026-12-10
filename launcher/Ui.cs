@@ -657,7 +657,7 @@ namespace Larp
         string TagOf(int i)
         {
             string tag = row.Tags != null ? row.Tags[i] : null;
-            return row.Values[i] != row.Otherwise ? tag : tag == null ? "predeterminado" : tag + ", predeterminado";
+            return row.Values[i] != row.Otherwise ? tag : tag == null ? L.T("predeterminado") : tag + ", " + L.T("predeterminado");
         }
 
         protected override void OnMeasureItem(MeasureItemEventArgs e) { e.ItemHeight = Theme.S(e.Index >= 0 && Note(e.Index) != null ? 46 : 32); }
@@ -1037,7 +1037,7 @@ namespace Larp
         readonly Label heading, body;
         readonly GlassScroll scroll = new GlassScroll();
 
-        public HelpPane() : base("Ayuda")
+        public HelpPane() : base(L.T("Ayuda"))
         {
             heading = Theme.Label("", Theme.Strong, Theme.Text);
             heading.AutoSize = false; heading.AutoEllipsis = true;
@@ -1047,7 +1047,7 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
-            Set("Ajustes de Vespera", "Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.");
+            Set(L.T("Ajustes de Vespera"), L.T("Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto."));
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
