@@ -308,6 +308,8 @@ namespace Larp
             { "Cierra el juego antes de actualizar.", "Close the game before updating." },
             { "Buscando actualizaciones...", "Checking for updates..." },
 
+            { "por {0}", "by {0}" },
+
             // ---- the channels ----
             { "Canal de Vespera en Fluxer: novedades, ayuda y reportes de la comunidad.", "Vespera's channel on Fluxer: news, help and the community's reports." },
             { "Canal de Vespera en Telegram: novedades y avisos de cada versión.", "Vespera's channel on Telegram: news and a note for each version." },
