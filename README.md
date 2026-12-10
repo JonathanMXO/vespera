@@ -21,7 +21,7 @@ Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED
 
 ## First run
 
-1. Extract the **whole** ZIP into a folder you can write to. Open **`vespera-launcher.exe`** and select your GAME TITLE executable. The runtime is `bin/vespera.exe`.
+1. Extract the **whole** ZIP into a folder you can write to. Open **`vespera-launcher.exe`**. Its first start is a short setup window, in English unless you pick **Español**: select your GAME TITLE executable and check the essentials it set for your PC. It turns on DLSS on an NVIDIA RTX (FSR on other cards) and frame generation where the card has it: DLSS on an RTX 40 (2x) or RTX 50 (up to 4x), FSR 2x on other cards with 4 GB or more. The FPS limit is the one your PC holds steadily, 60 with 30 GB of RAM or more and 12 threads, 30 on the others: frame generation shows about twice that. The window also shows your RAM plus page file against the 36 GB a run needs and the free space on C:. **Skip** leaves it for later; every choice stays in the launcher. The runtime is `bin/vespera.exe`.
 2. The ZIP includes `bin/shader-replace/`: the replacement shaders that keep RT shadows and reflections, compiled from this revision's own sources in `shaders/replace/`. Keep the folder next to `vespera.exe`; without it the runtime stops at startup. When building from source, `cargo build` writes them to `target/shader-replace/`. For an explicit test with the translated shaders, set `LARP_SHADER_REPLACE=0` in the launcher's **Further switches**; this mode loses RT effects.
 3. Pick the console profile and the controls. A **6 GB VRAM (Series S 1080p)** profile is available. Press **Play**. The launcher can close once the game starts. **The first start prepares the shaders for your graphics card in two batches, and it happens only once: do not close the game.** The first (some 60,600 pipelines) runs at the profile screen, which does not respond until it is done. The second (some 22,900) runs at the loading screen, after the intro. Both say so on screen with the time left. When the first is done, Vespera advances past the start screen automatically and the game starts from its intro. To do it yourself with **Enter**, set `LARP_AUTO_START=0`.
 4. The package keeps cache, data, logs and screenshots in `cache/`, `data/`, `logs/` and `screenshots/`. You can choose another folder for cache and data in the launcher. To use a batch profile, first run `1-Select-Game-Folder.bat`, then the `Play` file for Series S/X and your device. The ZIP already carries DLSS, Streamline, FSR, SDL3, the D3D12 runtime and the Visual C++ runtime: do not download DLLs from elsewhere. [Components and licenses](CREDITS.md)
@@ -42,7 +42,11 @@ Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED
 
 The editable profile is `controls.ini` in the ZIP root. In the source tree it is `docs/vespera/controls.ini`.
 
-> The launcher and in-game Vespera labels are currently in Spanish; the runtime UI (`F9`/`F10`) supports 11 languages through `--lang` / `LARP_LANGUAGE`.
+> The launcher is in English or Spanish. **Advanced → Language** sets it, together with the `F9`/`F10` menus, which have 11 languages (`--lang` / `LARP_LANGUAGE`); the launcher uses it when opened again.
+
+## Updates
+
+When the launcher opens, it checks this project's GitHub releases for a newer Vespera (**Advanced → Check for updates** turns this off; **Check for update** checks now). A newer version shows an **Update to …** button beside **Open screenshots**. Nothing is installed until you accept it. The launcher installs a release only when its description carries the project's digital signature. The ZIP must also match the size and SHA-256 that the description gives. It is unpacked into `.update/` (no file may leave that folder), and the launcher closes and opens again on the new version. `launcher.ini`, `cache/`, `data/`, `logs/` and `screenshots/` are never touched; if you edited `controls.ini`, yours stays and the new one is saved beside it as `controls.ini.new`. Close the game first: the launcher refuses to update while it runs. What was replaced is listed in `logs/update.log`.
 
 ## Requirements and memory
 
@@ -70,8 +74,11 @@ cargo test --workspace
 cargo build --release -p larp          # runtime -> target\release\larp.exe (shipped as bin\vespera.exe)
 .\scripts\build-launcher.ps1           # launcher -> target\launcher\vespera-launcher.exe
 .\scripts\package-release.ps1 -DryRun  # print the ZIP manifest
-.\scripts\package-release.ps1          # target\release-pkg\Vespera-windows-x64.zip + SHA-256
+.\scripts\package-release.ps1 -Version 1.2.5   # target\release-pkg\Vespera-windows-x64.zip + SHA-256, with its VERSION
+.\scripts\sign-update.ps1 -Zip target\release-pkg\Vespera-windows-x64.zip -Version 1.2.5 -Notes "..."
 ```
+
+`sign-update.ps1` writes `vespera-update.txt` and its signature `vespera-update.txt.sig` beside the ZIP. It signs them with the project's private key, which never goes into the repository, and checks the signature against the public key in `launcher/Update.cs`. Upload the three files as the release's assets: the launcher reads the latest release's two small files.
 
 Set `DXC` to your `dxc.exe` and `LARP_DXC_JOBS` to cap parallel shader builds on 16 GB RAM PCs. See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the upstream PR rules and CI checks.
 
