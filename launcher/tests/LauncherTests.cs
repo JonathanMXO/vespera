@@ -226,6 +226,20 @@ namespace Larp
             Same("FG, RX 6600", fg("AMD Radeon RX 6600", 8), "fsr 2");
             Same("FG, small card", fg("Intel(R) UHD Graphics", 1), "none 0");
             Same("FG, no card", fg(null, 0), "none 0");
+            // Ray tracing (DXR 1.1) by card name; unsure: on.
+            Func<string, string> rt = delegate(string card) { return Machine.RayTracing(card) ? "y" : "n"; };
+            Same("RT, RTX, RX 6000+, Arc, unknown", rt("NVIDIA GeForce RTX 2060") + rt("NVIDIA GeForce RTX 4050 Laptop GPU") + rt("NVIDIA Quadro RTX 4000")
+                + rt("AMD Radeon RX 6600") + rt("AMD Radeon RX 7900 XTX") + rt("Intel(R) Arc(TM) A770 Graphics") + rt(null), "yyyyyyy");
+            Same("RT, GTX, GT, MX, Quadro, RX 400/500/5000, Vega, Intel iGPU", rt("NVIDIA GeForce GTX 1660 Ti") + rt("NVIDIA GeForce GTX 1080 Ti")
+                + rt("NVIDIA GeForce GT 1030") + rt("NVIDIA GeForce MX450") + rt("NVIDIA Quadro P4000") + rt("Radeon RX 580 Series") + rt("AMD Radeon RX 5700 XT")
+                + rt("Radeon RX Vega") + rt("Intel(R) UHD Graphics 630") + rt("Intel(R) Iris(R) Xe Graphics"), "nnnnnnnnnn");
+            Same("NVIDIA by name", (Machine.Nvidia("NVIDIA GeForce RTX 4050 Laptop GPU") ? "y" : "n") + (Machine.Nvidia("AMD Radeon RX 6600") ? "y" : "n") + (Machine.Nvidia(null) ? "y" : "n"), "ynn");
+            // NVIDIA's shader heap, from nv-profile's report (as the runtime prints it).
+            string report = "larp.exe: profile \"larp\", shader heap 1024 MiB (0x40000000)\r\nvespera.exe: profile \"Larp (shader heap)\", shader heap 2048 MiB (0x80000000)\r\n";
+            Same("heap, set", Machine.HeapMB(report, "vespera.exe") + " " + Machine.HeapMB(report, "larp.exe"), "2048 1024");
+            Same("heap, default", Machine.HeapMB("vespera.exe: in no profile, shader heap not set (the driver's 512 MiB)\r\n", "vespera.exe")
+                + " " + Machine.HeapMB("vespera.exe: profile \"x\", shader heap not set (the driver's 512 MiB)", "vespera.exe"), "0 0");
+            Same("heap, not named", Machine.HeapMB("larp.exe: in no profile, shader heap not set (the driver's 512 MiB)", "vespera.exe") + " " + Machine.HeapMB(null, "vespera.exe"), "-1 -1");
             Same("steady FPS", Recommended.Fps(16, 12) + Recommended.Fps(32, 8) + Recommended.Fps(32, 12) + Recommended.Fps(64, 32), "30306060");
         }
 

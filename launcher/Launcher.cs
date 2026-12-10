@@ -74,6 +74,7 @@ namespace Larp
         {
             double ram = RamGB(), vram;
             string card = Card(out vram);
+            if (!RayTracing(card)) return NoRayTracing;   // before the memory: without it the picture itself is wrong
             List<string> low = new List<string>();
             if (ram > 0 && ram < 20) low.Add(L.F("{0:0} GB de RAM", ram));
             if (card != null && vram > 0 && vram < 10) low.Add(L.F("una GPU con {0:0} GB de VRAM", vram));
@@ -115,6 +116,88 @@ namespace Larp
             if (rtx.Success) { most = rtx.Groups[1].Value == "4" ? 2 : 4; return "dlss"; }
             if (vram >= 4) { most = 2; return "fsr"; }
             return null;
+        }
+
+        // Whether the card has the ray tracing the runtime needs (DXR tier 1.1: crates\larp-gpu\src\host.rs turns it
+        // off below it, and indirectly lit places are then dark): false for the cards known to lack it (a GeForce
+        // GTX, GT or MX, a Quadro other than an RTX, an RX 400/500/5000 or Vega, Intel's UHD, HD and Iris), true for
+        // the others and when no card was found. Seen: a GTX 1660 Ti's run (2026-12-10) at DXR tier 1.0.
+        public static bool RayTracing(string card)
+        {
+            if (card == null) return true;
+            string c = card.ToUpperInvariant();
+            return !System.Text.RegularExpressions.Regex.IsMatch(c,
+                @"\bGTX\b|GEFORCE\s+(GT|MX)\s*\d|\bRX\s*[45]\d0\b|\bRX\s*5\d{3}\b|\bVEGA\b|INTEL.*\b(UHD|HD GRAPHICS|IRIS)\b")
+                && !(c.Contains("QUADRO") && !c.Contains("RTX"));
+        }
+
+        public static string NoRayTracing
+        {
+            get { return L.T("Tu tarjeta no tiene el trazado de rayos que Vespera necesita (DXR 1.1): los interiores se verán oscuros y faltarán efectos. Hace falta una NVIDIA RTX, una AMD RX 6000 o una Intel Arc, o más nueva."); }
+        }
+
+        public static bool Nvidia(string card) { return card != null && card.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; }
+
+        // The MiB of NVIDIA's shader heap the driver's profiles give `exe`, from `nv-profile`'s report (`output`):
+        // 0 when it is the driver's 512 MiB (no profile, or one without it), -1 when the report does not name `exe`.
+        public static int HeapMB(string output, string exe)
+        {
+            foreach (string line in (output ?? "").Split('\n'))
+            {
+                if (!line.StartsWith(exe + ":", StringComparison.OrdinalIgnoreCase)) continue;
+                System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(line, @"shader heap (\d+) MiB");
+                return m.Success ? int.Parse(m.Groups[1].Value) : 0;
+            }
+            return -1;
+        }
+
+        // The heap the runtime at `runtime` gets now (HeapMB; -1 when it cannot be told): its `nv-profile` report,
+        // which reads the driver's profiles without administrator rights.
+        public static int HeapMB(string runtime)
+        {
+            try
+            {
+                ProcessStartInfo i = new ProcessStartInfo(runtime, "nv-profile") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                using (Process p = Process.Start(i))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(10000) || p.ExitCode != 0) return -1;
+                    return HeapMB(output, Path.GetFileName(runtime));
+                }
+            }
+            catch (Exception) { return -1; }
+        }
+
+        // The heap the runtime's start asks for (apps\larp\src\advisor.rs warns below it) and the one set here.
+        public const int HeapEnough = 1024, HeapSet = 2048;
+
+        // Sets NVIDIA's shader heap to HeapSet MiB for the runtime (Windows asks for administrator rights), after
+        // asking. Returns whether it started; `done` is called on `owner`'s thread with what happened (also when the
+        // runtime is not found, then before this returns false; not when the player says no).
+        public static bool ReserveHeap(Form owner, Action<string> done)
+        {
+            string runtime = Settings.LarpExe();
+            if (runtime == null) { done(L.T("No se encontró el ejecutable de Vespera.")); return false; }
+            if (MessageBox.Show(owner, L.T("¿Quieres reservar 2048 MiB para los shaders del controlador NVIDIA? Windows pedirá permisos de administrador."),
+                L.T("Memoria para shaders"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string result;
+                try
+                {
+                    var start = new ProcessStartInfo(runtime, "nv-profile --mb " + HeapSet) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
+                    using (Process child = Process.Start(start))
+                    {
+                        child.WaitForExit();
+                        result = child.ExitCode == 0 ? L.T("Memoria NVIDIA reservada: 2048 MiB. Se aplica la próxima vez que inicies el juego.")
+                            : L.T("Código de salida de nv-profile: ") + child.ExitCode;
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception e) { result = e.Message; }
+                try { owner.BeginInvoke((MethodInvoker)delegate { done(result); }); }
+                catch (InvalidOperationException) { }
+            });
+            return true;
         }
     }
 
@@ -1162,23 +1245,7 @@ namespace Larp
 
         public void ShaderHeap()
         {
-            string runtime = Settings.LarpExe();
-            if (runtime == null) { status.Text = L.T("No se encontró el ejecutable de Vespera."); return; }
-            if (MessageBox.Show(this, L.T("¿Quieres reservar 2048 MiB para los shaders del controlador NVIDIA? Windows pedirá permisos de administrador."),
-                L.T("Memoria para shaders"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            Busy(true);
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                string result;
-                try
-                {
-                    var start = new ProcessStartInfo(runtime, "nv-profile --mb 2048") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
-                    using (Process child = Process.Start(start)) { child.WaitForExit(); result = L.T("Código de salida de nv-profile: ") + child.ExitCode; }
-                }
-                catch (System.ComponentModel.Win32Exception e) { result = e.Message; }
-                try { BeginInvoke((MethodInvoker)delegate { Busy(false); status.Text = result; }); }
-                catch (InvalidOperationException) { }
-            });
+            if (Machine.ReserveHeap(this, delegate(string result) { Busy(false); status.Text = result; })) Busy(true);
         }
 
         // larp.exe with `arguments` and a run's variables: only those, none taken over from the session this

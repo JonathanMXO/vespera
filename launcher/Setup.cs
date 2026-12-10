@@ -137,23 +137,40 @@ namespace Larp
             controls.SetBounds(m, graphics.Bottom + gap, leftW, promptsNote.Bottom + 12);
 
             // The PC: what it has, and its memory and space against what a run needs.
+            // Then, where they apply: a card without the ray tracing the runtime needs, and NVIDIA's shader heap
+            // (checked in the background), with its button while it is below what a run asks for.
             Section pc = new Section(L.T("Tu equipo"));
-            Label facts = Theme.Label(Facts(), Theme.Small, Theme.Text);
-            facts.AutoSize = false;
-            facts.SetBounds(pad, 38, helpW - 2 * pad, 250);
-            pc.Controls.Add(facts);
-            int pcH = 300;
+            int pw = helpW - 2 * pad;
+            double vram;
+            string card = Machine.Card(out vram);
+            Label facts = Note(pc, Facts(), Theme.Text, pad, 38, pw);
+            int below = facts.Bottom + 10;
+            if (!Machine.RayTracing(card)) below = Note(pc, Machine.NoRayTracing, Theme.Accent, pad, below, pw).Bottom + 10;
+            if (Machine.Nvidia(card) && Settings.LarpExe() != null)
+            {
+                heapNote = Note(pc, HeapText(0), Theme.Dim, pad, below, pw);   // as tall as its longest text
+                heapNote.Text = L.T("Memoria de shaders NVIDIA: comprobando…");
+                heapButton = Theme.Button(L.T("Reservar memoria NVIDIA"), false);
+                heapButton.SetBounds(pad, heapNote.Bottom + 4, pw, 32);
+                heapButton.Visible = false;
+                heapButton.Click += delegate { ReserveHeap(); };
+                pc.Controls.Add(heapButton);
+                below = heapButton.Bottom + 10;
+                Shown += delegate { CheckHeap(); };   // with the window's handle, which the answer is sent to
+            }
+            int pcH = Math.Max(below + 4, 300);
             pc.SetBounds(m + leftW + gap, top, helpW, pcH);
-            help.Place(m + leftW + gap, top + pcH + gap, helpW, controls.Bottom - top - pcH - gap);
+            help.Place(m + leftW + gap, top + pcH + gap, helpW, Math.Max(controls.Bottom - top - pcH - gap, 160));
 
+            int foot = Math.Max(controls.Bottom, top + pcH + gap + Math.Max(controls.Bottom - top - pcH - gap, 160)) + 10;
             status = Theme.Label("", Theme.Small, Theme.AccentSoft);
             status.AutoSize = false;
-            status.SetBounds(m, controls.Bottom + 10, full - 260, 34);
+            status.SetBounds(m, foot, full - 260, 34);
             Button skip = Theme.Button(L.T("Omitir"), false);
-            skip.SetBounds(m + full - 250, controls.Bottom + 10, 110, 34);
+            skip.SetBounds(m + full - 250, foot, 110, 34);
             skip.Click += delegate { Done(); };
             Button go = Theme.Button(L.T("Continuar"), true);
-            go.SetBounds(m + full - 130, controls.Bottom + 10, 130, 34);
+            go.SetBounds(m + full - 130, foot, 130, 34);
             go.Click += delegate
             {
                 if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { status.Text = L.T("Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después."); return; }
@@ -228,6 +245,56 @@ namespace Larp
             string upscaler = Settings.Value(store, opts, "upscaler");
             fgNote.Text = (upscaler == "dlss" && generator == "dlss" ? L.T("DLSS en tu NVIDIA RTX: imagen nítida dibujando menos píxeles.") + " "
                 : upscaler == "fsr" ? L.T("FSR en tu tarjeta: imagen nítida dibujando menos píxeles.") + " " : "") + text;
+        }
+
+        // A wrapped note of `text` at (x, y), `width` wide and as tall as its lines (the layout's units are 96 DPI's;
+        // the font is drawn at Scaling.Dpi), added to `to`.
+        static Label Note(Control to, string text, Color color, int x, int y, int width)
+        {
+            Label l = Theme.Label(text, Theme.Small, color);
+            l.AutoSize = false;
+            float k = Scaling.Dpi / 96f;
+            Size s = TextRenderer.MeasureText(text, Theme.Small, new Size((int)(width * k), int.MaxValue), TextFormatFlags.WordBreak);
+            l.SetBounds(x, y, width, (int)Math.Ceiling(s.Height / k) + 6);
+            to.Controls.Add(l);
+            return l;
+        }
+
+        // NVIDIA's shader heap: `mb` as Machine.HeapMB tells it (0: the driver's 512 MiB; -1: not told).
+        static string HeapText(int mb)
+        {
+            if (mb >= Machine.HeapEnough) return L.F("Memoria de shaders NVIDIA: {0} MiB. Lista.", mb);
+            if (mb >= 0) return L.F("Memoria de shaders NVIDIA: {0} MiB. Resérvale 2048 MiB para evitar que el juego se cierre con el error 0x887A0005. Se hace una vez y Windows pide permiso de administrador.", mb == 0 ? 512 : mb);
+            return L.T("No se pudo comprobar la memoria de shaders NVIDIA. Si el juego se cierra con el error 0x887A0005, resérvale 2048 MiB (Windows pide permiso de administrador).");
+        }
+
+        Label heapNote;
+        Button heapButton;
+
+        // NVIDIA's shader heap, read in the background (the runtime's report takes a moment), then shown.
+        void CheckHeap()
+        {
+            string runtime = Settings.LarpExe();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                int mb = Machine.HeapMB(runtime);
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        heapNote.Text = HeapText(mb);
+                        heapNote.ForeColor = mb >= Machine.HeapEnough ? Theme.Dim : Theme.Text;
+                        heapButton.Visible = mb < Machine.HeapEnough;
+                        heapButton.Enabled = true;
+                    });
+                }
+                catch (InvalidOperationException) { }   // the window closed first, or was not shown yet
+            });
+        }
+
+        void ReserveHeap()
+        {
+            if (Machine.ReserveHeap(this, delegate(string result) { status.Text = result; CheckHeap(); })) heapButton.Enabled = false;
         }
 
         // What NVIDIA's shader cache may take on the system drive (measured on the 6 GB card's PC, 2026-12-10).
