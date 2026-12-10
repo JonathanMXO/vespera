@@ -177,6 +177,14 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
+///
+/// A 6 GB card ([`SIX_GB_CARD`]) gets [`SIX_GB_STREAM_BUDGET`] instead, the
+/// launcher's 6 GB preset: a third of an RTX 4050 laptop's 5,152 MB was
+/// 1,717 MB, and the package's first run there (the launcher at auto) ran
+/// that pool full from the intro on, tens of millions of hand-outs refused
+/// a minute, the title's people drawn at their lowest levels untextured and
+/// parts of the world missing. 2,600 MB is what Tests #8 to #18 ran on that
+/// card.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -184,8 +192,20 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
+    if SIX_GB_CARD.contains(&physical) && process_budget != 0 {
+        return SIX_GB_STREAM_BUDGET;
+    }
     (process_budget.min(physical) / 3) & !0xFFFF
 }
+
+/// A 6 GB card's dedicated memory as the adapter reports it (5,920 MB for
+/// an RTX 4050 laptop), up to the 6,656 MB the placed textures' policy
+/// takes for 6 GB (`texheap`).
+const SIX_GB_CARD: std::ops::RangeInclusive<u64> = (5 << 30)..=(6656 << 20);
+
+/// [`auto_stream_budget`] on a [`SIX_GB_CARD`]: the launcher's 6 GB preset
+/// (`Apply6GB`, `launcher/Launcher.cs`).
+const SIX_GB_STREAM_BUDGET: u64 = 2600 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -1283,6 +1303,14 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // A 6 GB card: the launcher's 6 GB preset, not a third.
+        assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), 2600 * MIB);
+        assert_eq!(auto_stream_budget(0, 4000 * MIB, 6144 * MIB), 2600 * MIB);
+        assert_eq!(auto_stream_budget(0, 5152 * MIB, 6656 * MIB), 2600 * MIB);
+        assert_eq!(auto_stream_budget(1800 * MIB, 5152 * MIB, 5920 * MIB), 1800 * MIB, "an ask still stands");
+        // A 4 GB card keeps a third.
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6656 * MIB, 6657 * MIB), ((6656 * MIB) / 3) & !0xFFFF);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

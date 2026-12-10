@@ -383,7 +383,7 @@ namespace Larp
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
             string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
-                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto aplica el presupuesto de la consola seleccionada."));
+                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, un tercio de la memoria en otras de menos de 10 GB y el de la consola en las demás."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
                 "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
@@ -417,10 +417,10 @@ namespace Larp
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 "Cambia el tamaño del radar en resoluciones 21:9 y 32:9. El radar permanece anclado a la esquina inferior izquierda." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
-            list.Add(new Opt(Group.Advanced, "intro", "Introducción", "auto",
-                new string[] { "auto", "skip", "play" },
-                new string[] { "Automático", "Menú directo", "Reproducir" },
-                "Automático reproduce la introducción en el primer arranque, mientras se preparan los shaders de tu tarjeta, y después inicia en el menú. Menú directo inicia siempre con -skipToIIS; Reproducir muestra siempre la introducción."));
+            list.Add(new Opt(Group.Advanced, "intro", "Introducción", "play",
+                new string[] { "play", "auto", "skip" },
+                new string[] { "Reproducir", "Solo el primer arranque", "Menú directo" },
+                "Reproducir muestra la introducción del juego en cada inicio. Solo el primer arranque la muestra al terminar de preparar los shaders de tu tarjeta y después inicia en el menú. Menú directo inicia siempre con -skipToIIS."));
             list.Add(new Opt(Group.Advanced, "movies", "Vídeos", "play",
                 new string[] { "play", "1", "all" },
                 new string[] { "Reproducir", "Omitir logos e introducciones", "Omitir todos" },

@@ -110,7 +110,7 @@ namespace Larp
             preset.Set("close_on_play", "off");
             Settings.Apply6GB(preset);
             Same("close on play by default", Settings.Value(preset, options, "close_on_play"), "on");
-            Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2600 --execute -- -skipToIIS");
+            Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2600 --execute");
             var env = Settings.Environment_(preset, options, runtime);
             Same("6 GB environment", string.Join("|", new string[] { env["LARP_RESOLUTION"], env["LARP_REFLEX"],
                 env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"], env["LARP_LANGUAGE"] }), "1920x1080|on|1|keys|es");
@@ -266,23 +266,25 @@ namespace Larp
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "native", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
                 defaults);
-            Same("arguments", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute -- -skipToIIS");
+            Same("arguments: the intro played at each start", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute");
+            Same("arguments, straight to the menu", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "skip"), opts), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-s --execute");
-            // The intro on auto (the default): played on a first run, until larp marks the pipelines made.
+            // The intro on auto (only the first start): played on a first run, until larp marks the pipelines made.
             string cache = Path.Combine(Path.GetTempPath(), "vespera-first-run-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.Combine(cache, "pipelines"));
             try
             {
-                Same("intro default", Settings.Value(Stored(), opts, "intro"), "auto");
-                Same("first run: the intro played", Settings.Arguments(Stored("game_exe", "g.exe"), opts, cache), "run \"g.exe\" --console series-s --execute");
+                Same("intro default", Settings.Value(Stored(), opts, "intro"), "play");
+                Same("first run: the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "auto"), opts, cache), "run \"g.exe\" --console series-s --execute");
                 Same("first run, skip asked", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "skip"), opts, cache), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
                 File.WriteAllText(Path.Combine(Path.Combine(cache, "pipelines"), Settings.PipelinesReady), "made");
-                Same("after the first run: straight to the menu", Settings.Arguments(Stored("game_exe", "g.exe"), opts, cache), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+                Same("after the first run: straight to the menu", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "auto"), opts, cache), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+                Same("after the first run, the default plays it again", Settings.Arguments(Stored("game_exe", "g.exe"), opts, cache), "run \"g.exe\" --console series-s --execute");
                 Same("after the first run, play asked", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts, cache), "run \"g.exe\" --console series-s --execute");
                 Same("no cache folder known: not a first run", Settings.FirstRun(null).ToString(), "False");
             }
             finally { Directory.Delete(cache, true); }
-            Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+            Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-s --execute");
 
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
             string dir = Path.Combine(Path.GetTempPath(), "larp-launcher-test-" + Guid.NewGuid().ToString("N"));
