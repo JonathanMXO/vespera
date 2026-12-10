@@ -103,8 +103,12 @@ namespace Larp
             languageRow.Location = new Point(pad, 38);
             basics.Controls.Add(languageRow);
             gameBox = MainForm.PathRow(basics, L.T("Ejecutable"), pad, 38 + 34, w, PickGame);
+            Label expected = Theme.Label(GameExe.Hint(), Theme.Small, Theme.Dim);
+            expected.AutoSize = false;
+            expected.SetBounds(pad + OptionsPanel.LabelWidth, 38 + 34 + 31, w - OptionsPanel.LabelWidth, 34);
+            basics.Controls.Add(expected);
             OptionsPanel updates = new OptionsPanel(store, help, w, Pick("auto_update"), delegate { });
-            updates.Location = new Point(pad, 38 + 68);
+            updates.Location = new Point(pad, expected.Bottom + 4);
             basics.Controls.Add(updates);
             basics.SetBounds(m, top, leftW, updates.Bottom + 18);
 
@@ -160,6 +164,7 @@ namespace Larp
             AcceptButton = go;
             ActiveControl = go;
             ShowGame();
+            Shown += delegate { ShowGame(); };   // at its scaled size, which the path is shortened to
             SayFrameGeneration();
         }
 
@@ -193,22 +198,18 @@ namespace Larp
 
         void ShowGame()
         {
-            string exe = Settings.SelectedPath(store, "game_exe");
-            gameBox.Text = exe.Length > 0 ? exe : L.T("(sin seleccionar)");
+            GameExe.Show(gameBox, Settings.SelectedPath(store, "game_exe"));
         }
 
         void PickGame()
         {
-            using (OpenFileDialog d = new OpenFileDialog())
-            {
-                d.Title = L.T("Selecciona el ejecutable de tu copia de GAME TITLE");
-                d.Filter = L.T("Ejecutables (*.exe)|*.exe");
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                Settings.SelectPath(store, "game_exe", d.FileName);
-                store.Save();
-                ShowGame();
-                status.Text = "";
-            }
+            string warning = "";
+            string picked = GameExe.Pick(this, Settings.SelectedPath(store, "game_exe"), delegate(string w) { warning = w; });
+            if (picked == null) return;
+            Settings.SelectPath(store, "game_exe", picked);
+            store.Save();
+            ShowGame();
+            status.Text = warning;
         }
 
         // What frame generation does here, with the FPS limit picked.

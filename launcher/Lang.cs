@@ -309,6 +309,9 @@ namespace Larp
             { "Buscando actualizaciones...", "Checking for updates..." },
 
             { "por {0}", "by {0}" },
+            { "Archivo esperado: {0}, en la carpeta del juego junto a los archivos .rpf.", "Expected file: {0}, in the game's folder beside the .rpf files." },
+            { "Selecciona {0}", "Select {0}" },
+            { "Elegiste {0}; el ejecutable esperado es {1}, en la carpeta del juego junto a los archivos .rpf.", "You picked {0}; the expected executable is {1}, in the game's folder beside the .rpf files." },
 
             // ---- the channels ----
             { "Canal de Vespera en Fluxer: novedades, ayuda y reportes de la comunidad.", "Vespera's channel on Fluxer: news, help and the community's reports." },

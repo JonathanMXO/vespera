@@ -395,6 +395,8 @@ namespace Larp
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
+            // The executable the launcher asks for is the one the batch profiles run.
+            Same("expected executable", File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", @"docs\launchers\3-Play-SeriesS-KBM.bat")).Contains("\\" + GameExe.Name + "\"").ToString(), "True");
             // The channels' buttons open the links the READMEs give.
             foreach (string readme in new string[] { "README.md", "README.es.md" })
             {

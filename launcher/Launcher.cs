@@ -806,6 +806,42 @@ namespace Larp
         }
     }
 
+    // The game's executable, the file larp runs: game_scarlett_master.exe, in the game's folder beside its .rpf
+    // archives (docs\launchers and docs\setup-and-quickstart.md name it too).
+    static class GameExe
+    {
+        public const string Name = "game_scarlett_master.exe";
+
+        public static string Hint() { return L.F("Archivo esperado: {0}, en la carpeta del juego junto a los archivos .rpf.", Name); }
+
+        // A path field's text: the path shortened from the left so the file's name shows, or what to select.
+        public static void Show(TextBox box, string path)
+        {
+            if (path.Length == 0) { box.Text = L.F("Selecciona {0}", Name); return; }
+            string shown = string.Copy(path);
+            TextRenderer.MeasureText(shown, box.Font, new Size(Math.Max(40, box.ClientSize.Width - 6), box.Height), TextFormatFlags.PathEllipsis | TextFormatFlags.ModifyString);
+            int end = shown.IndexOf('\0');
+            box.Text = end >= 0 ? shown.Substring(0, end) : shown;
+        }
+
+        // Asks for the executable, from the folder of `now`: the path picked, or null. `warn` is told when the file
+        // picked is another one.
+        public static string Pick(IWin32Window owner, string now, Action<string> warn)
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = L.T("Selecciona el ejecutable de tu copia de GAME TITLE");
+                d.Filter = Name + "|" + Name + "|" + L.T("Ejecutables (*.exe)|*.exe");
+                d.FileName = Name;
+                if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
+                if (d.ShowDialog(owner) != DialogResult.OK) return null;
+                if (!string.Equals(Path.GetFileName(d.FileName), Name, StringComparison.OrdinalIgnoreCase))
+                    warn(L.F("Elegiste {0}; el ejecutable esperado es {1}, en la carpeta del juego junto a los archivos .rpf.", Path.GetFileName(d.FileName), Name));
+                return d.FileName;
+            }
+        }
+    }
+
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
@@ -892,6 +928,9 @@ namespace Larp
             captures.Enter += delegate { help.Set(L.T("Abrir capturas"), captureShortcut); };
             Section gameCard = new Section(L.T("Juego"));
             gameBox = PathRow(gameCard, L.T("Ejecutable"), pad, 38, w, PickGame);
+            EventHandler sayGame = delegate { help.Set(L.T("Ejecutable"), GameExe.Hint()); };
+            gameBox.Enter += sayGame;
+            gameBox.MouseEnter += sayGame;
             main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); });   // the render sizes follow the resolution
             main.Location = new Point(pad, 38 + 34);
             gameCard.Controls.Add(main);
@@ -953,6 +992,7 @@ namespace Larp
             ShowGame();
             Shown += delegate
             {
+                ShowGame();   // at its scaled size, which the path is shortened to
                 if (Settings.LarpExe() == null) status.Text = L.T("Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin.");
                 else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
                 string warning = Machine.Warning();
@@ -1105,24 +1145,17 @@ namespace Larp
 
         void ShowGame()
         {
-            string exe = Settings.SelectedPath(store, "game_exe");
-            gameBox.Text = exe.Length > 0 ? exe : L.T("(sin seleccionar)");
+            GameExe.Show(gameBox, Settings.SelectedPath(store, "game_exe"));
         }
 
-        // The game's executable itself (larp is given the file: game.exe or game_scarlett_master.exe).
+        // The game's executable itself (GameExe.Name; larp is given the file).
         void PickGame()
         {
-            using (OpenFileDialog d = new OpenFileDialog())
-            {
-                d.Title = L.T("Selecciona el ejecutable de tu copia de GAME TITLE");
-                d.Filter = L.T("Ejecutables (*.exe)|*.exe");
-                string now = Settings.SelectedPath(store, "game_exe");
-                if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                Settings.SelectPath(store, "game_exe", d.FileName);
-                store.Save();
-                ShowGame();
-            }
+            string picked = GameExe.Pick(this, Settings.SelectedPath(store, "game_exe"), delegate(string warning) { status.Text = warning; });
+            if (picked == null) return;
+            Settings.SelectPath(store, "game_exe", picked);
+            store.Save();
+            ShowGame();
         }
 
         public void LowEnd() { status.Text = Settings.LowEnd(store); Push(); Fill(); }
