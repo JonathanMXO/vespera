@@ -111,9 +111,41 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The card's own memory, all of it (`Host::adapter_memory`); 0: not
+    /// known.
+    pub(crate) dedicated: u64,
 }
 
+/// [`Figures::squeeze`] at the wall.
+pub(crate) const SQUEEZE_FULL: u64 = 1024;
+/// The wall ([`Figures::wall`]) lies this far under the card's own memory.
+const WALL_MARGIN: u64 = 256 << 20;
+/// The wall past the budget where the card's own memory is not known, or
+/// leaves no room past the budget.
+const WALL_PAST_BUDGET: u64 = 512 << 20;
+
 impl Figures {
+    /// Where the card's own memory runs out for this process: its whole
+    /// memory less [`WALL_MARGIN`]. Past the budget the system keeps what
+    /// does not fit on the card; near the wall it moves what the frame needs
+    /// to the PC's memory. Test #18 (a 6 GB card, 5,920 MB of its own, a
+    /// budget of 5,152): the use at 5,810 to 5,922 MB, the frame at 280 to
+    /// 335 ms on the card until the title paused.
+    pub(crate) fn wall(&self) -> u64 {
+        let wall = self.dedicated.saturating_sub(WALL_MARGIN);
+        if wall > self.budget { wall } else { self.budget.saturating_add(WALL_PAST_BUDGET) }
+    }
+
+    /// How far the use is from the budget to the wall ([`Figures::wall`]),
+    /// in [`SQUEEZE_FULL`]ths: 0 at or under the budget, [`SQUEEZE_FULL`]
+    /// at the wall and past it. Caches shrink by it (`crate::mips`
+    /// `Store::trim`) and the mover hurries sooner with it.
+    pub(crate) fn squeeze(&self) -> u64 {
+        let over = self.used.saturating_sub(self.budget);
+        let span = self.wall().saturating_sub(self.budget).max(1);
+        (over.saturating_mul(SQUEEZE_FULL) / span).min(SQUEEZE_FULL)
+    }
+
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -184,10 +216,13 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let dedicated = *DEDICATED.get_or_init(|| host.adapter_memory());
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        dedicated,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -584,7 +619,38 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures { budget, system: budget, used, dedicated: 0 })
+    }
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_squeeze_runs_from_the_budget_to_the_wall_under_the_card_s_own_memory() {
+        use super::SQUEEZE_FULL;
+        // Test #18's card: 5,920 MB of its own, a budget of 5,152 MB.
+        let at = |used: u64| Figures { budget: 5152 * MB, system: 5152 * MB, used, dedicated: 5920 * MB };
+        assert_eq!(at(0).wall(), 5664 * MB);
+        assert_eq!(at(4830 * MB).squeeze(), 0, "under the budget: none");
+        assert_eq!(at(5152 * MB).squeeze(), 0);
+        assert_eq!(at(5408 * MB).squeeze(), SQUEEZE_FULL / 2, "halfway to the wall");
+        assert_eq!(at(5664 * MB).squeeze(), SQUEEZE_FULL);
+        // The collapse's figures: full.
+        assert_eq!(at(5810 * MB).squeeze(), SQUEEZE_FULL);
+        assert_eq!(at(5922 * MB).squeeze(), SQUEEZE_FULL);
+    }
+
+    #[test]
+    fn without_the_card_s_size_the_wall_is_past_the_budget() {
+        let f = Figures { budget: 5152 * MB, system: 5152 * MB, used: 5408 * MB, dedicated: 0 };
+        assert_eq!(f.wall(), 5664 * MB);
+        assert_eq!(f.squeeze(), super::SQUEEZE_FULL / 2);
+        // A launch budget far under a large card's memory: the wall is the
+        // card's.
+        let f = Figures { budget: 4 * GB, system: 7 * GB, used: 0, dedicated: 8 * GB };
+        assert_eq!(f.wall(), 8 * GB - 256 * MB);
+        // A card's memory no larger than its budget plus the margin.
+        let f = Figures { budget: 8 * GB, system: 8 * GB, used: 0, dedicated: 8 * GB };
+        assert_eq!(f.wall(), 8 * GB + 512 * MB);
     }
 
     #[test]
