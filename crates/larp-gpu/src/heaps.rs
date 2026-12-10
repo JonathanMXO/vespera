@@ -42,10 +42,21 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **Smaller heaps on a small card.** A heap goes back only when its last
+//! piece does, and a piece cannot move: ray tracing's structures and the
+//! positions' tiles live long among the frame's buffers that come and go.
+//! On a 6 GB card heaps of 128 MiB held 158 to 301 MB that no piece took,
+//! in 9 or 10 heaps and none of them empty (Test #17). On a card of
+//! [`crate::texheap::SMALL_CARD`] or less the card's heaps are
+//! [`SMALL_CARD_HEAP`] ([`card_heap_for`]): what one long-lived piece keeps
+//! from the card is a heap that size, and a heap empties four times as
+//! easily. Pieces stay at most [`MOST`], a whole small heap: the buffers
+//! placed are the same, more heaps hold them. The PC's heaps keep 128 MiB.
+//!
 //! Past the layer's target the spare of the card's memory goes back too
 //! once it has stayed empty [`SPARE_IDLE`] ([`trim_card_spare`], once a
-//! second): on a 6 GB card the use stays past the target, and a spare of
-//! 128 MiB kept there is memory the textures the title shows lose to the
+//! second): on a 6 GB card the use stays past the target, and a spare heap
+//! kept there is memory the textures the title shows lose to the
 //! PC's (Test #16: the card's use from 5,890 to 6,018 MB of 5,920 at a heap
 //! made, the frame from 24 to 305 ms on the card). Empty that long, it is
 //! no boundary a frame's buffers cross every frame.
@@ -68,6 +79,47 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// The size of the card's heaps on a small card (module comment, "Smaller
+/// heaps on a small card"): the largest piece, so every piece still fits.
+const SMALL_CARD_HEAP: u64 = MOST;
+// The largest piece a buffer is cut from fits a small heap whole: the same
+// buffers are placed.
+const _: () = assert!(MOST <= SMALL_CARD_HEAP);
+
+/// The size of the card's heaps on a card of `dedicated` bytes (0: not
+/// known, as on a large card).
+fn card_heap_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated <= crate::texheap::SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+}
+
+/// The size of a heap of `kind` on `device`'s card: the card's chosen once,
+/// from its dedicated memory, and said in the log.
+fn heap_size(device: &ID3D12Device, kind: Kind) -> u64 {
+    static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if kind != Kind::Card {
+        return HEAP;
+    }
+    *CARD.get_or_init(|| {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain queries.
+        let dedicated = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc())
+                .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        };
+        let size = card_heap_for(dedicated);
+        tracing::info!(
+            dedicated_mb = dedicated >> 20,
+            heap_mb = size >> 20,
+            "placed buffers: the card's heaps are {} MB ({} MB on a card of {} MB or less)",
+            size >> 20,
+            SMALL_CARD_HEAP >> 20,
+            crate::texheap::SMALL_CARD >> 20,
+        );
+        size
+    })
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -95,6 +147,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Its bytes ([`heap_size`]).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -105,7 +159,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -177,8 +231,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let size = heap_size(device, kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -205,8 +260,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -214,10 +269,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -273,7 +328,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -305,7 +360,7 @@ pub(crate) fn trim_card_spare(over: bool) -> bool {
     };
     // Dropped outside the lock: the host's release of the heap.
     let Some(h) = released else { return false };
-    crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+    crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     drop(h);
     true
@@ -521,8 +576,19 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPARE_IDLE, spare_goes_back};
+    use super::{HEAP, SMALL_CARD_HEAP, SPARE_IDLE, card_heap_for, spare_goes_back};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_small_card_cuts_its_buffers_from_smaller_heaps_that_still_take_every_piece() {
+        // 6 GB cards (5,920 to 6,141 MiB) and below: heaps of 32 MiB.
+        assert_eq!(card_heap_for(5920 << 20), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_for(crate::texheap::SMALL_CARD), SMALL_CARD_HEAP);
+        assert_eq!(SMALL_CARD_HEAP, 32 << 20);
+        // Larger cards, and a card not known, as before.
+        assert_eq!(card_heap_for(8188 << 20), HEAP);
+        assert_eq!(card_heap_for(0), HEAP);
+    }
 
     #[test]
     fn the_card_spare_goes_back_past_the_target_once_empty_long_enough() {
