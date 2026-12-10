@@ -9,6 +9,9 @@ param(
     # the Visual C++ runtime) and their licenses, laid out as in the ZIP. Not in the repository:
     # each file is taken from its publisher's own distribution and pinned below by its SHA-256.
     [string]$LibrariesPath,
+    # The package's version, written as its VERSION entry: the launcher compares it with the latest
+    # signed release's (launcher\Update.cs). By default the build's tag without its v ($env:LARP_BUILD).
+    [string]$Version = (($env:LARP_BUILD + '') -replace '^[vV]', ''),
     [switch]$DryRun
 )
 
@@ -29,8 +32,18 @@ if ((Split-Path -Leaf $RuntimePath) -notin 'larp.exe', 'vespera.exe' -or
     throw 'Expected a compiled larp.exe or vespera.exe and vespera-launcher.exe.'
 }
 
+if ($Version -notmatch '^\d+(\.\d+){1,3}(-[A-Za-z0-9.]+)?$' -and !$DryRun) {
+    throw "No version for the package: pass -Version 1.2.5 or set LARP_BUILD (got '$Version')."
+}
+$versionFile = Join-Path $out 'VERSION'
+if (!$DryRun) {
+    $null = [IO.Directory]::CreateDirectory($out)
+    [IO.File]::WriteAllText($versionFile, "$Version`r`n", [Text.Encoding]::ASCII)
+}
+
 # Each key is the complete ZIP entry. No staging directory, glob or recursive copy.
 $files = [ordered]@{
+    'VERSION' = $versionFile
     'bin/vespera.exe' = $RuntimePath
     'vespera-launcher.exe' = $LauncherPath
     'README.md' = Join-Path $repo 'README.md'
@@ -113,7 +126,7 @@ $manifest = @($files.Keys) + $emptyDirs
 foreach ($entry in @($files.Keys)) {
     $path = $files[$entry]
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-        if ($DryRun -and ($entry -in 'bin/vespera.exe', 'vespera-launcher.exe' -or $compiled.ContainsKey($entry) -or
+        if ($DryRun -and ($entry -in 'bin/vespera.exe', 'vespera-launcher.exe', 'VERSION' -or $compiled.ContainsKey($entry) -or
                 $libraries.Contains($entry))) { continue }
         if ($compiled.ContainsKey($entry)) { throw "Missing compiled shader $entry ($path): run cargo build --release -p larp" }
         throw "Missing release input for $entry ($path)"

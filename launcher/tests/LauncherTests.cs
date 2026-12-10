@@ -6,6 +6,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -62,7 +65,7 @@ namespace Larp
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
                 if (o.Ini == null && o.Inis == null && o.Env == null)
-                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "close_on_play", "stream_budget" }, o.Key) >= 0).ToString(), "True");
+                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "close_on_play", "stream_budget", "auto_update" }, o.Key) >= 0).ToString(), "True");
                 // The texture heap override is supplied by Vespera's separate GPU port.
                 if (o.Env != null && o.Env != "LARP_TEXHEAP_BLOCK_MB")
                     Same(o.Key + ": runtime reads " + o.Env, all.Contains("\"" + o.Env + "\"").ToString(), "True");
@@ -113,7 +116,8 @@ namespace Larp
             Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2600 --execute");
             var env = Settings.Environment_(preset, options, runtime);
             Same("6 GB environment", string.Join("|", new string[] { env["LARP_RESOLUTION"], env["LARP_REFLEX"],
-                env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"], env["LARP_LANGUAGE"] }), "1920x1080|on|1|keys|es");
+                env["LARP_KEYBOARD_DRIVING"], env["LARP_PROMPTS"] }), "1920x1080|on|1|keys");
+            Same("6 GB preset leaves the language alone", env.ContainsKey("LARP_LANGUAGE").ToString(), "False");
             Same("6 GB memory switches", env["LARP_TEXHEAP_BLOCK_MB"] + "|" + env["LARP_KEPT_MIPS_MB"] + "|" + env["LARP_AUDIO_LOCK"], "16|160|1");
             Same("heap auto", Settings.Environment_(new Store(), options, runtime).ContainsKey("LARP_TEXHEAP_BLOCK_MB").ToString(), "False");
             Same("cache", env["LARP_CACHE_DIR"], Path.Combine(dir, "cache"));
@@ -188,6 +192,150 @@ namespace Larp
             Same("supervised log", (tracked.Length == 1 && File.ReadAllText(tracked[0]).Contains("child-stderr")).ToString(), "True");
         }
 
+        // In English no row keeps a Spanish text (a text missing from Lang.cs's table shows as written).
+        static void English()
+        {
+            string was = L.Code;
+            L.Code = "en";
+            try
+            {
+                Regex spanish = new Regex("[áéíóúñÁÉÍÓÚÑ¿¡]|\\b(el|la|los|las|del|para|con|una|que|en)\\b");
+                foreach (Opt o in Settings.Options())
+                {
+                    List<string> texts = new List<string>(new string[] { o.Label, o.Hint });
+                    foreach (string[] per in new string[][] { o.Names, o.Notes, o.Tags }) if (per != null) texts.AddRange(per);
+                    foreach (string t in texts)
+                        if (t != null && spanish.IsMatch(t)) Same(o.Key + ": English text", t, "(no Spanish)");
+                }
+                Same("English language row", Array.Find(Settings.Options(), o => o.Key == "language").Names[1], "Spanish");
+                Same("English suffix", L.T("Nitidez") + "|" + L.T("Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Vespera usa FSR. También puedes cambiarlo en F10.").EndsWith(" You can also change it in F10.").ToString(), "Sharpening|True");
+                Same("English format", L.F("Actualizar a {0}", "1.3.0"), "Update to 1.3.0");
+                Same("language for a row value", L.For("es") + L.For("auto") + L.For("") + L.For("de"), "esenenen");
+            }
+            finally { L.Code = was; }
+            Same("Spanish stays as written", L.T("Nitidez"), "Nitidez");
+        }
+
+        // Frame generation by card, and the FPS limit a PC holds.
+        static void FrameGeneration()
+        {
+            Func<string, double, string> fg = delegate(string card, double vram) { int most; string by = Machine.FrameGeneration(card, vram, out most); return (by ?? "none") + " " + most; };
+            Same("FG, RTX 4050 Laptop", fg("NVIDIA GeForce RTX 4050 Laptop GPU", 6), "dlss 2");
+            Same("FG, RTX 5070", fg("NVIDIA GeForce RTX 5070", 12), "dlss 4");
+            Same("FG, RTX 3060", fg("NVIDIA GeForce RTX 3060", 12), "fsr 2");
+            Same("FG, RX 6600", fg("AMD Radeon RX 6600", 8), "fsr 2");
+            Same("FG, small card", fg("Intel(R) UHD Graphics", 1), "none 0");
+            Same("FG, no card", fg(null, 0), "none 0");
+            Same("steady FPS", Recommended.Fps(16, 12) + Recommended.Fps(32, 8) + Recommended.Fps(32, 12) + Recommended.Fps(64, 32), "30306060");
+        }
+
+        static string Sha(byte[] b) { using (SHA256 h = SHA256.Create()) return BitConverter.ToString(h.ComputeHash(b)).Replace("-", "").ToLowerInvariant(); }
+
+        static byte[] Zip(params string[] entries)
+        {
+            using (MemoryStream m = new MemoryStream())
+            {
+                using (ZipArchive a = new ZipArchive(m, ZipArchiveMode.Create, true))
+                    foreach (string e in entries)
+                    {
+                        ZipArchiveEntry z = a.CreateEntry(e);
+                        if (!e.EndsWith("/")) using (StreamWriter w = new StreamWriter(z.Open())) w.Write(e);
+                    }
+                return m.ToArray();
+            }
+        }
+
+        // Updates: versions, the signed text, the download from a release folder (file://, as GitHub's) and the
+        // unpacking, which no entry may leave.
+        static void Updates(string dir)
+        {
+            Same("versions", string.Join(",", new string[] { Updater.Compare("1.0.10", "1.0.9").ToString(), Updater.Compare("v1.2", "1.2.0").ToString(),
+                Updater.Compare("1.2.4-beta", "1.2.5").ToString(), Updater.Compare("0", "1.0").ToString() }), "1,0,-1,-1");
+            Same("installed, no VERSION", Updater.Installed(dir), "0");
+            const string good = "version=1.3.0\ntag=v1.3.0\nzip=Vespera-windows-x64.zip\nsize=10\nsha256=" + "ab" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd" + "\nnotes=one\\ntwo\n";
+            Release r = Updater.Parse(good);
+            Same("parsed", r == null ? "null" : r.Version + "|" + r.Tag + "|" + r.Zip + "|" + r.Size + "|" + r.Notes.Replace("\n", "/"), "1.3.0|v1.3.0|Vespera-windows-x64.zip|10|one/two");
+            foreach (string[] bad in new string[][] { new[] { "zip=Vespera-windows-x64.zip", "zip=../x.zip" }, new[] { "zip=Vespera-windows-x64.zip", "zip=a/b.zip" },
+                new[] { "version=1.3.0", "version=latest" }, new[] { "size=10", "size=-1" }, new[] { "size=10", "size=99999999999" },
+                new[] { "tag=v1.3.0", "tag=v1 3" }, new[] { "sha256=ab", "sha256=zz" }, new[] { "version=1.3.0\n", "" } })
+                Same("not parsed: " + bad[1], (Updater.Parse(good.Replace(bad[0], bad[1])) == null).ToString(), "True");
+
+            // A key of this run's own in place of the project's.
+            string key, pub;
+            using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider(2048)) { rsa.PersistKeyInCsp = false; key = rsa.ToXmlString(true); pub = rsa.ToXmlString(false); }
+            Func<byte[], byte[]> sign = delegate(byte[] text)
+            {
+                using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider()) { rsa.PersistKeyInCsp = false; rsa.FromXmlString(key); return rsa.SignData(text, "SHA256"); }
+            };
+            byte[] textBytes = Encoding.UTF8.GetBytes(good);
+            Same("signed", Updater.Signed(textBytes, sign(textBytes), pub).ToString(), "True");
+            Same("changed after signing", Updater.Signed(Encoding.UTF8.GetBytes(good.Replace("1.3.0", "9.9.9")), sign(textBytes), pub).ToString(), "False");
+            Same("another key", Updater.Signed(textBytes, sign(textBytes), Updater.PublicKey).ToString(), "False");
+            Same("not a signature", Updater.Signed(textBytes, new byte[] { 1, 2, 3 }, pub).ToString(), "False");
+
+            Same("kept", string.Join(",", new string[] { "launcher.ini", "LAUNCHER.INI", "cache\\x.bin", "data/7952987A/settings.ini", "logs\\a.log", "screenshots\\s.png", ".update\\staging\\x" }
+                .Select(x => Updater.Keeps(x).ToString()).ToArray()), "True,True,True,True,True,True,True");
+            Same("replaced", string.Join(",", new string[] { "vespera-launcher.exe", "bin\\vespera.exe", "controls.ini", "README.md", "cachefile.txt" }
+                .Select(x => Updater.Keeps(x).ToString()).ToArray()), "False,False,False,False,False");
+
+            // A release folder as GitHub serves it: latest/download/<text> and download/<tag>/<zip>.
+            string site = Path.Combine(dir, "releases"), root = Path.Combine(dir, "package");
+            Directory.CreateDirectory(Path.Combine(site, @"latest\download"));
+            Directory.CreateDirectory(Path.Combine(site, @"download\v1.3.0"));
+            Directory.CreateDirectory(root);
+            byte[] zip = Zip("vespera-launcher.exe", "bin/vespera.exe", "notices/", "notices/a.txt");
+            File.WriteAllBytes(Path.Combine(site, @"download\v1.3.0\Vespera-windows-x64.zip"), zip);
+            Action<string> publish = delegate(string text)
+            {
+                byte[] t = Encoding.UTF8.GetBytes(text);
+                File.WriteAllBytes(Path.Combine(site, @"latest\download\vespera-update.txt"), t);
+                File.WriteAllText(Path.Combine(site, @"latest\download\vespera-update.txt.sig"), Convert.ToBase64String(sign(t)));
+            };
+            string text1 = "version=1.3.0\ntag=v1.3.0\nzip=Vespera-windows-x64.zip\nsize=" + zip.Length + "\nsha256=" + Sha(zip) + "\nnotes=Fixes\n";
+            publish(text1);
+            string oldBase = Updater.Base, oldKey = Updater.PublicKey;
+            Updater.Base = new Uri(site).AbsoluteUri;
+            Updater.PublicKey = pub;
+            try
+            {
+                Release latest = Updater.Latest("1.2.4");
+                Same("latest", latest == null ? "null" : latest.Version + " " + latest.Notes, "1.3.0 Fixes");
+                Same("up to date", (Updater.Latest("1.3.0") == null).ToString(), "True");
+                long told = 0;
+                string got = Updater.Download(latest, root, delegate(long n, long length) { told = n; });
+                Same("downloaded", Sha(File.ReadAllBytes(got)) + " " + told, Sha(zip) + " " + zip.Length);
+                string staging = Updater.Unpack(got, root);
+                Same("unpacked", File.ReadAllText(Path.Combine(staging, @"bin\vespera.exe")) + "|" + File.Exists(Path.Combine(staging, @"notices\a.txt")), "bin/vespera.exe|True");
+                // Another key's signature: nothing is trusted.
+                Updater.PublicKey = oldKey;
+                string error = "";
+                try { Updater.Latest("1.2.4"); } catch (InvalidDataException e) { error = e.Message; }
+                Same("signature not the project's", error, "the update's signature is not the project's");
+                Updater.PublicKey = pub;
+                // A text that says another size or SHA-256 than the ZIP's: not kept.
+                foreach (string lie in new string[] { text1.Replace("size=" + zip.Length, "size=" + (zip.Length + 1)), text1.Replace(Sha(zip), Sha(new byte[1])) })
+                {
+                    publish(lie);
+                    error = "";
+                    try { Updater.Download(Updater.Latest("1.2.4"), root, null); } catch (InvalidDataException e) { error = e.Message; }
+                    Same("download refused", error.StartsWith("the download's").ToString(), "True");
+                }
+            }
+            finally { Updater.Base = oldBase; Updater.PublicKey = oldKey; }
+
+            // No entry may leave the staging folder; an update with no launcher is refused.
+            foreach (string[] entries in new string[][] { new[] { "vespera-launcher.exe", "../evil.txt" }, new[] { "vespera-launcher.exe", "bin/../../evil.txt" }, new[] { "bin/vespera.exe" } })
+            {
+                string z = Path.Combine(dir, "bad.zip");
+                File.WriteAllBytes(z, Zip(entries));
+                string error = "";
+                try { Updater.Unpack(z, root); } catch (InvalidDataException e) { error = e.Message; }
+                Same("refused: " + string.Join(" ", entries), (error.Length > 0 && !File.Exists(Path.Combine(Path.Combine(root, ".update"), "evil.txt")) && !File.Exists(Path.Combine(root, "evil.txt"))).ToString(), "True");
+            }
+            File.WriteAllText(Path.Combine(root, "VERSION"), "1.3.0\r\n");
+            Same("installed", Updater.Installed(root), "1.3.0");
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -200,6 +348,7 @@ namespace Larp
                 if (follow) fixture.Set("close_on_play", "off");
                 fixture.Set("game_exe", "fixture-launcher.exe");
                 fixture.Set("precompile", follow ? "off" : "on");
+                fixture.Set("auto_update", "off");   // no network in the tests
                 fixture.Save();
                 using (MainForm form = new MainForm())
                 {
@@ -231,6 +380,10 @@ namespace Larp
             Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", testStore);
             Environment.SetEnvironmentVariable("LARP_SCREENSHOTS_DIR", null);
             if (Store.Dir != testStore) throw new Exception("Test store is not isolated");
+            // The rows' texts as written (Spanish); English() checks the other language.
+            L.Code = "es";
+            English();
+            FrameGeneration();
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");
             Check("AMD Radeon RX 6600", 8, 15.8, 6, 1440, "console=series-s resolution=1920x1080 upscaler=fsr upscaler_mode=performance textures=1 level down framegen=off fps=30");
@@ -242,6 +395,14 @@ namespace Larp
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
+            // The executable the launcher asks for is the one the batch profiles run.
+            Same("expected executable", File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", @"docs\launchers\3-Play-SeriesS-KBM.bat")).Contains("\\" + GameExe.Name + "\"").ToString(), "True");
+            // The channels' buttons open the links the READMEs give.
+            foreach (string readme in new string[] { "README.md", "README.es.md" })
+            {
+                string text = File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", readme));
+                Same(readme + " has the launcher's Fluxer and Telegram links", (text.Contains("(" + MainForm.FluxerUrl + ")") && text.Contains("(" + MainForm.TelegramUrl + ")")).ToString(), "True");
+            }
             // What Recommended sets is in the rows' lists.
             foreach (KeyValuePair<string, string> p in Recommended.For("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080))
                 Same("recommended " + p.Key + "=" + p.Value + " is a row's value", (Array.IndexOf(Array.Find(opts, o => o.Key == p.Key).Values, p.Value) >= 0).ToString(), "True");
@@ -292,6 +453,7 @@ namespace Larp
             try
             {
                 VesperaPackage(opts, dir);
+                Updates(dir);
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),

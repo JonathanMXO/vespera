@@ -14,6 +14,6 @@ foreach ($f in $icon, $logo) { if (-not (Test-Path -LiteralPath $f)) { throw "No
 $res = @("-win32icon:$icon", "-resource:$icon,vespera.icon.ico", "-resource:$logo,vespera.logo.png")
 $backdrop = Join-Path $repo 'launcher\backdrop.jpg'
 if (Test-Path -LiteralPath $backdrop) { $res += "-resource:$backdrop,vespera.backdrop.jpg" }
-& $csc -nologo -codepage:65001 -target:winexe -platform:x64 -optimize+ "-out:$exe" @res -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs')
+& $csc -nologo -codepage:65001 -target:winexe -platform:x64 -optimize+ "-out:$exe" @res -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"

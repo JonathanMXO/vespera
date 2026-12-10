@@ -6,7 +6,7 @@ Vespera es una compilación portable de la capa de compatibilidad LarpCity v1.2.
 
 ## Primer inicio
 
-1. Extrae **todo** el ZIP en una carpeta con permiso de escritura. Abre **`vespera-launcher.exe`** y selecciona tu ejecutable de GAME TITLE. El runtime está en `bin/vespera.exe`.
+1. Extrae **todo** el ZIP en una carpeta con permiso de escritura. Abre **`vespera-launcher.exe`**. En su primer inicio aparece una ventana breve de configuración, en inglés salvo que elijas **Español**: selecciona tu ejecutable de GAME TITLE y revisa lo esencial que ajusta para tu equipo. Activa DLSS en una NVIDIA RTX (FSR en las demás tarjetas) y la generación de fotogramas donde la tarjeta la admite: DLSS en una RTX 40 (2x) o RTX 50 (hasta 4x), FSR 2x en otras tarjetas de 4 GB o más. El límite de FPS es el que tu equipo sostiene: 60 con 30 GB de RAM o más y 12 hilos, 30 en los demás; la generación de fotogramas muestra unas dos veces esa cifra. La ventana también muestra tu RAM más paginación frente a los 36 GB que necesita una partida y el espacio libre en C:. **Omitir** lo deja para después; cada opción sigue en el launcher. El runtime está en `bin/vespera.exe`.
 2. El ZIP incluye `bin/shader-replace/`: los shaders de reemplazo que conservan sombras y reflejos RT, compilados desde las fuentes propias de esta revisión en `shaders/replace/`. Deja la carpeta junto a `vespera.exe`; sin ella, el runtime detiene el arranque. Si compilas desde el código fuente, `cargo build` los genera en `target/shader-replace/`. Para una prueba explícita con los shaders traducidos, establece `LARP_SHADER_REPLACE=0` en **Further switches** del launcher; este modo pierde efectos RT.
 3. Elige el perfil de consola y los controles. Para una GPU de 6 GB está disponible **6 GB VRAM (Series S 1080p)**. Pulsa **Play**. El launcher puede cerrarse al iniciar. **El primer arranque prepara los shaders de tu tarjeta en dos tandas, y solo pasa una vez: no cierres el juego.** La primera (unos 60.600 pipelines) ocurre en la pantalla de perfil, que no responde hasta terminar. La segunda (unos 22.900) ocurre en la pantalla de carga, después de la introducción. Las dos lo dicen en pantalla con el tiempo restante. Cuando termina la primera, Vespera avanza por la pantalla inicial automáticamente y el juego empieza desde la introducción. Para hacerlo manualmente con **Enter**, establece `LARP_AUTO_START=0`.
 4. El paquete guarda caché, datos, registros y capturas en `cache/`, `data/`, `logs/` y `screenshots/`. Puedes elegir otra carpeta para caché y datos en el launcher. Para usar un perfil por lotes, ejecuta primero `1-Select-Game-Folder.bat` y después el archivo `Play` correspondiente a Series S/X y a tu dispositivo. El ZIP ya incluye DLSS, Streamline, FSR, SDL3, el runtime D3D12 y el de Visual C++: no descargues DLL de otros sitios. [Componentes y licencias](CREDITS.md#bibliotecas-de-ejecución)
@@ -27,14 +27,25 @@ Vespera es una compilación portable de la capa de compatibilidad LarpCity v1.2.
 
 El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente está en `docs/vespera/controls.ini`.
 
+## Actualizaciones
+
+Al abrirse, el launcher busca en los releases de GitHub del proyecto una versión nueva de Vespera (**Avanzado → Buscar actualizaciones** lo desactiva). **Buscar actualización**, en la ventana principal junto a **Abrir capturas**, busca en cualquier momento; si hay una versión nueva, pasa a ser **Actualizar a …**. No se instala nada hasta que lo aceptas. El launcher solo instala un release si su descripción lleva la firma digital del proyecto. El ZIP también tiene que coincidir con el tamaño y el SHA-256 que indica la descripción. Se descomprime en `.update/` (ningún archivo puede salir de esa carpeta) y el launcher se cierra y se abre de nuevo con la versión nueva. Nunca se tocan `launcher.ini`, `cache/`, `data/`, `logs/` ni `screenshots/`; si editaste `controls.ini`, se conserva el tuyo y el nuevo se guarda al lado como `controls.ini.new`. Cierra antes el juego: el launcher no actualiza mientras se ejecuta. Lo que se reemplazó queda en `logs/update.log`.
+
 ## Requisitos y memoria
+
+**Espacio en un SSD.** Juego ~224 GB, Vespera 0,2 GB, la caché de pipelines de `cache/` unos 6 GB y la caché de shaders del controlador de la tarjeta hasta ~25 GB en la unidad del sistema. Con un archivo de paginación de 20 GB, deja unos **50 GB libres en C:** además del espacio del juego. Medido en un Ryzen 5 7535HS con 16 GB de RAM y una RTX 4050 Laptop de 6 GB: la memoria comprometida del sistema llegó a 28,8 GB, así que la RAM más la paginación deben sumar al menos 36 GB.
+
+## Problemas conocidos
+
+- **Texturas que tardan en aparecer en los montajes de cortes rápidos con tarjetas de 6 GB** (por ejemplo, la cinemática anterior a la lancha del capítulo 1). Cada corte salta a un lugar distinto y el juego tiene que cargar texturas y modelos nuevos de golpe. Con 6 GB, la memoria para cargarlos ya está llena con la toma anterior, así que durante unos segundos se ven personas sin textura o con el modelo de menor detalle. En el juego normal, la cámara se mueve de forma continua y da tiempo a liberar y cargar, por eso solo ocurre en esas escenas. Las tarjetas con 8 GB o más tienen margen para evitarlo.
+
 
 Windows 10/11 x64, una GPU DirectX 12 con 6 GB de VRAM o más y **16 GB de RAM**. El perfil Series S le da al juego los 7.6 GB de memoria de título de la consola, y el juego los va llenando a medida que carga el mundo: que el proceso llegue a **7–8 GB de RAM** tras un rato de juego es lo esperado, no una fuga. En un PC de 16 GB cierra navegadores y otras apps pesadas, y deja que Windows administre el archivo de paginación (o dale al menos 16–20 GB).
 
 ## Comunidad y reporte de errores
 
 - **Errores:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). Ejecuta `bin\vespera.exe zip-logs` y adjunta el `logs\larp-logs-*.zip` que genera (se quita tu nombre de usuario de Windows), junto con tu GPU, driver, CPU, RAM y perfil (`series-s` / `series-x`).
-- **Novedades y ayuda:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx)
+- **Novedades y ayuda:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx) (también los botones **Fluxer** y **Telegram** sobre **Jugar** en el launcher)
 - Los enlaces de LarpCity de la sección histórica de abajo son del proyecto de origen; por favor, no envíes allí reportes de Vespera.
 
 <details>

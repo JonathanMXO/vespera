@@ -7,7 +7,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $missing = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 $plan = @(& (Join-Path $PSScriptRoot 'package-release.ps1') -DryRun -RuntimePath (Join-Path $missing 'vespera.exe') -LauncherPath (Join-Path $missing 'vespera-launcher.exe'))
 $entries = @($plan | Where-Object { $_ -notlike 'Dry run:*' })
-$allowed = @('bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
+$allowed = @('VERSION', 'bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
     'LICENSE', 'controls.ini', 'notices/D3D12MA-LICENSE.txt', 'notices/D3D12MA-NOTICES.txt',
     'notices/NIS-LICENSE.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
 # The libraries the package carries, so that no one has to find them elsewhere, and their licenses.
