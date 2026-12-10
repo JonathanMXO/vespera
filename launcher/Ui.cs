@@ -191,6 +191,12 @@ namespace Larp
                 f.AutoScroll = true;
                 f.AutoScrollMinSize = full;
             }
+            // Form.Scale scales the window with its frame, which leaves the client area a few pixels short of
+            // its contents (the main window's bottom row was cut at 125%): it gets its full size here.
+            else f.ClientSize = full;
+            // Grown from where it was placed before scaling: kept on the screen.
+            if (f.Bottom > work.Bottom) f.Top = Math.Max(work.Top, work.Bottom - f.Height);
+            if (f.Right > work.Right) f.Left = Math.Max(work.Left, work.Right - f.Width);
         }
     }
 
