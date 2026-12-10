@@ -14437,6 +14437,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            crate::fgadvice::look(fps, draws, crate::pipeline::making());
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }

@@ -386,6 +386,8 @@
         "menu.when.reset": "立即生效(重置)",
         "menu.when.start": "下次啟動",
         "overlay.compiling_pipelines": "正在編譯管線",
+        "overlay.fg_low_base": "影格生成 {0}x，實際約 {1} FPS：移動時可能出現拖影",
+        "overlay.fg_low_base_hint": "畫面更乾淨：改用 2x 或更輕的 DLSS 模式（F10）",
         "overlay.first_run": "首次啟動：正在為你的顯示卡準備著色器",
         "overlay.first_run_eta": "大約還剩 {0} 分鐘",
         "overlay.first_run_eta_unknown": "正在估算剩餘時間...",
