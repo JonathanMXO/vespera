@@ -1691,7 +1691,11 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-        let mut batch_at = Instant::now();
+        // (when, made) every RATE_STEP of the last RATE_WINDOW: the time left
+        // follows the recent rate, not the batch's first seconds (some 900
+        // made in the first minute of a first run, then a few hundred a
+        // minute).
+        let mut rate_samples: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::new();
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
@@ -1767,7 +1771,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-                    batch_at = Instant::now();
+                    rate_samples.clear();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1776,12 +1780,24 @@ fn progress() {
             } else {
                 empty_since = None;
             }
+            if rate_samples.back().is_none_or(|(at, _)| at.elapsed() >= RATE_STEP) {
+                rate_samples.push_back((Instant::now(), made));
+                while rate_samples.len() > 1 && rate_samples[1].0.elapsed() >= RATE_WINDOW {
+                    rate_samples.pop_front();
+                }
+            }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                // Made anew while the title is held: the first run (or a new
-                // driver), said as such, with the time left.
-                let first_run = (hold && !loading_cache).then(|| minutes_left(made, waiting, batch_at.elapsed()));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, first_run));
+                // Made anew while the title waits (held at its menu, or on
+                // the loading screen of its render phases, a first run's
+                // second batch): the first run (or a new driver), said as
+                // such, with the time left.
+                let title_waits = hold || AT_PHASES.load(Ordering::Relaxed);
+                let first_run = (title_waits && !loading_cache).then(|| {
+                    let (at, from) = rate_samples.front().copied().unwrap_or((Instant::now(), made));
+                    minutes_left(made.saturating_sub(from), waiting, at.elapsed())
+                });
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, first_run, hold));
             }
         }
     });
@@ -1812,6 +1828,11 @@ fn ready_text(made: u64, at: std::time::SystemTime) -> String {
     format!("every pipeline of the menu made: {made} in this run; unix time {secs}\r\n")
 }
 
+/// How often the progress keeps a (when, made) sample for the rate.
+const RATE_STEP: Duration = Duration::from_secs(10);
+/// How far back the rate of the time left looks.
+const RATE_WINDOW: Duration = Duration::from_secs(300);
+
 /// The minutes left of a batch of which `made` were made in `elapsed` and
 /// `waiting` wait, at the rate so far; `None` until the rate means something
 /// (half a minute and 20 made).
@@ -1829,8 +1850,17 @@ fn minutes_left(made: u64, waiting: u64, elapsed: Duration) -> Option<u64> {
 /// With `first_run` (pipelines made anew while the title is held at its
 /// menu, which takes long on a first run: the title answers only after),
 /// three lines under the bar say so: that it happens once, not to close the
-/// game, and the minutes left (`None`: not known yet).
-fn progress_panel(made: u64, of: u64, loading_cache: bool, first_run: Option<Option<u64>>) -> crate::overlay::Panel {
+/// game, and the minutes left (`None`: not known yet). `held` (the title at
+/// its menu, [`holding_input`]) adds a fourth: to press none of the keys the
+/// menu shows, since the start is pressed for the player when the hold ends
+/// (`LARP_AUTO_START`).
+fn progress_panel(
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    first_run: Option<Option<u64>>,
+    held: bool,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
@@ -1860,6 +1890,9 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool, first_run: Option<Opt
         panel.rows.push(line(larp_core::i18n::text("overlay.first_run").to_owned(), Tone::Now));
         panel.rows.push(line(larp_core::i18n::text("overlay.first_run_once").to_owned(), Tone::Text));
         panel.rows.push(line(left, Tone::Value));
+        if held {
+            panel.rows.push(line(larp_core::i18n::text("overlay.first_run_keys").to_owned(), Tone::Later));
+        }
     }
     panel.fit(COLUMNS)
 }
@@ -2104,17 +2137,26 @@ fn total_ram_gib() -> Option<u64> {
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
+///
+/// Never fewer than [`LEAST_WORKERS`] where the PC has the processors for
+/// them: four made the package's first run on a 16 GB laptop (12 threads)
+/// slow at its menu, and its second batch (22,717 pipelines on the loading
+/// screen) took 31 min 45 s with four.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    cpu_target.min(memory_cap(ram_gib)).max(LEAST_WORKERS.min(logical)).max(2)
 }
+
+/// The fewest workers that compile at once, on a PC with as many logical
+/// processors: what the Vespera runs asked for before the launcher
+/// (`LARP_PRELOAD_THREADS=6`, Tests #3 to #14 on a 16 GB laptop).
+const LEAST_WORKERS: usize = 6;
 
 /// The most workers a PC's memory lets compile at once.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 24 => LEAST_WORKERS,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
         Some(_) => 24,
@@ -2124,31 +2166,26 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`hold_memory_cap`]). The title draws its menu and nothing
+/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-/// [`memory_cap`] while the title is held at its menu: six on a PC of
-/// 13 to 16 GiB, where the title in play keeps four. At the menu the title
-/// held 4.4 GB of the PC's memory (a 16 GB laptop, the first run of the
-/// portable package), and six compiles at once were what the Vespera runs
-/// before the launcher asked for (`LARP_PRELOAD_THREADS=6`, Tests #3 to
-/// #14 on that laptop). With four that first run made some 220 pipelines a
-/// minute of the menu's 60,627, the title held at its menu for hours.
-fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(gb) if (13..=16).contains(&gb) => 6,
-        _ => memory_cap(ram_gib),
-    }
+/// Whether worker `index` rests: one of those only the title's waits have
+/// ([`hold_workers_for`]), while the title does not wait for pipelines. It
+/// waits at its menu's hold ([`holding_input`]) and on the loading screen
+/// of its render phases ([`AT_PHASES`]: a first run's second batch, some
+/// 22,900 pipelines made after the start is pressed, which four workers
+/// made in the package's first run while the title showed its loading
+/// screen). In play it rests and makes nothing, and works again at the
+/// title's next wait.
+fn rests(index: usize, steady: usize, title_waits: bool) -> bool {
+    index >= steady && !title_waits
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
-}
+/// How often a resting worker ([`rests`]) looks whether the title waits.
+const REST_POLL: Duration = Duration::from_millis(100);
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
@@ -2188,10 +2225,19 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut resting = false;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
+                        if rests(i, steady, holding_input() || AT_PHASES.load(Ordering::Relaxed)) {
+                            if !resting {
+                                resting = true;
+                                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            std::thread::sleep(REST_POLL);
+                            continue;
+                        }
+                        if resting {
+                            resting = false;
+                            WORKERS.fetch_add(1, Ordering::Relaxed);
                         }
                         let asked = Instant::now();
                         let p = next(i);
@@ -2779,7 +2825,10 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(31)), 9);
         assert_eq!(default_workers_for(12, Some(32)), 9);
         assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
+        // Six at least, on a 16 GB laptop as on a smaller PC.
+        assert_eq!(default_workers_for(12, Some(15)), 6);
+        assert_eq!(default_workers_for(12, Some(7)), 6);
+        assert_eq!(default_workers_for(6, Some(15)), 6);
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
@@ -2789,7 +2838,7 @@ mod tests {
         assert_eq!(default_workers_for(64, Some(255)), 24);
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(4, Some(127)), 4, "six, but no more than the processors");
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -2869,31 +2918,33 @@ mod tests {
         let texts = |p: &crate::overlay::Panel| -> Vec<String> {
             p.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.to_string())).collect()
         };
-        let plain = progress_panel(10, 100, false, None);
+        let plain = progress_panel(10, 100, false, None, false);
         assert_eq!(plain.rows.len(), 2, "the count and the bar");
-        let loading = progress_panel(10, 100, true, None);
+        let loading = progress_panel(10, 100, true, None, true);
         assert_eq!(loading.rows.len(), 2);
-        let first = progress_panel(892, 60_627, false, Some(Some(235)));
+        // On the loading screen (the second batch): three lines.
+        let first = progress_panel(892, 22_717, false, Some(Some(235)), false);
         assert_eq!(first.rows.len(), 5);
         let said = texts(&first);
         assert!(said.iter().any(|t| t.contains("235")), "{said:?}");
-        let unknown = progress_panel(1, 60_627, false, Some(None));
-        assert_eq!(unknown.rows.len(), 5);
+        // At the menu: a fourth, to press no key.
+        let held = progress_panel(1, 60_627, false, Some(None), true);
+        assert_eq!(held.rows.len(), 6);
+        let unknown = held;
         assert!(!texts(&unknown).iter().any(|t| t.contains("{0}")));
         // Widened for its lines, as for a longer title.
         assert!(first.columns >= plain.columns);
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+    fn the_title_s_waits_have_a_worker_for_each_processor_within_the_memory_and_the_extra_rest_in_play() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        // A 16 GB laptop (12 threads): six at its menu, four in play.
+        // A 16 GB laptop (12 threads): six at its menu and in play.
         assert_eq!(hold_workers_for(12, Some(15)), 6);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(16)), 6);
         assert_eq!(hold_workers_for(4, Some(15)), 4, "never more than the processors");
-        assert_eq!(hold_workers_for(12, Some(12)), 4, "a smaller PC keeps four");
-        assert_eq!(hold_workers_for(12, Some(7)), 4);
+        assert_eq!(hold_workers_for(12, Some(12)), 6);
+        assert_eq!(hold_workers_for(12, Some(7)), 6);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
@@ -2902,11 +2953,13 @@ mod tests {
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..9 always work; 9..12 while the title waits (its menu's
+        // hold, the loading screen of its render phases), and rest in play.
+        assert!(!rests(8, 9, false));
+        assert!(!rests(9, 9, true));
+        assert!(rests(9, 9, false));
+        assert!(rests(11, 9, false));
+        assert!(!rests(11, 9, true), "back at the title's next wait");
     }
 
     #[test]
