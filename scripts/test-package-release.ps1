@@ -38,9 +38,22 @@ if ($VerifyArchive) {
     $name = 'Vespera-windows-x64.zip'
     $path = Join-Path $dir $name
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
-    if ([IO.File]::ReadAllText((Join-Path $dir 'SHA256SUMS.txt')).TrimEnd() -cne "$hash  $name") {
+    $sums = @([IO.File]::ReadAllLines((Join-Path $dir 'SHA256SUMS.txt')) | Where-Object { $_ })
+    if ($sums[0] -cne "$hash  $name") {
         throw 'Archive checksum mismatch.'
     }
+    $zip = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        # The executables inside, each with its own line after the ZIP's.
+        foreach ($inside in 'bin/vespera.exe', 'vespera-launcher.exe') {
+            $stream = $zip.GetEntry($inside).Open()
+            try {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                $got = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') })
+            } finally { $stream.Dispose() }
+            if ($sums -cnotcontains "$got  $inside") { throw "No checksum line for $inside ($got)." }
+        }
+    } finally { $zip.Dispose() }
     $zip = [IO.Compression.ZipFile]::OpenRead($path)
     try {
         if (Compare-Object $allowed @($zip.Entries | ForEach-Object FullName) -CaseSensitive) {
