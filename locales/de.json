@@ -387,6 +387,8 @@
         "menu.when.reset": "sofort(Reset)",
         "menu.when.start": "nächster Start",
         "overlay.compiling_pipelines": "Kompiliere Pipelines",
+        "overlay.fg_low_base": "Bildgenerierung {0}x bei ~{1} echten FPS: Bewegung kann schlieren",
+        "overlay.fg_low_base_hint": "Saubereres Bild: 2x oder ein leichterer DLSS-Modus (F10)",
         "overlay.first_run": "Erster Start: Die Shader für deine Grafikkarte werden vorbereitet",
         "overlay.first_run_eta": "Noch etwa {0} Min.",
         "overlay.first_run_eta_unknown": "Verbleibende Zeit wird geschätzt...",

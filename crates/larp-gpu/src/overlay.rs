@@ -288,7 +288,11 @@ impl ScreenshotNotice {
     const TTL_MS: u64 = 1200;
 
     fn restart(&mut self, now: std::time::Instant) {
-        self.until = Some(now + std::time::Duration::from_millis(Self::TTL_MS));
+        self.restart_for(now, Self::TTL_MS);
+    }
+
+    fn restart_for(&mut self, now: std::time::Instant, ms: u64) {
+        self.until = Some(now + std::time::Duration::from_millis(ms));
     }
 
     fn active(&self, now: std::time::Instant) -> bool {
@@ -310,6 +314,25 @@ pub(crate) fn screenshot_saved(filename: &str) {
     let mut notice = SCREENSHOT_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
     notice.restart(std::time::Instant::now());
     put(Place::Screenshot, panel);
+}
+
+/// A word for the player in the screenshot notice's place (top right) for
+/// `ms`, then gone; like that notice, never in a screenshot. The first line
+/// stands out, the others are dim. A later notice or screenshot takes its
+/// place.
+pub(crate) fn notice(lines: &[String], ms: u64) {
+    let columns = lines.iter().map(|l| larp_core::i18n::display_width(l) as u16).max().unwrap_or(0);
+    let rows = lines
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: text.clone(), tone: if i == 0 { Tone::Value } else { Tone::Dim } }],
+        })
+        .collect();
+    let mut notice = SCREENSHOT_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    notice.restart_for(std::time::Instant::now(), ms);
+    put(Place::Screenshot, Panel { columns, rows });
 }
 
 fn visible_on(place: Place, screenshot_frame: bool) -> bool {

@@ -383,6 +383,8 @@
         "menu.when.reset": "teraz, z resetem",
         "menu.when.start": "nast. start",
         "overlay.compiling_pipelines": "Kompilacja shaderów",
+        "overlay.fg_low_base": "Generowanie {0}x przy ~{1} prawdziwych FPS: możliwe smugi w ruchu",
+        "overlay.fg_low_base_hint": "Czystszy obraz: 2x lub lżejszy tryb DLSS (F10)",
         "overlay.first_run": "Pierwsze uruchomienie: przygotowywanie shaderów dla Twojej karty graficznej",
         "overlay.first_run_eta": "Pozostało około {0} min",
         "overlay.first_run_eta_unknown": "Szacowanie pozostałego czasu...",

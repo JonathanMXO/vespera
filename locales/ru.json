@@ -386,6 +386,8 @@
         "menu.when.reset": "сразу, сброс",
         "menu.when.start": "перезапуск",
         "overlay.compiling_pipelines": "Компиляция шейдеров",
+        "overlay.fg_low_base": "Генерация {0}x при ~{1} реальных FPS: в движении возможны шлейфы",
+        "overlay.fg_low_base_hint": "Чище картинка: 2x или более лёгкий режим DLSS (F10)",
         "overlay.first_run": "Первый запуск: подготовка шейдеров для вашей видеокарты",
         "overlay.first_run_eta": "Осталось около {0} мин",
         "overlay.first_run_eta_unknown": "Оценка оставшегося времени...",

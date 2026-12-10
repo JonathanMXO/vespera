@@ -384,6 +384,8 @@
         "menu.when.reset": "subito, ripristina",
         "menu.when.start": "prossimo avvio",
         "overlay.compiling_pipelines": "Compilazione delle pipeline",
+        "overlay.fg_low_base": "Generazione {0}x a ~{1} FPS reali: possibili scie in movimento",
+        "overlay.fg_low_base_hint": "Immagine più pulita: 2x o una modalità DLSS più leggera (F10)",
         "overlay.first_run": "Primo avvio: preparazione degli shader per la tua scheda grafica",
         "overlay.first_run_eta": "Circa {0} min rimanenti",
         "overlay.first_run_eta_unknown": "Stima del tempo rimanente...",
