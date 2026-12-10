@@ -186,7 +186,13 @@ try {
     } finally { $zip.Dispose() }
 
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText($sum, "$hash  $name`r`n", [Text.Encoding]::ASCII)
+    # The ZIP first, then the executables inside it (as the ZIP names them), so a player can check the
+    # programs themselves, also after extracting.
+    $lines = @("$hash  $name")
+    foreach ($inside in 'bin/vespera.exe', 'vespera-launcher.exe') {
+        $lines += "$((Get-FileHash -LiteralPath $files[$inside] -Algorithm SHA256).Hash.ToLowerInvariant())  $inside"
+    }
+    [IO.File]::WriteAllText($sum, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
     if ([IO.File]::Exists($zipPath)) { [IO.File]::Replace($archive, $zipPath, $backup) }
     else { [IO.File]::Move($archive, $zipPath) }
     try {

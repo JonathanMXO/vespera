@@ -48,6 +48,21 @@ The editable profile is `controls.ini` in the ZIP root. In the source tree it is
 
 When the launcher opens, it checks this project's GitHub releases for a newer Vespera (**Advanced → Check for updates** turns this off). **Check for update**, in the main window beside **Open screenshots**, checks at any time; when a newer version is out, it becomes **Update to …**. Nothing is installed until you accept it. The launcher installs a release only when its description carries the project's digital signature. The ZIP must also match the size and SHA-256 that the description gives. It is unpacked into `.update/` (no file may leave that folder), and the launcher closes and opens again on the new version. `launcher.ini`, `cache/`, `data/`, `logs/` and `screenshots/` are never touched; if you edited `controls.ini`, yours stays and the new one is saved beside it as `controls.ini.new`. Close the game first: the launcher refuses to update while it runs. What was replaced is listed in `logs/update.log`.
 
+## Verify your download
+
+Download Vespera only from this repository's [Releases](https://github.com/JonathanMXO/vespera/releases). Each release lists the SHA-256 of its ZIP and of the two programs inside it (`bin\vespera.exe`, `vespera-launcher.exe`), in its notes and in `SHA256SUMS.txt`. Before running it, compare them in PowerShell with `Get-FileHash <file>`; if any differs, do not run it and tell us where you got it.
+
+Vespera is open source: everything it does is in this repository. The programs are not digitally signed yet, so some antivirus engines and VirusTotal can show heuristic alerts. What those engines see, and why:
+- **Code written into executable memory:** to run the console game, as any emulator does (not obfuscation).
+- **Keyboard state:** for F9, F10, F12 and the keyboard controls.
+- **Reads of its own memory:** for safe copies (`ReadProcessMemory` of its own process).
+- **A debugger check:** only right before it closes on an error, so a developer can stop there.
+- **Firmware tables:** the advisor reads the RAM's speed to warn when XMP/EXPO is off.
+- **A copy of the launcher in the temporary folder:** run by the update to replace the files once the launcher closes.
+- **Network:** the launcher reads two small files from this repository's releases to check for updates (Advanced → Check for updates turns it off); the game's own connections are kept on your PC.
+
+There is no code for passwords, browsers, cookies or wallets.
+
 ## Requirements and memory
 
 **Space on an SSD.** The game ~224 GB, Vespera 0.2 GB, the pipeline cache in `cache/` about 6 GB, and the graphics driver's shader cache up to ~25 GB on the system drive. With a 20 GB page file, keep about **50 GB free on C:** besides the game's space. Measured on a Ryzen 5 7535HS with 16 GB of RAM and a 6 GB RTX 4050 Laptop: the system's committed memory reached 28.8 GB, so RAM plus page file should add up to at least 36 GB.

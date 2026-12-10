@@ -31,6 +31,21 @@ El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente es
 
 Al abrirse, el launcher busca en los releases de GitHub del proyecto una versión nueva de Vespera (**Avanzado → Buscar actualizaciones** lo desactiva). **Buscar actualización**, en la ventana principal junto a **Abrir capturas**, busca en cualquier momento; si hay una versión nueva, pasa a ser **Actualizar a …**. No se instala nada hasta que lo aceptas. El launcher solo instala un release si su descripción lleva la firma digital del proyecto. El ZIP también tiene que coincidir con el tamaño y el SHA-256 que indica la descripción. Se descomprime en `.update/` (ningún archivo puede salir de esa carpeta) y el launcher se cierra y se abre de nuevo con la versión nueva. Nunca se tocan `launcher.ini`, `cache/`, `data/`, `logs/` ni `screenshots/`; si editaste `controls.ini`, se conserva el tuyo y el nuevo se guarda al lado como `controls.ini.new`. Cierra antes el juego: el launcher no actualiza mientras se ejecuta. Lo que se reemplazó queda en `logs/update.log`.
 
+## Verifica tu descarga
+
+Descarga Vespera solo desde los [Releases](https://github.com/JonathanMXO/vespera/releases) de este repositorio. Cada release indica el SHA-256 de su ZIP y de los dos programas que trae (`bin\vespera.exe`, `vespera-launcher.exe`), en sus notas y en `SHA256SUMS.txt`. Antes de ejecutarlo, compáralos en PowerShell con `Get-FileHash <archivo>`; si alguno es distinto, no lo ejecutes y dinos de dónde lo descargaste.
+
+Vespera es código abierto: todo lo que hace está en este repositorio. Los programas aún no llevan firma digital, por eso algunos antivirus y VirusTotal pueden mostrar alertas heurísticas. Lo que esos motores ven, y por qué:
+- **Código escrito en memoria ejecutable:** para ejecutar el juego de consola, como cualquier emulador (no es ofuscación).
+- **Estado del teclado:** para F9, F10, F12 y los controles de teclado.
+- **Lectura de su propia memoria:** para copias seguras (`ReadProcessMemory` sobre su propio proceso).
+- **Comprobación de depurador:** solo justo antes de cerrarse por un error, para que un desarrollador pueda detenerse ahí.
+- **Tablas del firmware:** el asesor lee la velocidad de la RAM para avisarte si XMP/EXPO está desactivado.
+- **Una copia del launcher en la carpeta temporal:** la ejecuta la actualización para reemplazar los archivos cuando el launcher se cierra.
+- **Red:** el launcher lee dos archivos pequeños de los releases de este repositorio para buscar actualizaciones (Avanzado → Buscar actualizaciones lo desactiva); las conexiones del propio juego se quedan en tu PC.
+
+No hay código de contraseñas, navegadores, cookies ni carteras.
+
 ## Requisitos y memoria
 
 **Espacio en un SSD.** Juego ~224 GB, Vespera 0,2 GB, la caché de pipelines de `cache/` unos 6 GB y la caché de shaders del controlador de la tarjeta hasta ~25 GB en la unidad del sistema. Con un archivo de paginación de 20 GB, deja unos **50 GB libres en C:** además del espacio del juego. Medido en un Ryzen 5 7535HS con 16 GB de RAM y una RTX 4050 Laptop de 6 GB: la memoria comprometida del sistema llegó a 28,8 GB, así que la RAM más la paginación deben sumar al menos 36 GB.
