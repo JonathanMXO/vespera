@@ -53,6 +53,18 @@
 //! easily. Pieces stay at most [`MOST`], a whole small heap: the buffers
 //! placed are the same, more heaps hold them. The PC's heaps keep 128 MiB.
 //!
+//! **The card's tiles apart.** The [`Tiles`] of the card's memory (the
+//! streamed geometry's chunks of 4 MiB, ray tracing's positions' and
+//! structures') live as long as what is mapped to them; the buffers a frame
+//! makes live a frame or two. In the same heaps a frame's buffer cut the
+//! hole a chunk let go, and the next chunk found no hole whole: Test #18 (a
+//! 6 GB card), entering the console minigame, went from 38 to 41 heaps of
+//! 32 MiB with 58 to 241 MB free in them and none empty, the use at 5,810
+//! to 5,922 MB of the card's 5,920. So the card's tiles are cut from heaps
+//! of their own ([`CARD_TILES`], [`slot`]), which keep a spare of their own
+//! by the same rules: a hole a chunk lets go is one the next chunk fits, and
+//! the frame's heaps empty when the frame's buffers go.
+//!
 //! Past the layer's target the spare of the card's memory goes back too
 //! once it has stayed empty [`SPARE_IDLE`] ([`trim_card_spare`], once a
 //! second): on a 6 GB card the use stays past the target, and a spare heap
@@ -173,23 +185,36 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// The pools: one a [`Kind`], at its number, and the card's tiles'
+/// ([`CARD_TILES`]).
+const SLOTS: usize = 5;
+/// The pool of the card's [`Tiles`] (module comment, "The card's tiles
+/// apart").
+const CARD_TILES: usize = 4;
+
+/// The pool a piece of `kind` is cut from, a [`Tiles`] (`tiles`) or a
+/// buffer's.
+fn slot(kind: Kind, tiles: bool) -> usize {
+    if tiles && kind == Kind::Card { CARD_TILES } else { kind as usize }
+}
+
+/// Whether the pool `slot` is of the card's memory.
+fn of_card(slot: usize) -> bool {
+    slot == Kind::Card as usize || slot == CARD_TILES
+}
+
+static POOLS: Mutex<[Pool; SLOTS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; SLOTS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; SLOTS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
-/// offset. Taken from the fullest heap with a free piece that long (module
+/// A piece of `len` bytes of a heap of `kind` in the pool `slot` ([`slot`]):
+/// the heap, its number and the offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
@@ -202,10 +227,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[slot];
         let fullest = pool
             .heaps
             .iter()
@@ -253,10 +278,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[slot];
         if !pool.refused {
             pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            tracing::warn!(
+                kind = kind as usize,
+                slot,
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            );
         }
         return None;
     };
@@ -274,7 +303,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
     let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let pool = &mut pools[slot];
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -294,13 +323,13 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+/// A piece of the pool `slot` ([`slot`]) free again: joined with the free
+/// pieces beside it. A heap it leaves empty is released unless it is its
+/// pool's spare (module comment, "Heaps go back").
+fn put_back(slot: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[slot];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -327,7 +356,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if of_card(slot) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -344,33 +373,41 @@ fn spare_goes_back(since: Option<std::time::Instant>, over: bool, now: std::time
     over && since.is_some_and(|t| now.saturating_duration_since(t) >= SPARE_IDLE)
 }
 
-/// Once a second: past the target (`over`), the card's empty heap of placed
-/// buffers kept as the spare goes back once it has stayed empty
-/// [`SPARE_IDLE`] (module comment, "Heaps go back"). True if one went.
+/// Once a second: past the target (`over`), the card's empty heaps of
+/// placed buffers and of its tiles kept as the spares go back once they
+/// have stayed empty [`SPARE_IDLE`] (module comment, "Heaps go back"). True
+/// if one went.
 pub(crate) fn trim_card_spare(over: bool) -> bool {
     let now = std::time::Instant::now();
-    let released = {
+    let released: Vec<Heap> = {
         let mut pools = pools();
-        let pool = &mut pools[Kind::Card as usize];
-        let at = pool
-            .heaps
-            .iter()
-            .position(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(h.empty_since, over, now)));
-        at.and_then(|i| pool.heaps[i].take())
+        [Kind::Card as usize, CARD_TILES]
+            .into_iter()
+            .filter_map(|slot| {
+                let pool = &mut pools[slot];
+                let at = pool
+                    .heaps
+                    .iter()
+                    .position(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(h.empty_since, over, now)));
+                at.and_then(|i| pool.heaps[i].take())
+            })
+            .collect()
     };
-    // Dropped outside the lock: the host's release of the heap.
-    let Some(h) = released else { return false };
-    crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
-    COUNT[3].fetch_add(1, Ordering::Relaxed);
-    drop(h);
-    true
+    // Dropped outside the lock: the host's release of the heaps.
+    let went = !released.is_empty();
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    went
 }
 
-/// The card's heaps of placed buffers: how many, how many empty, and their
-/// free bytes (for the account's line, `crate::hostmem`).
+/// The card's heaps of placed buffers and of its tiles: how many, how many
+/// empty, and their free bytes (for the account's line, `crate::hostmem`).
 pub(crate) fn card_heaps() -> [u64; 3] {
     let pools = pools();
-    let heaps = pools[Kind::Card as usize].heaps.iter().flatten();
+    let heaps = [Kind::Card as usize, CARD_TILES].into_iter().flat_map(|slot| pools[slot].heaps.iter().flatten());
     heaps.fold([0, 0, 0], |[n, empty, free], h| [n + 1, empty + u64::from(h.empty()), free + h.free_bytes])
 }
 
@@ -453,7 +490,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, kind as usize, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -522,6 +559,8 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    /// Its pool ([`slot`]).
+    slot: usize,
     pool: crate::hostmem::Pool,
 }
 
@@ -545,7 +584,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.slot, self.number, self.at, self.len);
     }
 }
 
@@ -556,9 +595,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let slot = slot(kind, true);
+    let (heap, number, at) = take(device, kind, slot, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, number, at, len, kind, slot, pool })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -576,7 +616,25 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAP, SMALL_CARD_HEAP, SPARE_IDLE, card_heap_for, spare_goes_back};
+    use super::{
+        CARD_TILES, HEAP, Kind, SLOTS, SMALL_CARD_HEAP, SPARE_IDLE, card_heap_for, of_card, slot, spare_goes_back,
+    };
+
+    #[test]
+    fn the_card_s_tiles_are_cut_from_heaps_apart_from_the_frame_s_buffers() {
+        assert_eq!(slot(Kind::Card, true), CARD_TILES);
+        assert_eq!(slot(Kind::Card, false), Kind::Card as usize);
+        assert_ne!(slot(Kind::Card, true), slot(Kind::Card, false));
+        // The PC's tiles (none are taken there now) stay with their kind.
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(slot(kind, true), kind as usize);
+            assert_eq!(slot(kind, false), kind as usize);
+            assert!(!of_card(kind as usize));
+        }
+        assert!(of_card(Kind::Card as usize) && of_card(CARD_TILES));
+        // Every slot is a pool, none two kinds'.
+        assert!(CARD_TILES < SLOTS && CARD_TILES > Kind::Shared as usize);
+    }
     use std::time::{Duration, Instant};
 
     #[test]
