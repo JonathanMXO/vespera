@@ -29,7 +29,7 @@ El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente es
 
 ## Actualizaciones
 
-Al abrirse, el launcher busca en los releases de GitHub del proyecto una versión nueva de Vespera (**Avanzado → Buscar actualizaciones** lo desactiva; **Buscar actualización** busca en ese momento). Si hay una, aparece el botón **Actualizar a …** junto a **Abrir capturas**. No se instala nada hasta que lo aceptas. El launcher solo instala un release si su descripción lleva la firma digital del proyecto. El ZIP también tiene que coincidir con el tamaño y el SHA-256 que indica la descripción. Se descomprime en `.update/` (ningún archivo puede salir de esa carpeta) y el launcher se cierra y se abre de nuevo con la versión nueva. Nunca se tocan `launcher.ini`, `cache/`, `data/`, `logs/` ni `screenshots/`; si editaste `controls.ini`, se conserva el tuyo y el nuevo se guarda al lado como `controls.ini.new`. Cierra antes el juego: el launcher no actualiza mientras se ejecuta. Lo que se reemplazó queda en `logs/update.log`.
+Al abrirse, el launcher busca en los releases de GitHub del proyecto una versión nueva de Vespera (**Avanzado → Buscar actualizaciones** lo desactiva). **Buscar actualización**, en la ventana principal junto a **Abrir capturas**, busca en cualquier momento; si hay una versión nueva, pasa a ser **Actualizar a …**. No se instala nada hasta que lo aceptas. El launcher solo instala un release si su descripción lleva la firma digital del proyecto. El ZIP también tiene que coincidir con el tamaño y el SHA-256 que indica la descripción. Se descomprime en `.update/` (ningún archivo puede salir de esa carpeta) y el launcher se cierra y se abre de nuevo con la versión nueva. Nunca se tocan `launcher.ini`, `cache/`, `data/`, `logs/` ni `screenshots/`; si editaste `controls.ini`, se conserva el tuyo y el nuevo se guarda al lado como `controls.ini.new`. Cierra antes el juego: el launcher no actualiza mientras se ejecuta. Lo que se reemplazó queda en `logs/update.log`.
 
 ## Requisitos y memoria
 
@@ -45,7 +45,7 @@ Windows 10/11 x64, una GPU DirectX 12 con 6 GB de VRAM o más y **16 GB de RAM**
 ## Comunidad y reporte de errores
 
 - **Errores:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). Ejecuta `bin\vespera.exe zip-logs` y adjunta el `logs\larp-logs-*.zip` que genera (se quita tu nombre de usuario de Windows), junto con tu GPU, driver, CPU, RAM y perfil (`series-s` / `series-x`).
-- **Novedades y ayuda:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx)
+- **Novedades y ayuda:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx) (también los botones **Fluxer** y **Telegram** sobre **Jugar** en el launcher)
 - Los enlaces de LarpCity de la sección histórica de abajo son del proyecto de origen; por favor, no envíes allí reportes de Vespera.
 
 <details>

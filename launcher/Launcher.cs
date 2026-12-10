@@ -811,7 +811,11 @@ namespace Larp
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
         readonly Label status;
-        readonly Button play, advanced, preset, update;
+        readonly Button play, advanced, preset, check, update;
+
+        // The project's channels, shown as buttons in the main window.
+        public const string FluxerUrl = "https://fluxer.gg/i4K1jnZd", TelegramUrl = "https://t.me/+Lcnu3ad0yzgwODMx";
+        static readonly Color FluxerBlue = Color.FromArgb(70, 65, 217), TelegramBlue = Color.FromArgb(42, 171, 238);
         readonly OptionsPanel main, picture;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
@@ -887,7 +891,15 @@ namespace Larp
             play.Font = Theme.Head;
             play.SetBounds(m + leftW + gap, pictureCard.Bottom - 56, helpW, 56);
             play.Click += delegate { Play(); };
-            help.Place(m + leftW + gap, top, helpW, play.Top - gap - top);
+            // The channels, above Play: news, help and reports.
+            Button fluxer = Theme.Brand("Fluxer", FluxerBlue, delegate(Graphics g, Rectangle r, Color ink) { Theme.BubbleMark(g, r, ink, FluxerBlue); });
+            Button telegram = Theme.Brand("Telegram", TelegramBlue, Theme.PlaneMark);
+            int half = (helpW - 8) / 2;
+            fluxer.SetBounds(m + leftW + gap, play.Top - gap - 34, half, 34);
+            telegram.SetBounds(fluxer.Right + 8, fluxer.Top, helpW - half - 8, 34);
+            Link(fluxer, help, FluxerUrl, L.T("Canal de Vespera en Fluxer: novedades, ayuda y reportes de la comunidad."));
+            Link(telegram, help, TelegramUrl, L.T("Canal de Vespera en Telegram: novedades y avisos de cada versión."));
+            help.Place(m + leftW + gap, top, helpW, fluxer.Top - gap - top);
             status = new Label();
             status.BackColor = Color.Transparent;
             status.Font = Theme.Small; status.ForeColor = Theme.AccentSoft; status.UseMnemonic = false;
@@ -895,15 +907,23 @@ namespace Larp
             logs.SetBounds(m + full - 150, pictureCard.Bottom + 8, 150, 30);
             captures.SetBounds(logs.Left - 138, logs.Top, 130, 30);
             status.SetBounds(m + 1, pictureCard.Bottom + 6, captures.Left - m - 12, 32);
-            // Beside the folders' buttons once a check finds a newer signed release (the status line says so).
+            // Beside the folders' buttons: a check for a newer signed release, which becomes "Update to ..." once
+            // one is found.
+            check = Theme.Button(L.T("Buscar actualización"), false);
+            check.SetBounds(captures.Left - 8 - 170, logs.Top, 170, 30);
+            check.Click += delegate { CheckUpdate(true); };
+            EventHandler sayCheck = delegate { help.Set(L.T("Buscar actualización"), L.T("Comprueba ahora si hay una versión nueva de Vespera.")); };
+            check.Enter += sayCheck;
+            check.MouseEnter += sayCheck;
             update = Theme.Button("", true);
-            update.SetBounds(captures.Left - 8 - 170, logs.Top, 170, 30);
+            update.Bounds = check.Bounds;
             update.Visible = false;
             update.Click += delegate { Install(); };
+            status.Width = check.Left - status.Left - 12;
             ToolTip whole = new ToolTip();
             whole.SetToolTip(captures, captureShortcut);
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
-            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, update, captures, logs });
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, fluxer, telegram, advanced, preset, check, update, captures, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;
@@ -932,19 +952,33 @@ namespace Larp
         void Fill() { main.Fill(); picture.Fill(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
-        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+
+        // A channel's button: opens its page in the browser; its line in the help card.
+        void Link(Button b, HelpPane help, string url, string about)
+        {
+            b.Click += delegate
+            {
+                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+                catch (Exception e) { status.Text = L.T("No se pudo abrir el enlace: ") + e.Message; }
+            };
+            EventHandler say = delegate { help.Set(b.Text, about); };
+            b.Enter += say;
+            b.MouseEnter += say;
+        }
 
         // ---- updates ----
 
         // The package's folder: the launcher's own (where VERSION is and where an update puts its files).
         static string PackageRoot() { return Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath)); }
 
-        // Looks for a newer signed release without holding the window; `said`: asked for (Advanced), so the
+        // Looks for a newer signed release without holding the window; `said`: asked for (its button), so the
         // status line also says when there is none or the check failed.
         public void CheckUpdate(bool said)
         {
             if (checking) return;
             checking = true;
+            if (said) status.Text = L.T("Buscando actualizaciones...");
             string installed = Updater.Installed(PackageRoot());
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -961,8 +995,8 @@ namespace Larp
                         {
                             release = found;
                             update.Text = L.F("Actualizar a {0}", found.Version);
+                            check.Visible = false;
                             update.Visible = true;
-                            status.Width = update.Left - status.Left - 12;
                             if (said || status.Text.Length == 0) status.Text = L.F("Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", found.Version);
                         }
                         else if (said)
@@ -1372,8 +1406,6 @@ namespace Larp
                 "Reserva 2048 MiB para shaders en el controlador NVIDIA. Windows pedirá permisos de administrador."));
             Controls.Add(Do(help, ref x, y, 118, "Perfil ligero", main.LowEnd,
                 "Ajuste rápido para equipos modestos: DLSS/FSR Rendimiento, texturas -1, 30 fps y sin generación de fotogramas."));
-            Controls.Add(Do(help, ref x, y, 160, "Buscar actualización", delegate { main.CheckUpdate(true); },
-                "Comprueba ahora si hay una versión nueva de Vespera."));
             Button close = Theme.Button(L.T("Cerrar"), true);
             close.SetBounds(m + leftW + gap + helpW - 110, y, 110, 32);
             close.Click += delegate { Close(); };

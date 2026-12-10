@@ -46,7 +46,7 @@ The editable profile is `controls.ini` in the ZIP root. In the source tree it is
 
 ## Updates
 
-When the launcher opens, it checks this project's GitHub releases for a newer Vespera (**Advanced → Check for updates** turns this off; **Check for update** checks now). A newer version shows an **Update to …** button beside **Open screenshots**. Nothing is installed until you accept it. The launcher installs a release only when its description carries the project's digital signature. The ZIP must also match the size and SHA-256 that the description gives. It is unpacked into `.update/` (no file may leave that folder), and the launcher closes and opens again on the new version. `launcher.ini`, `cache/`, `data/`, `logs/` and `screenshots/` are never touched; if you edited `controls.ini`, yours stays and the new one is saved beside it as `controls.ini.new`. Close the game first: the launcher refuses to update while it runs. What was replaced is listed in `logs/update.log`.
+When the launcher opens, it checks this project's GitHub releases for a newer Vespera (**Advanced → Check for updates** turns this off). **Check for update**, in the main window beside **Open screenshots**, checks at any time; when a newer version is out, it becomes **Update to …**. Nothing is installed until you accept it. The launcher installs a release only when its description carries the project's digital signature. The ZIP must also match the size and SHA-256 that the description gives. It is unpacked into `.update/` (no file may leave that folder), and the launcher closes and opens again on the new version. `launcher.ini`, `cache/`, `data/`, `logs/` and `screenshots/` are never touched; if you edited `controls.ini`, yours stays and the new one is saved beside it as `controls.ini.new`. Close the game first: the launcher refuses to update while it runs. What was replaced is listed in `logs/update.log`.
 
 ## Requirements and memory
 
@@ -62,7 +62,7 @@ Windows 10/11 x64, a DirectX 12 GPU with 6 GB VRAM or more, and **16 GB RAM**. T
 ## Community and bug reports
 
 - **Bugs:** [GitHub Issues](https://github.com/JonathanMXO/vespera/issues). Run `bin\vespera.exe zip-logs` and attach the `logs\larp-logs-*.zip` it writes (your Windows user name is stripped), with your GPU, driver, CPU, RAM and profile (`series-s` / `series-x`).
-- **News and help:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx)
+- **News and help:** [Fluxer](https://fluxer.gg/i4K1jnZd) · [Telegram](https://t.me/+Lcnu3ad0yzgwODMx) (also the **Fluxer** and **Telegram** buttons above **Play** in the launcher)
 - The LarpCity links in the historical section below belong to the upstream project; please do not send Vespera reports there.
 
 ## Building from source

@@ -504,6 +504,44 @@ namespace Larp
             return b;
         }
 
+        // A link to a community channel, in the channel's own colour with a plain mark drawn in code before
+        // its name (no logo files: the marks are generic shapes).
+        public static Button Brand(string text, Color colour, Action<Graphics, Rectangle, Color> mark)
+        {
+            FlatButton b = new FlatButton(ButtonKind.Primary);
+            b.Brand = colour;
+            b.Mark = mark;
+            b.Text = text;
+            b.Font = Strong;
+            b.Height = 34;
+            return b;
+        }
+
+        // A paper plane (Telegram's channels), in `r`.
+        public static void PlaneMark(Graphics g, Rectangle r, Color ink)
+        {
+            Func<float, float, PointF> at = delegate(float x, float y) { return new PointF(r.X + x * r.Width, r.Y + y * r.Height); };
+            using (SolidBrush b = new SolidBrush(ink))
+                g.FillPolygon(b, new PointF[] { at(0f, 0.46f), at(1f, 0.04f), at(0.80f, 0.96f), at(0.50f, 0.72f), at(0.36f, 0.92f), at(0.34f, 0.64f) });
+            using (Pen fold = new Pen(Color.FromArgb(150, 0, 0, 0), Math.Max(1f, r.Width / 12f)))
+                g.DrawLine(fold, at(0.34f, 0.64f), at(0.86f, 0.18f));
+        }
+
+        // A chat bubble with three dots (Fluxer's chat), in `r`.
+        public static void BubbleMark(Graphics g, Rectangle r, Color ink, Color fill)
+        {
+            Rectangle body = new Rectangle(r.X, r.Y + r.Height / 12, r.Width, r.Height * 3 / 4);
+            using (GraphicsPath p = Round(body, Math.Max(2, r.Width / 4)))
+            using (SolidBrush b = new SolidBrush(ink))
+            {
+                g.FillPath(b, p);
+                g.FillPolygon(b, new PointF[] { new PointF(r.X + r.Width * 0.22f, body.Bottom - 1), new PointF(r.X + r.Width * 0.18f, r.Bottom), new PointF(r.X + r.Width * 0.48f, body.Bottom - 1) });
+            }
+            float d = Math.Max(2f, r.Width / 7f), cy = body.Y + body.Height / 2f;
+            using (SolidBrush dot = new SolidBrush(fill))
+                for (int n = 0; n < 3; n++) g.FillEllipse(dot, r.X + r.Width * (0.27f + 0.23f * n) - d / 2, cy - d / 2, d, d);
+        }
+
         public static Label Label(string text, Font font, Color color)
         {
             Label l = new Label();
@@ -535,6 +573,8 @@ namespace Larp
         readonly ButtonKind kind;
         bool hover, down;
         public bool PlayMark;   // a play triangle before the text
+        public Color Brand = Color.Empty;   // a primary button in this colour instead of the accent (a channel's link)
+        public Action<Graphics, Rectangle, Color> Mark;   // drawn before the text, in the text's colour
 
         public FlatButton(ButtonKind kind)
         {
@@ -566,8 +606,9 @@ namespace Larp
             }
             else if (kind == ButtonKind.Primary)
             {
-                Color c1 = down ? Theme.Mix(Theme.Accent, Color.Black, 0.16) : hover ? Theme.Mix(Theme.Accent, Color.White, 0.14) : Theme.Accent;
-                Color c2 = down ? Theme.Mix(Theme.AccentPurple, Color.Black, 0.16) : hover ? Theme.Mix(Theme.AccentPurple, Color.White, 0.12) : Theme.AccentPurple;
+                Color from = Brand.IsEmpty ? Theme.Accent : Theme.Mix(Brand, Color.White, 0.10), to = Brand.IsEmpty ? Theme.AccentPurple : Theme.Mix(Brand, Color.Black, 0.22);
+                Color c1 = down ? Theme.Mix(from, Color.Black, 0.16) : hover ? Theme.Mix(from, Color.White, 0.14) : from;
+                Color c2 = down ? Theme.Mix(to, Color.Black, 0.16) : hover ? Theme.Mix(to, Color.White, 0.12) : to;
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (GraphicsPath p = Theme.Round(box, radius))
@@ -598,8 +639,15 @@ namespace Larp
                 Theme.FillRound(g, Rectangle.Inflate(box, -Theme.S(3), -Theme.S(3)), Theme.S(4), Color.Empty, kind == ButtonKind.Primary ? Theme.OnAccent : Theme.Accent);
             TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             Size text = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), flags);
-            int mark = PlayMark ? Theme.S(11) : 0, gap = PlayMark ? Theme.S(9) : 0;
+            int mark = PlayMark ? Theme.S(11) : Mark != null ? Theme.S(16) : 0, gap = PlayMark ? Theme.S(9) : Mark != null ? Theme.S(8) : 0;
             int left = Math.Max(Theme.S(6), (Width - mark - gap - text.Width) / 2);
+            if (Mark != null)
+            {
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Mark(g, new Rectangle(left, (Height - mark) / 2, mark, mark), ink);
+                g.SmoothingMode = was;
+            }
             if (PlayMark)
             {
                 int half = Theme.S(6), mid = Height / 2;

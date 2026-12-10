@@ -395,6 +395,12 @@ namespace Larp
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
+            // The channels' buttons open the links the READMEs give.
+            foreach (string readme in new string[] { "README.md", "README.es.md" })
+            {
+                string text = File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", readme));
+                Same(readme + " has the launcher's Fluxer and Telegram links", (text.Contains("(" + MainForm.FluxerUrl + ")") && text.Contains("(" + MainForm.TelegramUrl + ")")).ToString(), "True");
+            }
             // What Recommended sets is in the rows' lists.
             foreach (KeyValuePair<string, string> p in Recommended.For("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080))
                 Same("recommended " + p.Key + "=" + p.Value + " is a row's value", (Array.IndexOf(Array.Find(opts, o => o.Key == p.Key).Values, p.Value) >= 0).ToString(), "True");
