@@ -1691,6 +1691,7 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_at = Instant::now();
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
@@ -1749,6 +1750,7 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    mark_ready(made);
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -1765,6 +1767,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    batch_at = Instant::now();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1775,7 +1778,10 @@ fn progress() {
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                // Made anew while the title is held: the first run (or a new
+                // driver), said as such, with the time left.
+                let first_run = (hold && !loading_cache).then(|| minutes_left(made, waiting, batch_at.elapsed()));
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, first_run));
             }
         }
     });
@@ -1786,9 +1792,45 @@ fn progress() {
     }
 }
 
+/// The file written in the pipelines' cache folder once the title's menu
+/// pipelines are all made: the launcher plays the intro on a first run, a
+/// cache without it (`Settings.FirstRun`, `launcher/Launcher.cs`).
+const READY_FILE: &str = "pipelines-ready.txt";
+
+/// Writes [`READY_FILE`] (what was made, and when) once the hold ends.
+fn mark_ready(made: u64) {
+    let Some(dir) = super::blobs::dir() else { return };
+    let text = ready_text(made, std::time::SystemTime::now());
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(READY_FILE), text)) {
+        tracing::debug!(error = %e, "pipelines: the ready mark was not written");
+    }
+}
+
+/// [`READY_FILE`]'s text.
+fn ready_text(made: u64, at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("every pipeline of the menu made: {made} in this run; unix time {secs}\r\n")
+}
+
+/// The minutes left of a batch of which `made` were made in `elapsed` and
+/// `waiting` wait, at the rate so far; `None` until the rate means something
+/// (half a minute and 20 made).
+fn minutes_left(made: u64, waiting: u64, elapsed: Duration) -> Option<u64> {
+    let secs = elapsed.as_secs();
+    if secs < 30 || made < 20 {
+        return None;
+    }
+    // waiting / (made / secs) seconds, rounded up to whole minutes.
+    Some((waiting.saturating_mul(secs) / made).div_ceil(60).max(1))
+}
+
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// With `first_run` (pipelines made anew while the title is held at its
+/// menu, which takes long on a first run: the title answers only after),
+/// three lines under the bar say so: that it happens once, not to close the
+/// game, and the minutes left (`None`: not known yet).
+fn progress_panel(made: u64, of: u64, loading_cache: bool, first_run: Option<Option<u64>>) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
@@ -1796,7 +1838,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -1808,8 +1850,18 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
             },
             Row { band: Band::Meter { parts: vec![(filled, [255, 46, 147])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+    };
+    if let Some(left) = first_run {
+        let line = |text: String, tone: Tone| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] };
+        let left = match left {
+            Some(minutes) => larp_core::i18n::format("overlay.first_run_eta", &[&minutes]),
+            None => larp_core::i18n::text("overlay.first_run_eta_unknown").to_owned(),
+        };
+        panel.rows.push(line(larp_core::i18n::text("overlay.first_run").to_owned(), Tone::Now));
+        panel.rows.push(line(larp_core::i18n::text("overlay.first_run_once").to_owned(), Tone::Text));
+        panel.rows.push(line(left, Tone::Value));
     }
-    .fit(COLUMNS)
+    panel.fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -2072,10 +2124,24 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
+/// the memory lets ([`hold_memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.clamp(2, 24).min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// [`memory_cap`] while the title is held at its menu: six on a PC of
+/// 13 to 16 GiB, where the title in play keeps four. At the menu the title
+/// held 4.4 GB of the PC's memory (a 16 GB laptop, the first run of the
+/// portable package), and six compiles at once were what the Vespera runs
+/// before the launcher asked for (`LARP_PRELOAD_THREADS=6`, Tests #3 to
+/// #14 on that laptop). With four that first run made some 220 pipelines a
+/// minute of the menu's 60,627, the title held at its menu for hours.
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if (13..=16).contains(&gb) => 6,
+        _ => memory_cap(ram_gib),
+    }
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2776,9 +2842,58 @@ mod tests {
     }
 
     #[test]
+    fn the_ready_mark_is_the_file_the_launcher_reads() {
+        // launcher/Launcher.cs: Settings.PipelinesReady.
+        assert_eq!(READY_FILE, "pipelines-ready.txt");
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        assert_eq!(ready_text(60_627, at), "every pipeline of the menu made: 60627 in this run; unix time 1765000000\r\n");
+    }
+
+    #[test]
+    fn the_first_run_s_minutes_left_follow_the_rate_so_far() {
+        // Not known before half a minute and 20 made.
+        assert_eq!(minutes_left(0, 60_000, Duration::from_secs(600)), None);
+        assert_eq!(minutes_left(19, 60_000, Duration::from_secs(600)), None);
+        assert_eq!(minutes_left(500, 60_000, Duration::from_secs(29)), None);
+        // The package's first run: 892 made in 3.5 min, 59,735 waiting.
+        assert_eq!(minutes_left(892, 59_735, Duration::from_secs(210)), Some(235));
+        // Rounded up, never under a minute.
+        assert_eq!(minutes_left(600, 10, Duration::from_secs(60)), Some(1));
+        assert_eq!(minutes_left(60, 61, Duration::from_secs(60)), Some(2));
+        assert_eq!(minutes_left(60, 0, Duration::from_secs(60)), Some(1));
+        assert!(minutes_left(u64::MAX, u64::MAX, Duration::from_secs(u64::MAX)).is_some());
+    }
+
+    #[test]
+    fn the_first_run_says_so_under_the_bar_and_a_later_batch_does_not() {
+        let texts = |p: &crate::overlay::Panel| -> Vec<String> {
+            p.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.to_string())).collect()
+        };
+        let plain = progress_panel(10, 100, false, None);
+        assert_eq!(plain.rows.len(), 2, "the count and the bar");
+        let loading = progress_panel(10, 100, true, None);
+        assert_eq!(loading.rows.len(), 2);
+        let first = progress_panel(892, 60_627, false, Some(Some(235)));
+        assert_eq!(first.rows.len(), 5);
+        let said = texts(&first);
+        assert!(said.iter().any(|t| t.contains("235")), "{said:?}");
+        let unknown = progress_panel(1, 60_627, false, Some(None));
+        assert_eq!(unknown.rows.len(), 5);
+        assert!(!texts(&unknown).iter().any(|t| t.contains("{0}")));
+        // Widened for its lines, as for a longer title.
+        assert!(first.columns >= plain.columns);
+    }
+
+    #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
+        // A 16 GB laptop (12 threads): six at its menu, four in play.
+        assert_eq!(hold_workers_for(12, Some(15)), 6);
+        assert_eq!(default_workers_for(12, Some(15)), 4);
+        assert_eq!(hold_workers_for(12, Some(16)), 6);
+        assert_eq!(hold_workers_for(4, Some(15)), 4, "never more than the processors");
+        assert_eq!(hold_workers_for(12, Some(12)), 4, "a smaller PC keeps four");
+        assert_eq!(hold_workers_for(12, Some(7)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
