@@ -606,9 +606,108 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// The texture copies (uploads, levels a change keeps, moves) the drains
+/// record in a frame before the rest wait for the next submission, in the
+/// order queued. In Test #19 a close-up cutscene at the card's wall had the
+/// title let levels go and ask for them back every few frames: 1,800–2,240
+/// copies a frame and 72 textures made a frame, the card busy copying at
+/// 12 fps. A copy that waits leaves the handle showing its texture before
+/// it (the new one waits behind the handle's entry until a drain sends its
+/// ops, [`exchange`]), so what waits shows its new levels later, never a
+/// texture not filled.
+const COPIES_A_FRAME: u64 = 512;
+
+/// The frame of the last drain and the copies its drains took.
+static FRAME_COPIES: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+
+/// The texture copies `op` records.
+fn op_copies(op: &Op) -> u64 {
+    match op {
+        Op::Upload { copies, .. } => copies.len() as u64,
+        Op::Copy { subresources, .. } => subresources.len() as u64,
+        Op::Shows { .. } => 0,
+    }
+}
+
+/// How many of the ops (with `copies` each, in order) a drain takes, the
+/// frame's drains having taken `used` copies: up to `most`, or a quarter of
+/// those queued if more (a backlog shrinks at every frame), and always the
+/// first op of a frame's first drain however large (no drain waits for
+/// nothing). Ops of no copies go with those before them.
+fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
+    let most = most.max(copies.iter().sum::<u64>() / 4);
+    let mut spent = used;
+    for (i, &c) in copies.iter().enumerate() {
+        if c > 0 && spent + c > most && !(i == 0 && used == 0) {
+            return i;
+        }
+        spent += c;
+    }
+    copies.len()
+}
+
+/// What the submission about to start sends, in order: the ops queued, up
+/// to the frame's copies ([`COPIES_A_FRAME`]); the rest stay at the front of
+/// the queue for the next.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let frame = crate::frame::current();
+    let mut taken = FRAME_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    if taken.0 != frame {
+        *taken = (frame, 0);
+    }
+    let copies: Vec<u64> = queued.iter().map(op_copies).collect();
+    let n = ops_within(&copies, taken.1, COPIES_A_FRAME);
+    taken.1 += copies[..n].iter().sum::<u64>();
+    if n < copies.len() {
+        add(COPIES_WAITED, copies[n..].iter().sum());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                most = COPIES_A_FRAME,
+                "mip handles: past {COPIES_A_FRAME} texture copies in a frame the rest wait for the next submission \
+                 (said once; the copies that waited are counted)"
+            );
+        });
+    }
+    let later = queued.split_off(n);
+    std::mem::replace(&mut *queued, later)
+}
+
+#[cfg(test)]
+mod copies_a_frame_tests {
+    use super::ops_within;
+
+    #[test]
+    fn a_drain_takes_ops_up_to_the_frame_s_copies_in_order() {
+        // Under the most: all.
+        assert_eq!(ops_within(&[100, 0, 200, 50], 0, 512), 4);
+        // Past it: the ops before the one that would pass it, and the ops
+        // of no copies right before that one.
+        assert_eq!(ops_within(&[300, 0, 300, 0], 0, 512), 2);
+        // A later drain of the frame gets what is left of the most.
+        assert_eq!(ops_within(&[100, 100], 400, 512), 1);
+        assert_eq!(ops_within(&[200], 400, 512), 0);
+    }
+
+    #[test]
+    fn the_first_op_of_a_frame_goes_however_large() {
+        assert_eq!(ops_within(&[2000, 10], 0, 512), 1);
+        // But not past a frame's first drain.
+        assert_eq!(ops_within(&[600], 1, 512), 0);
+    }
+
+    #[test]
+    fn a_backlog_shrinks_by_a_quarter_at_least() {
+        // 4,000 queued: 1,000 a frame rather than 512.
+        let queued = [250u64; 16];
+        assert_eq!(ops_within(&queued, 0, 512), 4);
+        // Ops of no copies only: all.
+        assert_eq!(ops_within(&[0, 0, 0], 512, 512), 3);
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1681,6 +1780,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was kept at ([`in_grace`]).
+    kept_frame: u64,
     /// Where its memory lies while it is kept, with the giving back
     /// (`crate::texheap::release_on`): the heap that goes back with it.
     piece: Option<crate::texheap::Piece>,
@@ -1753,7 +1854,16 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, piece: None, hashes });
+        self.by_name.insert(name, Stored {
+            hosted: hosted.clone(),
+            key,
+            users: 1,
+            since: 0,
+            bytes: 0,
+            kept_frame: 0,
+            piece: None,
+            hashes,
+        });
         true
     }
 
@@ -1771,7 +1881,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
         s.piece = if crate::texheap::release_on() { s.hosted.made().and_then(crate::texheap::piece_of) } else { None };
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
@@ -1816,7 +1926,7 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         if !crate::texheap::release_on() {
-            while free < asked {
+            while free < asked && !self.graced(frame) {
                 let Some(bytes) = self.drop_oldest(frame) else { break };
                 free += bytes;
             }
@@ -1850,7 +1960,7 @@ impl Store {
             .collect();
         order.sort_unstable_by_key(|&(dense, since, _)| (dense, since));
         for (dense, since, name) in order {
-            if free >= asked {
+            if free >= asked || self.graced(frame) {
                 break;
             }
             if let Some(bytes) = self.drop_kept(since, name, frame, true) {
@@ -1914,11 +2024,18 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
+        while (self.limit == 0 || self.kept_bytes > self.limit) && !self.graced(frame) {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
         }
+    }
+
+    /// Whether what is kept is all within the grace ([`in_grace`]): the
+    /// least recently kept texture is recent enough, and all kept fit.
+    fn graced(&self, frame: u64) -> bool {
+        let oldest = self.kept.first_key_value().and_then(|(_, name)| self.by_name.get(name)).map(|s| s.kept_frame);
+        in_grace(oldest, frame, self.kept_bytes, kept_cap())
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1943,6 +2060,45 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// Frames a texture whose levels the title let go stays kept although the
+/// ceiling asks it gone (it is nothing at the card's wall): a level set the
+/// title asks back within them is found, not read, detiled and copied again.
+/// In Test #19, at the wall in a close-up cutscene, the title let levels go
+/// and asked for them back every few frames, and with nothing kept each came
+/// back as a new texture (`COPIES_A_FRAME`).
+const GRACE_FRAMES: u64 = 8;
+
+/// The most bytes the grace keeps: past them the ceiling holds as before.
+const GRACE_BYTES: u64 = 32 << 20;
+
+/// Whether textures kept, the least recently at frame `oldest`, `kept`
+/// bytes in all, stay at frame `frame` for the grace: kept no more than
+/// [`GRACE_FRAMES`] ago, all within [`GRACE_BYTES`], and no explicit
+/// ceiling of nothing (`LARP_KEPT_MIPS_MB=0` keeps nothing, as before).
+fn in_grace(oldest: Option<u64>, frame: u64, kept: u64, cap: Option<u64>) -> bool {
+    cap != Some(0) && kept <= GRACE_BYTES && oldest.is_some_and(|at| frame.saturating_sub(at) <= GRACE_FRAMES)
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::{GRACE_BYTES, GRACE_FRAMES, in_grace};
+
+    #[test]
+    fn levels_let_go_a_few_frames_ago_stay_kept_within_the_grace() {
+        assert!(in_grace(Some(100), 100, 1 << 20, None), "kept this frame");
+        assert!(in_grace(Some(100), 100 + GRACE_FRAMES, GRACE_BYTES, None), "at the grace's ends");
+        assert!(!in_grace(Some(100), 101 + GRACE_FRAMES, 1 << 20, None), "kept too long ago");
+        assert!(!in_grace(Some(100), 100, GRACE_BYTES + 1, None), "more than the grace keeps");
+        assert!(!in_grace(None, 100, 0, None), "nothing kept");
+    }
+
+    #[test]
+    fn an_explicit_ceiling_of_nothing_keeps_nothing() {
+        assert!(!in_grace(Some(100), 100, 1 << 20, Some(0)));
+        assert!(in_grace(Some(100), 100, 1 << 20, Some(160 << 20)));
     }
 }
 
@@ -3712,7 +3868,8 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const COPIES_WAITED: usize = 44;
+const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3744,8 +3901,9 @@ pub(crate) fn line(frames: f64) {
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; texture \
+                 copies left for a later submission {:.1} (past the frame's most); resource objects asked for at a \
+                 handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -3762,6 +3920,7 @@ pub(crate) fn line(frames: f64) {
                 c[VIEWS_DEVICE],
                 c[EXCHANGED],
                 c[SLOTS_REMADE],
+                c[COPIES_WAITED],
                 c[OBJECTS_ASKED],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
