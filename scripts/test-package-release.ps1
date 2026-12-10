@@ -13,6 +13,14 @@ $allowed = @('bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.
 foreach ($console in 'SeriesS', 'SeriesX') {
     $allowed += "3-Play-$console-KBM.bat", "4-Play-$console-Gamepad-Xbox.bat", "5-Play-$console-Gamepad-PS.bat"
 }
+# The replacement shaders (186cd43): one entry per source under shaders\replace,
+# a .hlsl as its compiled .dxil, a .views or .interface as it is.
+foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'shaders\replace') -File) {
+    switch ($source.Extension) {
+        '.hlsl' { $allowed += 'bin/shader-replace/' + [IO.Path]::ChangeExtension($source.Name, '.dxil') }
+        { $_ -in '.views', '.interface' } { $allowed += "bin/shader-replace/$($source.Name)" }
+    }
+}
 if (Compare-Object $allowed $entries -CaseSensitive) { throw 'Unexpected portable release manifest.' }
 'Dry run passed without either executable.'
 if ($VerifyArchive) {
