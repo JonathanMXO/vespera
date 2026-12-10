@@ -889,6 +889,55 @@ namespace Larp
         }
     }
 
+    // What a report in the channels carries besides the logs' ZIP (MainForm.PrepareReport).
+    static class Report
+    {
+        // The ZIP `zip-logs` wrote, from its last line ("Logs zipped (N KB, ...): <path>"; null: none).
+        public static string Zip(string output)
+        {
+            foreach (string line in (output ?? "").Split('\n'))
+            {
+                string l = line.Trim();
+                int at = l.IndexOf("): ", StringComparison.Ordinal);
+                if (l.StartsWith("Logs zipped", StringComparison.Ordinal) && at > 0) return l.Substring(at + 3);
+            }
+            return null;
+        }
+
+        // The PC's facts on one line, in English (read by whoever looks at the report, in any language): the version,
+        // the card and whether it has DXR 1.1, RAM, RAM plus page file, threads, NVIDIA's shader heap (`heapMB` as
+        // Machine.HeapMB tells it; -2: not an NVIDIA card) and Windows' build. Logs cut short lack most of them.
+        public static string Facts(string version, string card, double vram, double ram, double commit, int threads, int heapMB, string windows)
+        {
+            List<string> parts = new List<string>();
+            parts.Add("Vespera " + version);
+            parts.Add(card == null ? "GPU not detected" : string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0} ({1:0} GB){2}", card, vram, Machine.RayTracing(card) ? "" : ", no DXR 1.1"));
+            parts.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "RAM {0:0} GB", Math.Ceiling(ram)));
+            if (commit > 0) parts.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "RAM + page file {0:0} GB", commit));
+            parts.Add(threads + " threads");
+            if (heapMB != -2) parts.Add(heapMB < 0 ? "NVIDIA shader heap unknown" : "NVIDIA shader heap " + (heapMB == 0 ? 512 : heapMB) + " MiB");
+            if (!string.IsNullOrEmpty(windows)) parts.Add("Windows " + windows);
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        // Windows' version and build as the registry tells it ("24H2, build 26100"; null: not told). .NET 4's
+        // Environment.OSVersion stops at 6.2 without a manifest.
+        public static string WindowsBuild()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (k == null) return null;
+                    object shown = k.GetValue("DisplayVersion"), build = k.GetValue("CurrentBuild");
+                    if (build == null) return null;
+                    return (shown != null ? shown + ", " : "") + "build " + build;
+                }
+            }
+            catch (Exception) { return null; }
+        }
+    }
+
     // The game's executable, the file larp runs: game_scarlett_master.exe, in the game's folder beside its .rpf
     // archives (docs\launchers and docs\setup-and-quickstart.md name it too).
     static class GameExe
@@ -1036,7 +1085,15 @@ namespace Larp
             telegram.SetBounds(fluxer.Right + 8, fluxer.Top, helpW - half - 8, 34);
             Link(fluxer, help, FluxerUrl, L.T("Canal de Vespera en Fluxer: novedades, ayuda y reportes de la comunidad."));
             Link(telegram, help, TelegramUrl, L.T("Canal de Vespera en Telegram: novedades y avisos de cada versión."));
-            help.Place(m + leftW + gap, top, helpW, fluxer.Top - gap - top);
+            // Above them, what a report there needs: the logs' ZIP and the PC's facts.
+            Button report = Theme.Button(L.T("Preparar registros para reportar"), false);
+            report.SetBounds(fluxer.Left, fluxer.Top - 8 - 34, helpW, 34);
+            report.Click += delegate { PrepareReport(report); };
+            EventHandler sayReport = delegate { help.Set(L.T("Preparar registros para reportar"), L.T("Crea un ZIP con tus registros (sin tu nombre de usuario de Windows), lo muestra en su carpeta y copia los datos de tu equipo. Adjunta el ZIP en Telegram o Fluxer, pega los datos (Ctrl+V) y cuenta qué pasó.")); };
+            report.Enter += sayReport;
+            report.MouseEnter += sayReport;
+            Controls.Add(report);
+            help.Place(m + leftW + gap, top, helpW, report.Top - gap - top);
             status = new Label();
             status.BackColor = Color.Transparent;
             status.Font = Theme.Small; status.ForeColor = Theme.AccentSoft; status.UseMnemonic = false;
@@ -1103,6 +1160,50 @@ namespace Larp
             EventHandler say = delegate { help.Set(b.Text, about); };
             b.Enter += say;
             b.MouseEnter += say;
+        }
+
+        // `zip-logs`' ZIP (larp's and the launcher's logs, controls.ini and settings.ini, without the Windows user
+        // name), shown selected in its folder, and the PC's facts on the clipboard (Report.Facts): what a report in
+        // the channels needs, also from a player who never opened a console.
+        void PrepareReport(Button b)
+        {
+            string runtime = Settings.LarpExe();
+            if (runtime == null) { status.Text = L.T("No se encontró el ejecutable de Vespera."); return; }
+            b.Enabled = false;
+            status.Text = L.T("Preparando los registros…");
+            string version = Updater.Installed(PackageRoot());
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string zip = null, error = null, facts = null;
+                try
+                {
+                    ProcessStartInfo i = new ProcessStartInfo(runtime, "zip-logs") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, WorkingDirectory = Settings.Root(runtime) };
+                    using (Process p = Process.Start(i))
+                    {
+                        string output = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit();
+                        zip = Report.Zip(output);
+                        if (zip == null || !File.Exists(zip)) { error = "zip-logs " + p.ExitCode; zip = null; }
+                    }
+                    double vram;
+                    string card = Machine.Card(out vram);
+                    facts = Report.Facts(version, card, vram, Machine.RamGB(), Machine.CommitLimitGB(), Environment.ProcessorCount,
+                        Machine.Nvidia(card) ? Machine.HeapMB(runtime) : -2, Report.WindowsBuild());
+                }
+                catch (Exception e) { error = e.Message; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        b.Enabled = true;
+                        if (zip == null) { status.Text = L.T("No se pudieron preparar los registros: ") + error; return; }
+                        try { Clipboard.SetText(facts); } catch (Exception) { }
+                        try { Process.Start("explorer.exe", "/select,\"" + zip + "\""); } catch (Exception) { }
+                        status.Text = L.T("Registros listos y datos de tu equipo copiados: adjunta el ZIP en Telegram o Fluxer, pega los datos (Ctrl+V) y cuenta qué pasó.");
+                    });
+                }
+                catch (InvalidOperationException) { }   // the window closed first
+            });
         }
 
         // ---- updates ----
