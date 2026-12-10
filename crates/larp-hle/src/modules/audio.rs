@@ -698,6 +698,9 @@ struct Slot {
     /// Lock-free state (`SLOT_INACTIVE` / `SLOT_ACTIVE` / `SLOT_DRAINED`) so
     /// `pump` and `voice_log` skip idle slots without locking `voice`.
     state: AtomicU8,
+    /// When the mixer last read its ring empty ([`now_us`], 0: not empty
+    /// since), until the decoder's next block: how long it stayed dry.
+    emptied_at: AtomicU64,
 }
 
 struct Xma {
@@ -935,6 +938,7 @@ impl Xma {
             && slot.voice.try_lock().is_ok_and(|v| v.as_ref().is_some_and(|v| !v.ended))
         {
             count(RINGS_EMPTIED, 1);
+            slot.emptied_at.store(now_us().max(1), Ordering::Release);
         }
         drop(taken);
         wake_decoder();
@@ -976,6 +980,15 @@ impl Xma {
                 };
                 active += u32::from(first);
                 let more = step(context, voice, &slot.ring);
+                let emptied = slot.emptied_at.load(Ordering::Acquire);
+                if emptied != 0 && (more || voice.ended) {
+                    slot.emptied_at.store(0, Ordering::Release);
+                    // Only a block decoded after the mixer read the ring
+                    // dry ends a gap; a voice at its end has none.
+                    if more {
+                        dry_gap(now_us().saturating_sub(emptied));
+                    }
+                }
                 let next_state = if voice.ended && voice.pcm.is_empty() {
                     SLOT_DRAINED
                 } else {
@@ -1270,6 +1283,16 @@ fn wake_decoder() {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
+                #[cfg(windows)]
+                if pro_audio(priority) {
+                    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+                    let task: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+                    let mut index = 0u32;
+                    // SAFETY: a NUL-terminated task name and an out index;
+                    // the registration lasts as long as this thread.
+                    let joined = !unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) }.is_null();
+                    tracing::info!(joined, "XMA decoder: the multimedia scheduler's \"Pro Audio\" task (MMCSS)");
+                }
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
@@ -1309,6 +1332,17 @@ fn wake_decoder() {
     }
 }
 
+/// Whether the decoder thread joins the multimedia scheduler's "Pro Audio"
+/// task (MMCSS) at `priority`: at the default (highest), not when a user
+/// asked for less. Test #17 still had wakes of up to 13.6 ms at highest, a
+/// normal thread's top: the GPU's threads and the driver's took every core.
+/// The scheduler runs an audio thread above all normal threads, up to its
+/// share of the CPU; the decoder sleeps once the rings are full, so it never
+/// takes that share.
+fn pro_audio(priority: i32) -> bool {
+    priority == 2
+}
+
 /// The decoder thread's priority from `LARP_XMA_PRIORITY` ([`wake_decoder`]):
 /// -2 to 2, highest (2) when not given or not a number.
 fn decoder_priority(value: Option<&str>) -> i32 {
@@ -1320,7 +1354,7 @@ fn decoder_priority(value: Option<&str>) -> i32 {
 static WOKEN_AT_US: AtomicU64 = AtomicU64::new(0);
 
 /// The audio line's figures since the last line ([`audio_line`]).
-static FIGURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static FIGURES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Wakes of the sleeping decoder, the latest of them, those of
 /// [`WAKE_LATE_US`] or more, its longest pass, and the rings of voices not
 /// at their end the mixer emptied (read up to the decoder's write block).
@@ -1329,10 +1363,24 @@ const WAKE_MOST_US: usize = 1;
 const WAKES_LATE: usize = 2;
 const PASS_MOST_US: usize = 3;
 const RINGS_EMPTIED: usize = 4;
+/// Of those rings, the ones left dry [`DRY_LONG_US`] or more before the
+/// decoder's next block, and the longest dry time: a gap the mixer heard.
+const RINGS_DRY: usize = 5;
+const DRY_MOST_US: usize = 6;
+/// A ring dry this long missed a mix of 256 frames at 48 kHz (5.3 ms).
+const DRY_LONG_US: u64 = 5_000;
 /// A wake this late is more than an output block at 48 kHz (2.7 ms).
 const WAKE_LATE_US: u64 = 4_000;
 /// How often the audio line is written.
 const LINE_EVERY_US: u64 = 30_000_000;
+
+/// A ring dry for `us` until the decoder's next block.
+fn dry_gap(us: u64) {
+    most(DRY_MOST_US, us);
+    if us >= DRY_LONG_US {
+        count(RINGS_DRY, 1);
+    }
+}
 
 fn count(what: usize, n: u64) {
     FIGURES[what].fetch_add(n, Ordering::Relaxed);
@@ -1358,11 +1406,12 @@ fn audio_line() {
     if now < last + LINE_EVERY_US || WRITTEN.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let f: [u64; 5] = std::array::from_fn(|i| FIGURES[i].swap(0, Ordering::Relaxed));
+    let f: [u64; 7] = std::array::from_fn(|i| FIGURES[i].swap(0, Ordering::Relaxed));
     let [commands, processed, process_us, process_most, wait_most, waits_long] = super::apu::figures();
     tracing::info!(
         "audio: XMA decoder woken {} times, the latest {:.1} ms, {} of them {} ms or later; its longest pass {:.1} ms; \
-         {} rings of playing voices emptied by the mixer; the audio decoder's commands {} ({} of them decoding or \
+         {} rings of playing voices read empty by the mixer, {} of them dry {} ms or more until the next block, the \
+         longest {:.1} ms; the audio decoder's commands {} ({} of them decoding or \
          converting, {:.1} ms in all, the longest {:.2} ms), the longest wait for a connection {:.2} ms, {} waits of 1 \
          ms or more",
         f[WAKES],
@@ -1371,6 +1420,9 @@ fn audio_line() {
         WAKE_LATE_US / 1000,
         f[PASS_MOST_US] as f64 / 1e3,
         f[RINGS_EMPTIED],
+        f[RINGS_DRY],
+        DRY_LONG_US / 1000,
+        f[DRY_MOST_US] as f64 / 1e3,
         commands,
         processed,
         process_us as f64 / 1e3,
@@ -1687,6 +1739,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_xma_decoder_joins_pro_audio_at_its_default_priority_only() {
+        assert!(pro_audio(decoder_priority(None)));
+        // LARP_XMA_PRIORITY=1: as before Test #17, for an A/B.
+        assert!(!pro_audio(decoder_priority(Some("1"))));
+        assert!(!pro_audio(decoder_priority(Some("0"))));
+    }
+
+    #[test]
+    fn a_ring_dry_past_a_mix_is_counted_and_the_longest_kept() {
+        FIGURES[RINGS_DRY].store(0, Ordering::Relaxed);
+        FIGURES[DRY_MOST_US].store(0, Ordering::Relaxed);
+        dry_gap(1_200);
+        dry_gap(DRY_LONG_US);
+        dry_gap(13_600);
+        assert_eq!(FIGURES[RINGS_DRY].load(Ordering::Relaxed), 2);
+        assert_eq!(FIGURES[DRY_MOST_US].load(Ordering::Relaxed), 13_600);
+    }
+
+    #[test]
     fn the_xma_decoder_runs_one_step_above_the_gpu_helpers_by_default() {
         // Not given (or not a number): highest, above LARP_HELPER_PRIORITY=1.
         assert_eq!(decoder_priority(None), 2);
@@ -1868,6 +1939,7 @@ mod tests {
                 voice: Mutex::new(Some(voice)),
                 ring: Mutex::new(Taken::default()),
                 state: AtomicU8::new(SLOT_ACTIVE),
+                emptied_at: AtomicU64::new(0),
             }],
         });
         let context = state.context(0).unwrap();
@@ -2021,6 +2093,7 @@ mod tests {
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
                 state: AtomicU8::new(SLOT_ACTIVE),
+                emptied_at: AtomicU64::new(0),
             }).collect(),
         });
         let mut outputs = Vec::new();
