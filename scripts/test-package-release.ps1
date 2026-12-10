@@ -10,6 +10,15 @@ $entries = @($plan | Where-Object { $_ -notlike 'Dry run:*' })
 $allowed = @('bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
     'LICENSE', 'controls.ini', 'notices/D3D12MA-LICENSE.txt', 'notices/D3D12MA-NOTICES.txt',
     'notices/NIS-LICENSE.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
+# The libraries the package carries, so that no one has to find them elsewhere, and their licenses.
+$allowed += 'bin/D3D12/D3D12Core.dll', 'bin/dlss/nvngx_dlss.dll', 'bin/dlss/nvngx_dlssg.dll',
+    'bin/streamline/nvngx_dlssg.dll', 'bin/streamline/sl.common.dll', 'bin/streamline/sl.dlss_g.dll',
+    'bin/streamline/sl.interposer.dll', 'bin/streamline/sl.pcl.dll', 'bin/streamline/sl.reflex.dll',
+    'bin/fsr/amd_fidelityfx_framegeneration_dx12.dll', 'bin/fsr/amd_fidelityfx_loader_dx12.dll',
+    'bin/fsr/amd_fidelityfx_upscaler_dx12.dll', 'bin/SDL3.dll', 'bin/msvcp140.dll', 'bin/vcruntime140.dll',
+    'bin/vcruntime140_1.dll', 'notices/AMD-FidelityFX-LICENSE.md', 'notices/Microsoft-D3D12-Agility-SDK-LICENSE.txt',
+    'notices/NVIDIA-DLSS-LICENSE.txt', 'notices/NVIDIA-Reflex-LICENSE.txt', 'notices/NVIDIA-Streamline-LICENSE.txt',
+    'notices/SDL3-LICENSE.txt'
 foreach ($console in 'SeriesS', 'SeriesX') {
     $allowed += "3-Play-$console-KBM.bat", "4-Play-$console-Gamepad-Xbox.bat", "5-Play-$console-Gamepad-PS.bat"
 }

@@ -28,11 +28,13 @@ Los avisos de D3D12 Memory Allocator (AMD, MIT) y NVIDIA Image Scaling (NVIDIA, 
 
 ## Bibliotecas de ejecución
 
-Estas bibliotecas se descargan por separado desde la distribución oficial del proveedor y se usan bajo sus respectivas licencias. El ZIP portable no incluye sus DLL.
+El ZIP portable incluye estas bibliotecas tal como las publica cada proveedor, sin modificar, para que no haga falta descargar nada más. Cada archivo se comprueba al empaquetar contra el SHA-256 del archivo oficial (`scripts/package-release.ps1`). Sus licencias van en `notices/`. No están en el repositorio.
 
-| Componente | Uso y ubicación en el paquete |
-|---|---|
-| SDL3 | Mandos compatibles mediante SDL. Coloca `SDL3.dll` junto a `bin/vespera.exe` o indica su carpeta con `LARP_SDL_PATH`. [SDL](https://github.com/libsdl-org/SDL/releases) |
-| Microsoft Direct3D 12 Agility SDK | Runtime D3D12 opcional en `bin/D3D12/`. Si está ausente se usa el runtime de Windows. [Microsoft DirectX](https://devblogs.microsoft.com/directx/directx12agility/) |
-| NVIDIA DLSS y Streamline | Escalado, reconstrucción o generación de cuadros según el hardware y el modo elegido. Las carpetas del paquete son `bin/dlss/` y `bin/streamline/`. [DLSS](https://github.com/NVIDIA/DLSS) · [Streamline](https://github.com/NVIDIA/Streamline) |
-| AMD FidelityFX SDK / FSR | Escalado y generación de cuadros mediante el backend FSR en `bin/fsr/`. [AMD GPUOpen](https://gpuopen.com/fidelityfx-sdk/) |
+| Componente | Uso y ubicación en el paquete | Licencia |
+|---|---|---|
+| SDL3 3.4.22 | Mandos DualShock 4 y DualSense mediante SDL: `bin/SDL3.dll`. [SDL](https://github.com/libsdl-org/SDL/releases) | `notices/SDL3-LICENSE.txt` (zlib) |
+| Microsoft Direct3D 12 Agility SDK 1.620.2 | Runtime D3D12 que pide `vespera.exe`: `bin/D3D12/D3D12Core.dll`. [Microsoft DirectX](https://devblogs.microsoft.com/directx/directx12agility/) | `notices/Microsoft-D3D12-Agility-SDK-LICENSE.txt` |
+| NVIDIA DLSS 310.9.16 | Escalado DLSS y modelo de generación de cuadros: `bin/dlss/`. [DLSS](https://github.com/NVIDIA/DLSS) | `notices/NVIDIA-DLSS-LICENSE.txt` |
+| NVIDIA Streamline 2.14.16 y Reflex | Generación de cuadros DLSS en RTX 40 y 50: `bin/streamline/`. [Streamline](https://github.com/NVIDIA-RTX/Streamline) | `notices/NVIDIA-Streamline-LICENSE.txt`, `notices/NVIDIA-Reflex-LICENSE.txt` |
+| AMD FidelityFX SDK 2.4.0 / FSR | Escalado y generación de cuadros FSR en cualquier tarjeta: `bin/fsr/`. [AMD GPUOpen](https://gpuopen.com/fidelityfx-sdk/) | `notices/AMD-FidelityFX-LICENSE.md` |
+| Microsoft Visual C++ 14.50 (runtime) | `bin/msvcp140.dll`, `bin/vcruntime140.dll` y `bin/vcruntime140_1.dll`, que `vespera.exe` necesita para iniciar: no hace falta instalar el redistribuible. | Código redistribuible de Visual Studio |

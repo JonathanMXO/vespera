@@ -268,6 +268,20 @@ namespace Larp
                 defaults);
             Same("arguments", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-s --execute");
+            // The intro on auto (the default): played on a first run, until larp marks the pipelines made.
+            string cache = Path.Combine(Path.GetTempPath(), "vespera-first-run-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(cache, "pipelines"));
+            try
+            {
+                Same("intro default", Settings.Value(Stored(), opts, "intro"), "auto");
+                Same("first run: the intro played", Settings.Arguments(Stored("game_exe", "g.exe"), opts, cache), "run \"g.exe\" --console series-s --execute");
+                Same("first run, skip asked", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "skip"), opts, cache), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+                File.WriteAllText(Path.Combine(Path.Combine(cache, "pipelines"), Settings.PipelinesReady), "made");
+                Same("after the first run: straight to the menu", Settings.Arguments(Stored("game_exe", "g.exe"), opts, cache), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+                Same("after the first run, play asked", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts, cache), "run \"g.exe\" --console series-s --execute");
+                Same("no cache folder known: not a first run", Settings.FirstRun(null).ToString(), "False");
+            }
+            finally { Directory.Delete(cache, true); }
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
 
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
