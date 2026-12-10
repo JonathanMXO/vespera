@@ -13,7 +13,8 @@
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
 //!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   generation and sharpening surfaces, card-local buffer heaps (`heaps::Kind::Card`),
+//!   and the alias pool's and the fed graphics heap's heaps ([`for_heap_pool`]).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
@@ -139,6 +140,26 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// The tier of a heap of the layer's own made for `pool` and holding what the
+/// frame reads or writes every frame, or `None` for the heaps no such rule
+/// covers:
+///
+/// - the alias pool's heaps (`crate::poolheap`): the title's render targets,
+///   depth buffers and pass-lifetime buffers, placed (so the heap is what a
+///   priority is set on): [`Priority::Critical`], as a committed render
+///   target is. They were left at `NORMAL`, the streamed textures' tier.
+///   Test #18 (a 6 GB card): 511 MB of them, the use 5,810 to 5,922 MB of the
+///   card's 5,920, and the frame at 280 to 335 ms on the card until a pause.
+/// - the title's graphics heap fed (`crate::shadow` `fed_copy`): its
+///   descriptors' and constants' bytes, read by every draw:
+///   [`Priority::Critical`] (was [`Priority::Elevated`]).
+pub(crate) const fn for_heap_pool(pool: crate::hostmem::Pool) -> Option<Priority> {
+    match pool {
+        crate::hostmem::Pool::AliasPool | crate::hostmem::Pool::FedHeap => Some(Priority::Critical),
+        _ => None,
+    }
+}
+
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
@@ -206,7 +227,18 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_heap_pool, for_texture_flags, set_heap, set_resource};
+    use crate::hostmem::Pool;
+
+    #[test]
+    fn the_alias_pool_and_the_fed_heap_are_critical_and_the_streamed_textures_untouched() {
+        assert_eq!(for_heap_pool(Pool::AliasPool), Some(Priority::Critical));
+        assert_eq!(for_heap_pool(Pool::FedHeap), Some(Priority::Critical));
+        // Cold or title-bounded memory stays at WDDM's default, under them.
+        for pool in [Pool::Streamed, Pool::Copies, Pool::Geometry, Pool::Textures, Pool::Upload, Pool::ReadBack] {
+            assert_eq!(for_heap_pool(pool), None, "{pool:?}");
+        }
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {

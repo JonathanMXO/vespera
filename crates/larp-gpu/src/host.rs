@@ -16335,7 +16335,8 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let priority = crate::residency::for_heap_pool(pool).unwrap_or(crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, priority);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

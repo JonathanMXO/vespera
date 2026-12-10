@@ -190,6 +190,15 @@
 //! title lets its shown textures go. A heap a shown texture holds is never
 //! chosen here, and nothing shown is dropped.
 //!
+//! **The ceiling shrinks near the wall.** The kept textures' ceiling
+//! ([`kept_limit`], or `LARP_KEPT_MIPS_MB`) holds while the use is at or
+//! under the budget, and shrinks with it past the budget to nothing at the
+//! wall under the card's own memory (`crate::cardmem` `Figures::squeeze`,
+//! [`squeezed_limit`]). Test #18 (a 6 GB card, the ceiling 160 MB): with
+//! the use 1,000 MB past the target and the frame at 3 fps, 149 to 159 MB
+//! were kept still: 5,163 kept textures dropped in 30 s (724 MB) and as
+//! many kept again, the ceiling full all along.
+//!
 //! **Shown textures moved out** (`crate::texheap::Policy::compact`: by
 //! default 96 MB a second on a card of 6.5 GiB or less,
 //! `LARP_TEXHEAP_COMPACT_MB`, `0` turns it off). What the rule above leaves
@@ -1797,7 +1806,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = squeezed_limit(kept_limit(Some(f.target()), kept_cap()), f.squeeze());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1948,6 +1957,17 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
+/// The ceiling `limit` with the card's use `squeeze` of the way from the
+/// budget to the wall (`crate::cardmem` `Figures::squeeze`): whole at or
+/// under the budget, nothing at the wall (module comment, "The ceiling
+/// shrinks near the wall").
+fn squeezed_limit(limit: u64, squeeze: u64) -> u64 {
+    use crate::cardmem::SQUEEZE_FULL;
+    let left = SQUEEZE_FULL.saturating_sub(squeeze);
+    // In MiB, so the product never overflows.
+    ((limit >> 20) * left / SQUEEZE_FULL) << 20
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1967,7 +1987,22 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, parse_kept_cap, squeezed_limit};
+    use crate::cardmem::SQUEEZE_FULL;
+
+    #[test]
+    fn the_ceiling_shrinks_from_the_budget_to_nothing_at_the_wall() {
+        const MB: u64 = 1 << 20;
+        // Test #18's ceiling (LARP_KEPT_MIPS_MB=160).
+        assert_eq!(squeezed_limit(160 * MB, 0), 160 * MB, "at or under the budget: whole");
+        assert_eq!(squeezed_limit(160 * MB, SQUEEZE_FULL / 2), 80 * MB);
+        assert_eq!(squeezed_limit(160 * MB, SQUEEZE_FULL / 4 * 3), 40 * MB);
+        assert_eq!(squeezed_limit(160 * MB, SQUEEZE_FULL), 0, "at the wall: nothing kept");
+        assert_eq!(squeezed_limit(160 * MB, 2 * SQUEEZE_FULL), 0);
+        assert_eq!(squeezed_limit(0, 0), 0);
+        // The largest ceiling never overflows.
+        assert_eq!(squeezed_limit(1 << 40, 1), ((1u64 << 20) * (SQUEEZE_FULL - 1) / SQUEEZE_FULL) << 20);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2148,6 +2183,19 @@ const BURST_SECONDS: u64 = 1;
 const HURRY_FROM: u64 = 300 << 20;
 const HURRY_UNTIL: u64 = 240 << 20;
 const _: () = assert!(HURRY_UNTIL < HURRY_FROM, "the hurry ends under where it begins");
+/// The same with the card's use halfway or more from the budget to the wall
+/// (`crate::cardmem` `Figures::squeeze`, [`HURRY_SQUEEZE`]). Test #18 (a
+/// 6 GB card, the use at 5,810 to 5,922 MB of 5,920) had 155 to 273 MB of
+/// free space in the heaps and the mover calm at most looks ("0 of them in
+/// a hurry"): free space there is memory the frame's textures lose to the
+/// PC's. These sit just over the small card's reserve (107 MB of a budget
+/// of 5,152, `crate::cardmem` `Figures::reserve`), which the kept
+/// textures' trim holds free.
+const HURRY_FROM_TIGHT: u64 = 160 << 20;
+const HURRY_UNTIL_TIGHT: u64 = 112 << 20;
+const _: () = assert!(HURRY_UNTIL_TIGHT < HURRY_FROM_TIGHT && HURRY_FROM_TIGHT < HURRY_FROM);
+/// The squeeze from which the tight marks hold: halfway to the wall.
+const HURRY_SQUEEZE: u64 = crate::cardmem::SQUEEZE_FULL / 2;
 
 /// How much a pass of the mover may do ([`pace`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2178,9 +2226,16 @@ struct Pace {
 /// it, so under 2 ms), twelve textures, three times the rate, a new heap
 /// weighed at every pass, four times the slots swept, and heaps half taken
 /// or less (the least taken still first: what the heaps a quarter taken
-/// leave is free space spread over fuller ones).
-fn pace(rate: u64, free: Option<u64>, hurrying: bool) -> (Pace, bool) {
-    let from = if hurrying { HURRY_UNTIL } else { HURRY_FROM };
+/// leave is free space spread over fuller ones). With the use near the
+/// wall (`tight`) the marks are [`HURRY_FROM_TIGHT`] and
+/// [`HURRY_UNTIL_TIGHT`].
+fn pace(rate: u64, free: Option<u64>, hurrying: bool, tight: bool) -> (Pace, bool) {
+    let from = match (tight, hurrying) {
+        (false, false) => HURRY_FROM,
+        (false, true) => HURRY_UNTIL,
+        (true, false) => HURRY_FROM_TIGHT,
+        (true, true) => HURRY_UNTIL_TIGHT,
+    };
     let hurry = free.is_some_and(|free| free >= from);
     let pace = if hurry {
         Pace {
@@ -2458,14 +2513,16 @@ fn evacuate(frame: u64) {
         return;
     }
     let began = crate::host::now_us();
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let figures = crate::cardmem::figures();
+    let over = figures.is_some_and(|f| f.used > f.target());
+    let tight = figures.is_some_and(|f| f.squeeze() >= HURRY_SQUEEZE);
     let now = crate::host::now_ms();
     // The heaps' free space, for the pace (asked of the allocator with no
     // lock of the handles' held).
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (pace, hurry) = pace(policy.compact, free, mover.hurrying);
+        let (pace, hurry) = pace(policy.compact, free, mover.hurrying, tight);
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -2614,7 +2671,8 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
 #[cfg(test)]
 mod mover_tests {
     use super::{
-        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL, MOVE_COPIES_MOST, MOVE_MOST, Mover,
+        BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_FROM_TIGHT, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL,
+        HURRY_UNTIL_TIGHT, MOVE_COPIES_MOST, MOVE_MOST, Mover,
         PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
         within_copies,
     };
@@ -2639,10 +2697,10 @@ mod mover_tests {
             part: 4,
             copies_most: MOVE_COPIES_MOST,
         };
-        assert_eq!(pace(rate, None, false), (calm, false), "no figure, no hurry");
-        assert_eq!(pace(rate, None, true), (calm, false));
-        assert_eq!(pace(rate, Some(HURRY_FROM - 1), false), (calm, false));
-        let (hurried, hurry) = pace(rate, Some(HURRY_FROM), false);
+        assert_eq!(pace(rate, None, false, false), (calm, false), "no figure, no hurry");
+        assert_eq!(pace(rate, None, true, false), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_FROM - 1), false, false), (calm, false));
+        let (hurried, hurry) = pace(rate, Some(HURRY_FROM), false, false);
         assert!(hurry);
         assert_eq!(hurried.rate, 3 * rate);
         assert_eq!((hurried.choose_every, hurried.part), (1, 2));
@@ -2652,9 +2710,28 @@ mod mover_tests {
         // (Test #9: 0.6-1.1 ms with 0.5 ms of placing).
         assert!(hurried.budget_us > PASS_BUDGET_US && hurried.budget_us <= 1_500, "{hurried:?}");
         // Held between the two marks once begun; not begun between them.
-        assert_eq!(pace(rate, Some(HURRY_UNTIL), true), (hurried, true));
-        assert_eq!(pace(rate, Some(HURRY_UNTIL), false), (calm, false));
-        assert_eq!(pace(rate, Some(HURRY_UNTIL - 1), true), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL), true, false), (hurried, true));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL), false, false), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL - 1), true, false), (calm, false));
+    }
+
+    #[test]
+    fn near_the_wall_the_pass_hurries_from_160_mb_until_it_is_under_112() {
+        let rate = 96 * MB;
+        let (hurried, _) = pace(rate, Some(HURRY_FROM), false, false);
+        let (calm, _) = pace(rate, None, false, false);
+        // Test #18's free space at the collapse: 233 MB, calm then; tight now.
+        assert_eq!(pace(rate, Some(233 * MB), false, false), (calm, false));
+        assert_eq!(pace(rate, Some(233 * MB), false, true), (hurried, true));
+        assert_eq!(pace(rate, Some(HURRY_FROM_TIGHT - 1), false, true), (calm, false));
+        assert_eq!(pace(rate, Some(HURRY_FROM_TIGHT), false, true), (hurried, true));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL_TIGHT), true, true), (hurried, true));
+        assert_eq!(pace(rate, Some(HURRY_UNTIL_TIGHT - 1), true, true), (calm, false));
+        assert_eq!(pace(rate, None, true, true), (calm, false), "no figure, no hurry");
+        // Over the reserve of the small card's budget (107 MB of 5,152): the
+        // hurry never empties what the next textures take.
+        let reserve = crate::cardmem::reserve_for(5152 * MB, true);
+        assert!(HURRY_UNTIL_TIGHT > reserve, "{reserve}");
     }
 
     #[test]
@@ -2668,7 +2745,7 @@ mod mover_tests {
         assert!(!within_copies(144, 72, HURRY_MOVE_COPIES_MOST));
         // The sum of copies does not overflow past the bound.
         assert!(!within_copies(usize::MAX - 1, 1000, MOVE_COPIES_MOST));
-        let (hurried, _) = pace(1, Some(HURRY_FROM), false);
+        let (hurried, _) = pace(1, Some(HURRY_FROM), false, false);
         assert_eq!(hurried.copies_most, HURRY_MOVE_COPIES_MOST);
     }
 
