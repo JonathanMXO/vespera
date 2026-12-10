@@ -29,6 +29,20 @@ namespace Larp
             return by;
         }
 
+        // The FPS limit at the first start: 30 or 60, whichever this PC holds steadily (Recommended.Fps), never
+        // 40 or a ceiling it cannot reach; DLSS and frame generation then show more from it. Set once: what the
+        // player picks in the window afterwards stays, also when it is shown again in another language.
+        public static string Fps(Store s)
+        {
+            if (!s.Has("fps_set_up"))
+            {
+                s.Set("fps", Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount));
+                s.Set("fps_set_up", "1");
+            }
+            if (s.Get("fps", "") != "30" && s.Get("fps", "") != "60") s.Set("fps", Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount));
+            return s.Get("fps", "");
+        }
+
         // Shown again in the new language when the player changes it.
         public static void Run()
         {
@@ -67,6 +81,7 @@ namespace Larp
             AutoScaleMode = AutoScaleMode.None;
             Recommended.ApplyIfNew(store);
             generator = Setup.FrameGeneration(store, out most);
+            Setup.Fps(store);
             store.Save();
 
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
@@ -95,7 +110,9 @@ namespace Larp
             // Graphics for this PC: the main window's rows, set for it above.
             Section graphics = new Section(L.T("Gráficos para tu equipo"));
             OptionsPanel rows = null;
-            rows = new OptionsPanel(store, help, w, Pick("upscaler", "upscaler_mode", "framegen", "fps"), delegate { rows.Fill(); SayFrameGeneration(); });
+            List<Opt> graphicRows = new List<Opt>(Pick("upscaler", "upscaler_mode", "framegen"));
+            graphicRows.Add(SteadyFps());
+            rows = new OptionsPanel(store, help, w, graphicRows.ToArray(), delegate { rows.Fill(); SayFrameGeneration(); });
             rows.Location = new Point(pad, 38);
             graphics.Controls.Add(rows);
             fgNote = Theme.Label("", Theme.Small, Theme.AccentSoft);
@@ -153,6 +170,17 @@ namespace Larp
             return found.ToArray();
         }
 
+        // The main window's FPS row with its two steady limits only (40 stays a choice of the main window).
+        Opt SteadyFps()
+        {
+            Opt all = Pick("fps")[0];
+            Opt o = new Opt(all.Group, all.Key, all.Label, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount),
+                new string[] { "30", "60" }, new string[] { "30 fps", "60 fps" },
+                L.T("Límite que tu equipo puede sostener: 60 con 30 GB de RAM o más y 12 hilos, 30 en los demás. DLSS y la generación de fotogramas muestran más a partir de él."));
+            o.Ini = all.Ini;
+            return o;
+        }
+
         void Done()
         {
             store.Set("setup_done", "1");
@@ -200,6 +228,9 @@ namespace Larp
                 : upscaler == "fsr" ? L.T("FSR en tu tarjeta: imagen nítida dibujando menos píxeles.") + " " : "") + text;
         }
 
+        // What NVIDIA's shader cache may take on the system drive (measured on the 6 GB card's PC, 2026-12-10).
+        const double DriverCacheGB = 25;
+
         // The PC's card, memory and threads; its RAM plus page file and the free space where a run writes,
         // against what a run needs.
         static string Facts()
@@ -214,11 +245,14 @@ namespace Larp
                     : L.F("RAM más paginación: {0:0} GB (se necesitan 36 GB).", commit));
             string system = Path.GetPathRoot(Environment.SystemDirectory);
             double free = Machine.FreeGB(system);
-            if (free >= 0) lines.Add(L.F("Espacio libre en {0}: {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free));
+            if (free >= 0)
+                lines.Add(free < DriverCacheGB
+                    ? L.F("Espacio libre en {0} {1:0} GB. Libera al menos {2:0} GB: la caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free, Math.Ceiling(DriverCacheGB - free))
+                    : L.F("Espacio libre en {0} {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free));
             string here = Path.GetPathRoot(Path.GetFullPath(Application.ExecutablePath));
             double freeHere = Machine.FreeGB(here);
             if (freeHere >= 0 && !string.Equals(here, system, StringComparison.OrdinalIgnoreCase))
-                lines.Add(L.F("Espacio libre en {0}: {1:0} GB.", here.TrimEnd('\\'), freeHere));
+                lines.Add(L.F("Espacio libre en {0} {1:0} GB.", here.TrimEnd('\\'), freeHere));
             return string.Join("\n\n", lines.ToArray());
         }
     }

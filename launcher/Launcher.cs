@@ -152,10 +152,13 @@ namespace Larp
             if (small) pick("textures", "1 level down");
             // Frame generation only for a game that already renders a steady 30 (eca53c52e): off.
             pick("framegen", "off");
-            // 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and 12 threads); else a steady 30.
-            pick("fps", ram >= 30 && threads >= 12 ? "60" : "30");
+            pick("fps", Fps(ram, threads));
             return picks;
         }
+
+        // The FPS limit a PC holds steadily: 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and
+        // 12 threads); else 30. Frame generation doubles what is shown, so a limit the PC cannot hold is never set.
+        public static string Fps(double ram, int threads) { return ram >= 30 && threads >= 12 ? "60" : "30"; }
 
         // What the settings depend on: when it changes (a new card, more RAM), they are set again.
         public static string Signature()
@@ -808,7 +811,7 @@ namespace Larp
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
         readonly Label status;
-        readonly Button play, advanced, preset;
+        readonly Button play, advanced, preset, update;
         readonly OptionsPanel main, picture;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
@@ -819,6 +822,8 @@ namespace Larp
         DateTime windowSeen;
         bool placed;
         bool quitting;     // closed while the game runs: end with it
+        Release release;   // a newer signed release, once a check found one
+        bool checking;
 
         public MainForm()
         {
@@ -890,10 +895,15 @@ namespace Larp
             logs.SetBounds(m + full - 150, pictureCard.Bottom + 8, 150, 30);
             captures.SetBounds(logs.Left - 138, logs.Top, 130, 30);
             status.SetBounds(m + 1, pictureCard.Bottom + 6, captures.Left - m - 12, 32);
+            // Beside the folders' buttons once a check finds a newer signed release (the status line says so).
+            update = Theme.Button("", true);
+            update.SetBounds(captures.Left - 8 - 170, logs.Top, 170, 30);
+            update.Visible = false;
+            update.Click += delegate { Install(); };
             ToolTip whole = new ToolTip();
             whole.SetToolTip(captures, captureShortcut);
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
-            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, captures, logs });
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, preset, update, captures, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;
@@ -912,6 +922,7 @@ namespace Larp
                 else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
+                if (Settings.Value(store, opts, "auto_update") == "on") CheckUpdate(false);
             };
         }
 
@@ -921,7 +932,105 @@ namespace Larp
         void Fill() { main.Fill(); picture.Fill(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
-        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = main.Enabled = picture.Enabled = !on; }
+        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+
+        // ---- updates ----
+
+        // The package's folder: the launcher's own (where VERSION is and where an update puts its files).
+        static string PackageRoot() { return Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath)); }
+
+        // Looks for a newer signed release without holding the window; `said`: asked for (Advanced), so the
+        // status line also says when there is none or the check failed.
+        public void CheckUpdate(bool said)
+        {
+            if (checking) return;
+            checking = true;
+            string installed = Updater.Installed(PackageRoot());
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Release found = null;
+                string error = null;
+                try { found = Updater.Latest(installed); }
+                catch (Exception e) { error = e.Message; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        checking = false;
+                        if (found != null)
+                        {
+                            release = found;
+                            update.Text = L.F("Actualizar a {0}", found.Version);
+                            update.Visible = true;
+                            status.Width = update.Left - status.Left - 12;
+                            if (said || status.Text.Length == 0) status.Text = L.F("Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", found.Version);
+                        }
+                        else if (said)
+                            status.Text = error != null ? L.F("No se pudo buscar una actualización: {0}", error) : L.F("Vespera está al día ({0}).", installed);
+                    });
+                }
+                catch (InvalidOperationException) { }   // the window closed meanwhile
+            });
+        }
+
+        // Whether larp runs now, from this launcher or not (a run started by a launcher that closed on Play).
+        static bool GameRuns()
+        {
+            foreach (string name in new string[] { "vespera", "larp" })
+                foreach (Process p in Process.GetProcessesByName(name))
+                {
+                    p.Dispose();
+                    return true;
+                }
+            return false;
+        }
+
+        // The release found: asked, downloaded and checked, unpacked; then a copy of the launcher puts it in
+        // place once this one has closed.
+        void Install()
+        {
+            Release r = release;
+            if (r == null) return;
+            if (game != null || precompiling != null || GameRuns()) { status.Text = L.T("Cierra el juego antes de actualizar."); return; }
+            if (MessageBox.Show(this, L.F("¿Instalar Vespera {0}?\n\n{1}\n\nSe descargan unos {2:0} MB. Tus ajustes, partidas, caché y registros se conservan. El launcher se cerrará y volverá a abrirse.",
+                    r.Version, r.Notes, r.Size / 1048576.0), L.T("Actualización"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Busy(true);
+            store.Save();
+            string root = PackageRoot();
+            long shown = -1;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try
+                {
+                    string zip = Updater.Download(r, root, delegate(long got, long length)
+                    {
+                        long mb = got >> 20;
+                        if (mb == shown) return;
+                        shown = mb;
+                        BeginInvoke((MethodInvoker)delegate { status.Text = L.F("Descargando {0}: {1:0} de {2:0} MB...", r.Version, got / 1048576.0, (length > 0 ? length : r.Size) / 1048576.0); });
+                    });
+                    BeginInvoke((MethodInvoker)delegate { status.Text = L.F("Comprobando e instalando {0}...", r.Version); });
+                    Updater.Unpack(zip, root);
+                    File.Delete(zip);
+                }
+                catch (Exception e) { error = e.Message; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (error == null)
+                        {
+                            try { Updater.Begin(root); Close(); return; }
+                            catch (Exception e) { error = e.Message; }
+                        }
+                        Busy(false);
+                        status.Text = L.F("La actualización no se instaló: {0}", error);
+                    });
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
 
         public static TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
@@ -1263,6 +1372,8 @@ namespace Larp
                 "Reserva 2048 MiB para shaders en el controlador NVIDIA. Windows pedirá permisos de administrador."));
             Controls.Add(Do(help, ref x, y, 118, "Perfil ligero", main.LowEnd,
                 "Ajuste rápido para equipos modestos: DLSS/FSR Rendimiento, texturas -1, 30 fps y sin generación de fotogramas."));
+            Controls.Add(Do(help, ref x, y, 160, "Buscar actualización", delegate { main.CheckUpdate(true); },
+                "Comprueba ahora si hay una versión nueva de Vespera."));
             Button close = Theme.Button(L.T("Cerrar"), true);
             close.SetBounds(m + leftW + gap + helpW - 110, y, 110, 32);
             close.Click += delegate { Close(); };
@@ -1389,6 +1500,14 @@ namespace Larp
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            // A copy in the temporary folder that puts an update in place (Updater.Begin), before the one-launcher
+            // check: the launcher it replaces may still be closing.
+            if (args.Length == 3 && args[0] == "--apply-update")
+            {
+                ApplyUpdate(args[1], args[2]);
+                return;
+            }
+            L.Code = L.For(Store.Load().Get("language", ""));
             bool first;
             using (Mutex one = new Mutex(true, "VesperaLauncher-3f9a", out first))
             {
@@ -1397,8 +1516,30 @@ namespace Larp
                     MessageBox.Show(L.T("Vespera Launcher ya está abierto."), "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                // The first start: the language, the game and the essentials, before the main window.
+                if (Setup.Needed(Store.Load()))
+                {
+                    Setup.Run();
+                    L.Code = L.For(Store.Load().Get("language", ""));
+                }
                 Application.Run(new MainForm());
             }
+        }
+
+        static void ApplyUpdate(string root, string pid)
+        {
+            int id;
+            string error = int.TryParse(pid, out id) ? Updater.Apply(root, id) : "bad process id";
+            if (error == null) return;
+            // The package's own settings (this copy runs from the temporary folder): its language for the message.
+            if (Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR") == null) Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", root);
+            L.Code = L.For(Store.Load().Get("language", ""));
+            MessageBox.Show(L.F("La actualización no se instaló: {0}", error), "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            // The launcher as it is, so the player is not left without one.
+            string launcher = Path.Combine(root, "vespera-launcher.exe");
+            if (File.Exists(launcher))
+                try { Process.Start(new ProcessStartInfo(launcher) { UseShellExecute = false, WorkingDirectory = root }); }
+                catch (Exception) { }
         }
     }
 }

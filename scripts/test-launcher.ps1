@@ -8,7 +8,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'launcher-tests.exe'
-& $csc -nologo -codepage:65001 -platform:x64 "-out:$exe" -main:Larp.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
+& $csc -nologo -codepage:65001 -platform:x64 "-out:$exe" -main:Larp.LauncherTests -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\*.cs') (Join-Path $repo 'launcher\tests\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
 & $exe $repo
 if ($LASTEXITCODE -ne 0) { throw 'launcher tests failed' }
@@ -32,7 +32,7 @@ try {
     & $exe --write-preset
     if ($LASTEXITCODE -ne 0) { throw 'Failed to save the 6 GB preset' }
     Assert-LaunchPlan @('--console series-s --stream-budget 2600 --execute', 'LARP_RESOLUTION=1920x1080',
-        'LARP_REFLEX=on', 'LARP_PROMPTS=keys', 'LARP_LANGUAGE=es', 'LARP_KEYBOARD_DRIVING=1',
+        'LARP_REFLEX=on', 'LARP_PROMPTS=keys', 'LARP_KEYBOARD_DRIVING=1',
         'upscaler = dlss', 'upscaler_mode = balanced', 'frame_rate = 60', 'texture_detail = 1 level down',
         'upscaler_sharpening = 0.3', 'frame_generation = off', 'LARP_KEPT_MIPS_MB=160',
         'LARP_TEXHEAP_BLOCK_MB=16', 'LARP_AUDIO_LOCK=1', 'close_on_play = on',

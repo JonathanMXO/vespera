@@ -284,10 +284,14 @@ namespace Larp
             { "RAM más paginación: {0:0} GB. Se necesitan al menos 36 GB: aumenta el archivo de paginación de Windows (en un SSD) a {1:0} GB o más.",
               "RAM plus page file: {0:0} GB. At least 36 GB are needed: raise the Windows page file (on an SSD) to {1:0} GB or more." },
             { "RAM más paginación: {0:0} GB (se necesitan 36 GB).", "RAM plus page file: {0:0} GB (36 GB needed)." },
-            { "Espacio libre en {0}: {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.",
-              "Free space on {0}: {1:0} GB. The driver's shader cache can take up to 25 GB there." },
-            { "Espacio libre en {0}: {1:0} GB.", "Free space on {0}: {1:0} GB." },
+            { "Espacio libre en {0} {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.",
+              "Free space on {0} {1:0} GB. The driver's shader cache can take up to 25 GB there." },
+            { "Espacio libre en {0} {1:0} GB. Libera al menos {2:0} GB: la caché de shaders del controlador puede ocupar hasta 25 GB ahí.",
+              "Free space on {0} {1:0} GB. Free at least {2:0} GB: the driver's shader cache can take up to 25 GB there." },
+            { "Espacio libre en {0} {1:0} GB.", "Free space on {0} {1:0} GB." },
             { "Continuar", "Continue" }, { "Omitir", "Skip" },
+            { "Límite que tu equipo puede sostener: 60 con 30 GB de RAM o más y 12 hilos, 30 en los demás. DLSS y la generación de fotogramas muestran más a partir de él.",
+              "The limit your PC can hold: 60 with 30 GB of RAM or more and 12 threads, 30 on the others. DLSS and frame generation show more from it." },
             { "Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después.", "Select the game's executable to go on, or Skip to do it later." },
 
             // ---- updates ----
