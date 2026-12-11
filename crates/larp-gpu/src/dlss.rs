@@ -181,6 +181,12 @@ pub fn missing(upscaler: u32, why: &str) {
     }
 }
 
+/// Whether `upscaler` ([`DLSS`], [`FSR`] or [`DITTO`]) was found missing in this run
+/// ([`missing`]): no NGX on a card that is not NVIDIA's, no DittoSR folder.
+pub fn is_missing(upscaler: u32) -> bool {
+    upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)).is_some_and(|slot| slot.get().is_some())
+}
+
 /// Asks for a render size of `scale` of the output size (to the title's
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.

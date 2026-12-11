@@ -377,6 +377,7 @@
         "menu.status.no_hooks": "No hooks for this build: the title's settings are not changed.",
         "menu.status.this_run": "This run: {0}.",
         "menu.title": "Settings",
+        "menu.upscaler_missing": "{0} is not available on this PC (DLSS needs an NVIDIA RTX card; DittoSR its folder): the next upscaler was picked.",
         "menu.value.default": "default",
         "menu.value.title": "title",
         "menu.when.env": "environment",
