@@ -86,8 +86,7 @@ namespace Larp
             store.Save();
 
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."));
-            MainForm.ShowAuthor(this, m, 24, L.T("PRIMER INICIO"));
+            Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."), MainForm.Author, full - 50);
             HelpPane help = new HelpPane();
 
             // Language and game: the language row is the Advanced window's (larp's F9 and F10 too), with the two

@@ -1034,16 +1034,6 @@ namespace Larp
 
         // "by JonathanMXO" beside a window's title (Theme.Header's, drawn at x, y).
 
-        public static void ShowAuthor(Control host, int x, int y, string title)
-        {
-            Label author = Theme.Label(L.F("por {0}", Author), Theme.Small, Theme.AccentSoft);
-            // The title's width in the layout's units (its font is already at the screen's DPI; Scaling.Fit then
-            // scales the layout).
-            int width = (int)Math.Round(TextRenderer.MeasureText(title, Theme.Head).Width * 96f / Scaling.Dpi);
-            author.Location = new Point(x + 50 + width + 4, y + 8);
-            host.Controls.Add(author);
-        }
-
         // The project's channels, shown as buttons in the main window.
         public const string FluxerUrl = "https://fluxer.gg/i4K1jnZd", TelegramUrl = "https://t.me/+Lcnu3ad0yzgwODMx";
         static readonly Color FluxerBlue = Color.FromArgb(70, 65, 217), TelegramBlue = Color.FromArgb(42, 171, 238);
@@ -1071,8 +1061,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, "VESPERA", L.T("Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego"));
-            ShowAuthor(this, m, 24, "VESPERA");
+            Theme.Header(this, m, 24, "VESPERA", L.T("Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego"), Author, 456);
             advanced = Theme.Button(L.T("Avanzado..."), Theme.GearMark);
             advanced.SetBounds(m + full - 128, 28, 128, 34);
             preset = Theme.Button(L.T("Perfil 6 GB (1080p)"), Theme.ChipMark);

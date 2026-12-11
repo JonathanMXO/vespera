@@ -251,13 +251,21 @@ namespace Larp
         public static readonly Color AccentSoft = Color.FromArgb(240, 146, 206); // soft pink headings
         public static readonly Color OnAccent = Color.FromArgb(255, 255, 255);   // crisp white on neon gradient
 
+        // The launcher's own type: Bahnschrift (Windows 10 and 11), condensed and sporty, for names, titles and buttons;
+        // Segoe UI for the longer texts, which read better in it. Where Bahnschrift is missing, Segoe UI.
         static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
-        public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
+        public static readonly string BrandFace = Face("Bahnschrift", "Segoe UI");
+        public static readonly string BrandBold = Face("Bahnschrift SemiBold", "Segoe UI Semibold", "Segoe UI");
+        public static readonly string BrandLight = Face("Bahnschrift SemiLight", "Segoe UI Semilight", "Segoe UI");
+        public static readonly Font Body = Scaling.Font(BrandFace, BrandFace == "Bahnschrift" ? 10f : 9.5f);
         public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
         public static readonly Font Help = Scaling.Font("Segoe UI", 9f);
-        public static readonly Font Strong = Scaling.Font(Semibold, 10.5f);
-        public static readonly Font Caption = Scaling.Font(Semibold, 8f);
-        public static readonly Font Head = Scaling.Font(Face("Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI"), 17f);
+        public static readonly Font Strong = Scaling.Font(BrandBold, BrandBold == "Bahnschrift SemiBold" ? 11.5f : 10.5f);
+        public static readonly Font Caption = Scaling.Font(BrandBold, BrandBold == "Bahnschrift SemiBold" ? 8.5f : 8f);
+        public static readonly Font Head = Scaling.Font(BrandBold, 17f);
+        public static readonly Font Display = Scaling.Font(BrandBold, 22f);
+        public static readonly Font Tag = Scaling.Font(BrandBold, 8.5f);
+        public static readonly Font Lead = Scaling.Font(BrandLight, 9.5f);
         public static readonly Font Mono = Scaling.Font(Face("Cascadia Mono", "Consolas"), 9f);
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -517,6 +525,14 @@ namespace Larp
             return b;
         }
 
+        // Capitals with a hair space between them, the tracking a caption has.
+        public static string Spaced(string caps)
+        {
+            StringBuilder b = new StringBuilder();
+            foreach (char c in caps) { if (b.Length > 0 && c != ' ') b.Append('\u200A'); b.Append(c); }
+            return b.ToString();
+        }
+
         // The marks of the window's own buttons, drawn in code in `r` with the button's ink.
         static Pen Line(Rectangle r, Color ink) { Pen p = new Pen(ink, Math.Max(1.4f, r.Width / 9f)); p.StartCap = p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round; return p; }
 
@@ -679,16 +695,18 @@ namespace Larp
         // The head of a window: the mark, a title and (if any) a line under it. `y` is the mark's top.
         public static void Header(Control host, int x, int y, string title, string under)
         {
+            Header(host, x, y, title, under, null, 560);
+        }
+
+        // As above, with "by" and the author beside the title (null: none), the words `width` wide at most.
+        public static void Header(Control host, int x, int y, string title, string under, string author, int width)
+        {
             LogoBox logo = new LogoBox();
             logo.SetBounds(x, y, 40, 40);
-            Label head = Label(title, Head, Text);
-            head.Location = new Point(x + 50, under.Length > 0 ? y - 7 : y + 3);
+            Wordmark words = new Wordmark(title, author, under);
+            words.SetBounds(x + 50, y - 10, width, 62);
             host.Controls.Add(logo);
-            host.Controls.Add(head);
-            if (under.Length == 0) return;
-            Label sub = Label(under, Small, Dim);
-            sub.Location = new Point(x + 53, y + 25);
-            host.Controls.Add(sub);
+            host.Controls.Add(words);
         }
     }
 
@@ -798,6 +816,108 @@ namespace Larp
             if (under > 0)
                 TextRenderer.DrawText(g, sub, Theme.Small, new Rectangle(Theme.S(8), (int)(Height * 0.76f) - under / 2 - Theme.S(3), Width - Theme.S(16), under + Theme.S(6)),
                     Enabled ? Theme.Mix(ink, Theme.Accent, 0.12) : ink, flags | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // The head of a window in the launcher's own type: the title in Bahnschrift SemiBold, widely spaced, in a
+    // white-to-pink gradient over a soft neon glow; "by" and the author on a chip in the accent's gradient; the
+    // line under it with its first part in spaced capitals and neon diamonds between the parts.
+    class Wordmark : Control
+    {
+        readonly string title, author, under;
+
+        public Wordmark(string title, string author, string under)
+        {
+            this.title = title; this.author = author; this.under = under ?? "";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            TabStop = false;
+            Text = title;
+            AccessibleName = author == null ? title : title + " " + L.F("por {0}", author);
+        }
+
+        // `text` as a path from (x, y), each letter `track` pixels after the last; returns where it ends.
+        static float AddSpaced(GraphicsPath path, Graphics g, string text, Font font, float x, float y, float track)
+        {
+            float em = font.SizeInPoints * g.DpiY / 72f;
+            using (StringFormat f = (StringFormat)StringFormat.GenericTypographic.Clone())
+            {
+                f.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+                foreach (char c in text)
+                {
+                    string s = c.ToString();
+                    path.AddString(s, font.FontFamily, (int)font.Style, em, new PointF(x, y), f);
+                    x += g.MeasureString(s, font, PointF.Empty, f).Width + track;
+                }
+            }
+            return x - track;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintBehind(g, this);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            float pad = Theme.S(4), top = Theme.S(4);
+            float end;
+            using (GraphicsPath words = new GraphicsPath())
+            {
+                end = AddSpaced(words, g, title, Theme.Display, pad, top, Theme.S(3));
+                RectangleF box = words.GetBounds();
+                foreach (int w in new int[] { 12, 7, 3 })
+                    using (Pen glow = new Pen(Color.FromArgb(w == 12 ? 14 : w == 7 ? 24 : 40, Theme.Accent), Theme.S(w)))
+                    {
+                        glow.LineJoin = LineJoin.Round;
+                        g.DrawPath(glow, words);
+                    }
+                using (LinearGradientBrush fill = new LinearGradientBrush(new RectangleF(box.X, box.Y - 1, Math.Max(1, box.Width), box.Height + 2),
+                    Color.White, Theme.Mix(Theme.AccentSoft, Theme.Accent, 0.25), 90f))
+                    g.FillPath(fill, words);
+                if (author != null)
+                {
+                    // The chip: "by" in the dim colour, the name in the accent's gradient.
+                    string by = L.F("por {0}", "").Trim();
+                    SizeF bySize = g.MeasureString(by, Theme.Lead, PointF.Empty, StringFormat.GenericTypographic);
+                    SizeF nameSize = g.MeasureString(author, Theme.Tag, PointF.Empty, StringFormat.GenericTypographic);
+                    float h = Theme.S(22), x = end + Theme.S(14), y = box.Bottom - h + Theme.S(1);
+                    RectangleF chip = new RectangleF(x, y, Theme.S(10) + bySize.Width + Theme.S(5) + nameSize.Width + Theme.S(10), h);
+                    using (GraphicsPath p = Theme.Round(Rectangle.Round(chip), (int)(h / 2)))
+                    using (SolidBrush back = new SolidBrush(Color.FromArgb(70, Theme.AccentPurple)))
+                    using (Pen edge = new Pen(Color.FromArgb(140, Theme.Accent), 1f))
+                    {
+                        g.FillPath(back, p);
+                        g.DrawPath(edge, p);
+                    }
+                    using (SolidBrush dim = new SolidBrush(Theme.Dim))
+                        g.DrawString(by, Theme.Lead, dim, x + Theme.S(10), y + (h - bySize.Height) / 2, StringFormat.GenericTypographic);
+                    RectangleF name = new RectangleF(x + Theme.S(10) + bySize.Width + Theme.S(5), y + (h - nameSize.Height) / 2, nameSize.Width, nameSize.Height);
+                    using (LinearGradientBrush ink = new LinearGradientBrush(new RectangleF(name.X, name.Y, Math.Max(1, name.Width), Math.Max(1, name.Height)),
+                        Theme.Mix(Theme.Accent, Color.White, 0.25), Theme.Mix(Theme.AccentPurple, Color.White, 0.35), 0f))
+                        g.DrawString(author, Theme.Tag, ink, name.X, name.Y, StringFormat.GenericTypographic);
+                }
+            }
+            if (under.Length == 0) return;
+            // The line under it: "VICE NOIR ◆ Optimised for 6 GB of VRAM ◆ ..." (one part: as it is, dim).
+            string[] parts = under.Split(new string[] { " · " }, StringSplitOptions.RemoveEmptyEntries);
+            float lx = pad + Theme.S(1), ly = Theme.S(40);
+            using (SolidBrush soft = new SolidBrush(Theme.AccentSoft))
+            using (SolidBrush dim = new SolidBrush(Theme.Dim))
+            using (SolidBrush neon = new SolidBrush(Theme.Accent))
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    bool lead = i == 0 && parts.Length > 1;
+                    string text = lead ? Theme.Spaced(parts[i].ToUpperInvariant()) : parts[i];
+                    Font font = lead ? Theme.Tag : Theme.Lead;
+                    SizeF size = g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic);
+                    float y = ly + (Theme.S(16) - size.Height) / 2;
+                    g.DrawString(text, font, lead ? soft : dim, lx, y, StringFormat.GenericTypographic);
+                    lx += size.Width;
+                    if (i == parts.Length - 1) break;
+                    float d = Theme.S(5), cx = lx + Theme.S(7), cy = ly + Theme.S(8);
+                    g.FillPolygon(neon, new PointF[] { new PointF(cx, cy - d / 2), new PointF(cx + d / 2, cy), new PointF(cx, cy + d / 2), new PointF(cx - d / 2, cy) });
+                    lx = cx + Theme.S(7);
+                }
         }
     }
 
@@ -1231,7 +1351,7 @@ namespace Larp
             BackColor = Theme.Surface;
             hasTitle = title.Length > 0;
             if (!hasTitle) return;
-            Label l = Theme.Label(title.ToUpperInvariant(), Theme.Caption, Theme.AccentSoft);
+            Label l = Theme.Label(Theme.Spaced(title.ToUpperInvariant()), Theme.Caption, Theme.AccentSoft);
             l.Location = new Point(26, 13);
             Controls.Add(l);
         }
