@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**Vespera**, `github.com/JonathanMXO/vespera`) contains **only** the open-source compatibility layer (`bin\vespera.exe`, built from larp, `GPL-3.0-or-later`) and its launcher. It contains **no** game files or assets. You need your own copy of the game.
 
 ---
 
@@ -8,103 +8,100 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The Vespera package**, `Vespera-windows-x64.zip`, from [**Releases**](https://github.com/JonathanMXO/vespera/releases), extracted **whole** into a folder you can write to.
 
 > [!WARNING]
-> **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
-> Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
+> **Download `Vespera-windows-x64.zip`, not "Source code (zip)".** The source has no `bin\vespera.exe`, no `bin\shader-replace\` and no runtime libraries. Without `shader-replace\` the runtime stops at once with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+> Each release lists the SHA-256 of its ZIP and of its two programs. Compare them with `Get-FileHash <file>` in PowerShell before running anything.
 
-Expected `Larp\` folder layout:
+The package's layout:
 ```text
-Larp\
-├── configure.cmd
-├── series-s.cmd
-├── series-x.cmd
-├── options.ini
-├── controls.ini          (optional — see docs/controls.example.ini)
-├── game-dir.txt          (created by configure.cmd)
-├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
+Vespera\
+├── vespera-launcher.exe   <-- start here
+├── controls.ini           (the keyboard and mouse profile; kept on updates if you edited it)
+├── launcher.ini           (created by the launcher: your choices)
+├── VERSION, README.md, README.es.md, CREDITS*.md, LICENSE, notices\
+├── 1-Select-Game-Folder.bat, 3-Play-*.bat, 4-Play-*.bat, 5-Play-*.bat   (optional batch profiles)
+├── cache\                 (shader translations and pipelines; safe to delete)
+├── data\                  (your saves and the F10 settings: never delete without a backup)
+├── logs\                  (play.log and the launcher's logs)
+├── screenshots\           (F12 / Print Screen pictures)
 └── bin\
-    ├── larp.exe          <-- replace this with the LarpCity release binary
-    ├── launch.ps1
-    ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
-    ├── dlss\               (DLSS; can also hold the Streamline DLLs)
-    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
-    ├── fsr\
-    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
-    └── shader-replace\
+    ├── vespera.exe        (the compatibility layer)
+    ├── SDL3.dll           (Switch Pro, 8BitDo and generic pads)
+    ├── D3D12\             (Microsoft's D3D12 runtime)
+    ├── dlss\              (NVIDIA DLSS and DLSS Frame Generation)
+    ├── streamline\        (NVIDIA Streamline, used by MFG Unlocker)
+    ├── fsr\               (AMD FSR 3.1 / FSR 4)
+    ├── mfg\               (MFG Unlocker, loaded only when you turn it on)
+    └── shader-replace\    (the replacement shaders that keep RT shadows and reflections)
 ```
 
 ---
 
 ## 2. Step-by-Step First Launch
 
-### Step 1 — Point Larp to your game folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+### Step 1 — Open the launcher
+Double-click **`vespera-launcher.exe`**. On its first start a short setup window asks for:
+- the language (English or Spanish);
+- your game: `game_scarlett_master.exe` or the folder that holds it;
+- the console profile and the controls (keyboard and mouse, Xbox or PlayStation pad).
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
+It reads your PC (GPU, VRAM, RAM, threads) and applies the recommended settings once. What you change yourself is kept on later starts.
+
+### Step 2 — NVIDIA shader heap (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
-
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-  ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
-  ```
-
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
+The setup window shows the heap the driver gives Vespera. When it is under 1024 MiB, **Reserve NVIDIA memory** sets 2048 MiB (Windows asks for administrator rights once). **Advanced → NVIDIA memory** does the same later. You do not need NVIDIA Profile Inspector. By hand, from PowerShell as Administrator:
+```powershell
+& "C:\path\to\Vespera\bin\vespera.exe" nv-profile --mb 2048
+```
+(`nv-profile` alone, without administrator rights, shows the current value.)
 
 ### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
-Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
+The runtime prefers a high-performance hardware D3D12 adapter that supports Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes the game to the iGPU (e.g. `exit -1073740791` / `WaterTarget`), set it by hand:
 1. Open **Windows Settings > System > Display > Graphics**.
-2. Click **Add desktop app** and select `Larp\bin\larp.exe`.
+2. Click **Add desktop app** and select `Vespera\bin\vespera.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
 
-### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
+### Step 4 — Console profile by VRAM
 
-| GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F10` Menu Settings |
+The launcher recommends one for your card. As a guide:
+
+| GPU VRAM | Console | Streaming budget (launcher → Advanced) | `F10` menu |
 |---|---|---|---|
-| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
-| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | Series X | auto | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
+| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | Series S *(or Series X with a budget)* | 3000 (with Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **Series S** | auto (≈2500 on 8 GB cards) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
+| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **6 GB profile (1080p)** in the launcher | applied by the profile | DLSS Performance, close browsers/overlays |
 
 > [!NOTE]
-> **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
->
-> **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
+> **Always start from the launcher** (or the package's `.bat` profiles). It passes the cache and data folders, `bin\dlss` and `bin\fsr` to the runtime. `bin\vespera.exe` started by itself does not get them; see section 5 for starting it another way.
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+On a GPU's first start (or after deleting `cache\`), **all keyboard, mouse, and controller input is held** until the pipeline counter at the top of the window reaches 100%. The launcher shows the start's progress meanwhile. Once `logs\play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
-your controller, keyboard, and mouse will immediately work!
+your controller, keyboard, and mouse work at once.
 
 Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
 ---
 
-## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
+## 3. Updating GPU Drivers, Moving the Cache, or Updating Vespera
 
-- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
-- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
-- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
-- **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
+- **Driver updates:** Native Windows pipeline caches are scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so a driver update makes a fresh folder without colliding with old blobs. You can delete older driver folders to reclaim disk space.
+- **Moving the cache or the data:** in the launcher, **Advanced** → the cache and data folders.
+- **Updating Vespera:** the launcher checks the project's releases, and **Update to …** installs a new version only when you accept it and its signature is the project's. `launcher.ini`, `cache\`, `data\`, `logs\` and `screenshots\` are never touched.
+- **Deleting `cache\` never touches your saves** — saves live in `data\`.
 
 ---
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Larp)
+## 4. Migrating Game Saves (Darner / VIctory / FoxHound / Larp ↔ Vespera)
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+Saves are **100% compatible** across Darner, VIctory, FoxHound, Larp and Vespera because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
 
 1. **Close the game completely.**
 2. Open your source save directory:
@@ -112,44 +109,29 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
 4. Paste both folders into the active data directory's `7952987A` folder:
-   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
-   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+   - **The Vespera launcher's default:** `Vespera\data\7952987A\saves\` and `Vespera\data\7952987A\storage\`.
+   - **Another data folder** (launcher → Advanced, or `LARP_DATA_DIR`): `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`.
 
 
 
 > [!IMPORTANT]
-> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
+> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Vespera\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
 
 ---
 
-## 5. Using `larp` Inside AmericasLauncher (Optional)
+## 5. The Vespera Launcher
 
-Larp does not require an external launcher, but if you want to build and launch LarpCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Vespera ships its own launcher, `vespera-launcher.exe`, at the root of the package. No external launcher, Git, Rust or build tools are needed to play: the package already holds `bin\vespera.exe` and everything it reads.
 
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "larp",
-     "name": "LarpCity",
-     "gitUrl": "https://github.com/larpcity/larp.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p larp"
-     ],
-     "exe": "target\\release\\larp.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
-     "recommended": {}
-   }
-   ```
-4. To skip the intro video as the package's `series-x.cmd` / `series-s.cmd` do, end `launchArgs` with ` -- -skipToIIS`: `"launchArgs": "run \"{gameExe}\" --execute -- -skipToIIS"` (everything after `--` goes to the game). Leave it out to keep the intro.
-5. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+What the launcher does for you:
+
+1. **First start:** a short setup window picks the language, your copy of the game (`game_scarlett_master.exe` or the folder that holds it), the console profile and the controls. It reads your PC (GPU, VRAM, RAM, threads) and applies the recommended settings once; the settings you change yourself are kept on later starts.
+2. **Play:** it starts `bin\vespera.exe run "<game>" --execute` with the console profile and stream budget you chose. It passes the cache and data folders (`LARP_CACHE_DIR`, `LARP_DATA_DIR`) and the `bin\dlss` and `bin\fsr` folders when they are there. `bin\shader-replace` beside `vespera.exe` is found on its own. The first start of a GPU prepares its shaders and can take several minutes. The game's intro plays only then, unless you choose otherwise.
+3. **Profiles:** **6 GB profile (1080p)** applies the settings tested on 6 GB cards. **Advanced...** holds the rest: the folders, Streamline, a custom `controls.ini`, pipeline preloading and extra `LARP_*` variables.
+4. **Reports:** **Prepare logs to report** makes a ZIP of the logs (`zip-logs`, without your Windows user name), shows it in its folder and copies your PC's details. Attach it on Telegram or Fluxer.
+5. **Updates:** **Check for update** reads the project's GitHub releases. A new version installs only if you accept it and its digital signature is the project's.
+
+Starting `bin\vespera.exe` yourself (a script, another launcher) works too. Then set `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH` and `LARP_FSR_PATH` to the package's folders if you run it from elsewhere, and add ` -- -skipToIIS` to skip the intro (everything after `--` goes to the game).
 
 ---
 
@@ -157,26 +139,22 @@ Larp does not require an external launcher, but if you want to build and launch 
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
-
-```powershell
-$env:LARP_MFG_UNLOCKER = '1'
-```
+The package carries MFG Unlocker (`bin\mfg\MFGUnlocker.dll`) and Streamline (`bin\streamline\`). Turn it on in the launcher (**Advanced → MFG Unlocker**, offered on an RTX 20 or 30) or with **Start → MFG Unlocker** in the `F10` menu. Both set `LARP_MFG_UNLOCKER=1` for the next start.
 
 You do not also have to set `LARP_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, larp picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LARP_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
 
 On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then.
 
 1. **Unlocker DLL (external).** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
-   - `<exe dir>\mfg\` (for example `Larp\bin\mfg\`)
-   - `<exe dir>\..\mfg\` (for example `Larp\mfg\`)
+   - `<exe dir>\mfg\` (the package's `bin\mfg\`)
+   - `<exe dir>\..\mfg\`
    - `%LOCALAPPDATA%\larp\mfg\`
    - `%LOCALAPPDATA%\larp\mfg-unlocker\`
    - `%LOCALAPPDATA%\darner\mfg\`
    - `%LOCALAPPDATA%\darner\mfg-unlocker\`
-   - then `<exe dir>\winmm.dll` (beside `larp.exe`)
+   - then `<exe dir>\winmm.dll` (beside `vespera.exe`)
 
-   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
+   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `vespera.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
 
 2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
