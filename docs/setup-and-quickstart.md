@@ -122,34 +122,19 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 ---
 
-## 5. Using `larp` Inside AmericasLauncher (Optional)
+## 5. The Vespera Launcher
 
-Larp does not require an external launcher, but if you want to build and launch LarpCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Vespera ships its own launcher, `vespera-launcher.exe`, at the root of the package. No external launcher, Git, Rust or build tools are needed to play: the package already holds `bin\vespera.exe` and everything it reads.
 
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "larp",
-     "name": "LarpCity",
-     "gitUrl": "https://github.com/larpcity/larp.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p larp"
-     ],
-     "exe": "target\\release\\larp.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
-     "recommended": {}
-   }
-   ```
-4. To skip the intro video as the package's `series-x.cmd` / `series-s.cmd` do, end `launchArgs` with ` -- -skipToIIS`: `"launchArgs": "run \"{gameExe}\" --execute -- -skipToIIS"` (everything after `--` goes to the game). Leave it out to keep the intro.
-5. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+What the launcher does for you:
+
+1. **First start:** a short setup window picks the language, your copy of the game (`game_scarlett_master.exe` or the folder that holds it), the console profile and the controls. It reads your PC (GPU, VRAM, RAM, threads) and applies the recommended settings once; the settings you change yourself are kept on later starts.
+2. **Play:** it starts `bin\vespera.exe run "<game>" --execute` with the console profile and stream budget you chose. It passes the cache and data folders (`LARP_CACHE_DIR`, `LARP_DATA_DIR`) and the `bin\dlss` and `bin\fsr` folders when they are there. `bin\shader-replace` beside `vespera.exe` is found on its own. The first start of a GPU prepares its shaders and can take several minutes. The game's intro plays only then, unless you choose otherwise.
+3. **Profiles:** **6 GB profile (1080p)** applies the settings tested on 6 GB cards. **Advanced...** holds the rest: the folders, Streamline, a custom `controls.ini`, pipeline preloading and extra `LARP_*` variables.
+4. **Reports:** **Prepare logs to report** makes a ZIP of the logs (`zip-logs`, without your Windows user name), shows it in its folder and copies your PC's details. Attach it on Telegram or Fluxer.
+5. **Updates:** **Check for update** reads the project's GitHub releases. A new version installs only if you accept it and its digital signature is the project's.
+
+Starting `bin\vespera.exe` yourself (a script, another launcher) works too. Then set `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH` and `LARP_FSR_PATH` to the package's folders if you run it from elsewhere, and add ` -- -skipToIIS` to skip the intro (everything after `--` goes to the game).
 
 ---
 
