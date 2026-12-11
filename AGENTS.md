@@ -56,3 +56,8 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## 5. Release Candidates & Revert-First Policy
 - **Soak before tagging stable:** Test release candidates on Windows NVIDIA, Windows AMD, and Linux/Proton (pre-release channels) before cutting a stable tag.
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
+
+## 6. Local Builds: Release Profile Only
+- **Always build and test with `--release`** (`cargo build --release -p larp`, `cargo test --release -p <crate> --lib`). Packages and test builds come from `target\release`.
+- **Never build the debug profile** (`cargo build` / `cargo test` / `cargo check --tests` without `--release`): it fills `target\debug` with tens of GB (29 GB on 2026-12-11, deleted to free disk space). The shared `CARGO_TARGET_DIR` (`D:\GAME_TITLE_DEV\target`) serves every worktree, so one debug run grows it for all.
+- If a `target\debug` folder appears, it can be deleted at any time; nothing ships from it.
