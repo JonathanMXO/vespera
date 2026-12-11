@@ -264,9 +264,10 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page starts with restarting and quitting the game, and ends with the menu's
+    // style (the way to the new look) and the export and import of the settings.
     if page == TAB_PICTURE {
+        list.splice(0..0, [RESTART_ROW, QUIT_ROW]);
         list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
     list
@@ -277,10 +278,13 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// Restarting and quitting the game, the first rows of the classic panel's first page.
+const RESTART_ROW: usize = usize::MAX - 3;
+const QUIT_ROW: usize = usize::MAX - 4;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= QUIT_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -584,7 +588,26 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    // A second Enter on restart or quit, right after the first asked for it, does it.
+    let armed = |s: &State, key: &str| s.menu.note.as_deref() == Some(larp_core::i18n::text(key));
+    let (armed_restart, armed_quit) = (armed(s, "look.restart.again"), armed(s, "look.quit.again"));
     s.menu.note = None;
+    if o == RESTART_ROW && act & CONFIRM != 0 {
+        if !armed_restart {
+            s.menu.note = Some(larp_core::i18n::text("look.restart.again").to_owned());
+        } else if !super::extra::restart() {
+            s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
+        }
+        return;
+    }
+    if o == QUIT_ROW && act & CONFIRM != 0 {
+        if !armed_quit {
+            s.menu.note = Some(larp_core::i18n::text("look.quit.again").to_owned());
+        } else {
+            super::extra::quit();
+        }
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -1327,6 +1350,8 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                RESTART_ROW => ("look.restart.label", "look.restart.value", "menu.when.now"),
+                QUIT_ROW => ("look.quit.label", "look.quit.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -1386,6 +1411,8 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(RESTART_ROW)) => wrap(larp_core::i18n::text("look.restart.about"), (COLUMNS - 2) as usize),
+        (None, Some(QUIT_ROW)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1572,6 +1599,28 @@ mod dialog_cap_tests {
         let s = super::super::state().take().expect("the installed state");
         super::super::set_menu_open(false);
         s
+    }
+
+    /// The classic panel's first page starts with restarting and quitting the game, and each asks
+    /// for a second Enter (nothing is done on the first).
+    #[test]
+    fn the_classic_panel_starts_with_restart_and_quit_and_each_asks_again_first() {
+        install(Menu::default());
+        let mut s = take_state();
+        assert!(classic(&s));
+        assert_eq!(on_page(&s, TAB_PICTURE)[..2], [RESTART_ROW, QUIT_ROW]);
+        assert!(!on_page(&s, TAB_UNTESTED).contains(&RESTART_ROW));
+        for (row, again) in [(0, "look.restart.again"), (1, "look.quit.again")] {
+            s.menu.page = TAB_PICTURE;
+            s.menu.cursor[TAB_PICTURE] = row;
+            s.menu.note = None;
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text(again)));
+            // Moving away and back disarms it.
+            act_on(&mut s, DOWN);
+            act_on(&mut s, UP);
+            assert_eq!(s.menu.note, None);
+        }
     }
 
     /// The wait after the dialog ends at its cap while a key is still down:
