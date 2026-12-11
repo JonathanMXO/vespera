@@ -904,6 +904,7 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let to = available_upscaler(s, o, to);
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -946,6 +947,62 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+}
+
+/// For the upscaler's row: an upscaler this run has not got (DLSS on a card that is not
+/// NVIDIA's, DittoSR without its folder) is passed over to the next one in the direction the
+/// pick moved, and the menu says why. Other rows, and picks that are there, stay `to`.
+fn available_upscaler(s: &mut State, o: usize, to: Pick) -> Pick {
+    let def = s.opts[o].def;
+    if def.target != Target::Upscaler {
+        return to;
+    }
+    let gone = |pick: Pick| pick.is_some_and(|i| larp_gpu::dlss::is_missing(def.choices[i].value as u32));
+    if !gone(to) {
+        return to;
+    }
+    let (now, asked) = (index(s.opts[o].wanted), index(to));
+    let at = past_missing(def.choices.len() + 1, now, asked, |i| gone(pick(i)));
+    let name = match def.choices[asked - 1].text {
+        "dlss" => "DLSS",
+        "fsr" => "FSR",
+        "dittosr" => "DittoSR",
+        other => other,
+    };
+    s.menu.note = Some(larp_core::i18n::format("menu.upscaler_missing", &[&name]));
+    pick(at)
+}
+
+/// Of `n` values (indices as [`index`] counts), the first after `asked` that is not `gone`, in
+/// the direction the pick moved from `now` (back when `asked` is the one before it, else
+/// forward); `now` if every other is gone.
+fn past_missing(n: usize, now: usize, asked: usize, gone: impl Fn(usize) -> bool) -> usize {
+    let back = asked == (now + n - 1) % n;
+    let mut at = asked;
+    for _ in 0..n {
+        at = if back { (at + n - 1) % n } else { (at + 1) % n };
+        if !gone(at) {
+            return at;
+        }
+    }
+    now
+}
+
+#[cfg(test)]
+mod upscaler_tests {
+    use super::past_missing;
+
+    #[test]
+    fn a_missing_upscaler_is_passed_over_in_the_direction_the_pick_moved() {
+        // default, off, dlss, fsr, dittosr; DLSS and DittoSR missing (an AMD card without DittoSR)
+        let gone = |i: usize| i == 2 || i == 4;
+        assert_eq!(past_missing(5, 1, 2, gone), 3, "right from off goes past DLSS to FSR");
+        assert_eq!(past_missing(5, 3, 2, gone), 1, "left from FSR goes past DLSS to off");
+        assert_eq!(past_missing(5, 3, 4, gone), 0, "right from FSR goes past DittoSR to the default");
+        assert_eq!(past_missing(5, 0, 4, gone), 3, "left from the default goes past DittoSR to FSR");
+        assert_eq!(past_missing(5, 0, 2, gone), 3, "a pick from the list goes forward");
+        assert_eq!(past_missing(3, 1, 2, |i| i != 1), 1, "nothing else there: it stays");
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
