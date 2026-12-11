@@ -189,7 +189,7 @@ namespace Larp
             { "Perfil de 6 GB aplicado: DLSS en Rendimiento, {0} fps y generación de fotogramas {1}.",
               "6 GB profile applied: DLSS on Performance, {0} fps and frame generation {1}." },
             { "desactivada", "off" },
-            { "Capturas", "Screenshots" }, { "Registros", "Logs" }, { "generación {0}", "frame generation {0}" },
+            { "Capturas", "Screenshots" }, { "recomendado", "recommended" }, { "experimental", "experimental" }, { "Registros", "Logs" }, { "generación {0}", "frame generation {0}" },
             { "Prioridad del proceso", "Process priority" },
             { "Prioridad que Windows da a Vespera. Una prioridad mayor puede estabilizar los tiempos entre fotogramas si hay otros programas activos.",
               "The priority Windows gives Vespera. A higher one can steady frame times while other programs run." },

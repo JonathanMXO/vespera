@@ -135,6 +135,7 @@ namespace Larp
         public Kind Kind;
         public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
         public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
+        public string Recommended;   // the value recommended for this PC (Recommended.For), tagged in the list (null: none)
         public Func<Store, string[]> NamesFor;   // names that depend on another row's value (null: Names stay)
         public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
@@ -250,6 +251,17 @@ namespace Larp
         public static readonly Color AccentPurple = Color.FromArgb(157, 78, 221);// Vice electric purple
         public static readonly Color AccentSoft = Color.FromArgb(240, 146, 206); // soft pink headings
         public static readonly Color OnAccent = Color.FromArgb(255, 255, 255);   // crisp white on neon gradient
+        public static readonly Color Good = Color.FromArgb(84, 222, 160);        // done, recommended
+        public static readonly Color Caution = Color.FromArgb(255, 183, 77);     // a problem, experimental
+
+        // A list tag's colour by what it says: recommended green, experimental amber, the default grey, others pink.
+        public static Color TagColour(string tag)
+        {
+            if (tag.IndexOf(L.T("recomendado"), StringComparison.OrdinalIgnoreCase) >= 0) return Good;
+            if (tag.IndexOf(L.T("experimental"), StringComparison.OrdinalIgnoreCase) >= 0) return Caution;
+            if (tag == L.T("predeterminado")) return Dim;
+            return AccentSoft;
+        }
 
         // The launcher's own type: Bahnschrift (Windows 10 and 11), condensed and sporty, for names, titles and buttons;
         // Segoe UI for the longer texts, which read better in it. Where Bahnschrift is missing, Segoe UI.
@@ -394,6 +406,24 @@ namespace Larp
             if (inSection)
                 using (SolidBrush b = new SolidBrush(GlassFill))
                     g.FillRectangle(b, new Rectangle(0, 0, c.Width, c.Height));
+            // The row under the mouse: its band, behind the row's label and control.
+            for (Control p = c; p != null && p != f; p = p.Parent)
+            {
+                OptionsPanel rows = p as OptionsPanel;
+                if (rows == null || rows.Band.IsEmpty) continue;
+                Point at = rows.PointToClient(c.PointToScreen(Point.Empty));
+                Rectangle band = rows.Band;
+                band.Offset(-at.X, -at.Y);
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath round = Round(band, S(6)))
+                using (LinearGradientBrush fill = new LinearGradientBrush(band, Color.FromArgb(46, Accent), Color.FromArgb(8, AccentPurple), 0f))
+                    g.FillPath(fill, round);
+                g.SmoothingMode = was;
+                using (SolidBrush bar = new SolidBrush(Accent))
+                    g.FillRectangle(bar, new Rectangle(band.X, band.Y + S(6), Math.Max(2, S(3)), band.Height - S(12)));
+                break;
+            }
         }
 
         // The colour behind a control: its nearest parent's that is not see-through.
@@ -651,6 +681,53 @@ namespace Larp
             }
         }
 
+        // A gamepad (the game's settings).
+        public static void GamepadMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                using (GraphicsPath body = new GraphicsPath())
+                {
+                    body.AddLines(Pts(r, 0.30f, 0.26f, 0.70f, 0.26f, 0.86f, 0.32f, 0.98f, 0.72f, 0.88f, 0.84f, 0.72f, 0.76f, 0.62f, 0.64f,
+                        0.38f, 0.64f, 0.28f, 0.76f, 0.12f, 0.84f, 0.02f, 0.72f, 0.14f, 0.32f));
+                    body.CloseFigure();
+                    g.DrawPath(p, body);
+                }
+                g.DrawLine(p, Pts(r, 0.22f, 0.45f)[0], Pts(r, 0.38f, 0.45f)[0]);
+                g.DrawLine(p, Pts(r, 0.30f, 0.37f)[0], Pts(r, 0.30f, 0.53f)[0]);
+            }
+            float d = Math.Max(2f, r.Width / 8f);
+            using (SolidBrush b = new SolidBrush(ink))
+            {
+                g.FillEllipse(b, r.X + r.Width * 0.66f - d / 2, r.Y + r.Height * 0.40f - d / 2, d, d);
+                g.FillEllipse(b, r.X + r.Width * 0.76f - d / 2, r.Y + r.Height * 0.50f - d / 2, d, d);
+            }
+        }
+
+        // An i in a ring (help).
+        public static void InfoMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                g.DrawEllipse(p, r.X + r.Width * 0.06f, r.Y + r.Height * 0.06f, r.Width * 0.88f, r.Height * 0.88f);
+                g.DrawLine(p, Pts(r, 0.5f, 0.46f)[0], Pts(r, 0.5f, 0.72f)[0]);
+            }
+            float d = Math.Max(2f, r.Width / 7f);
+            using (SolidBrush b = new SolidBrush(ink))
+                g.FillEllipse(b, r.X + r.Width / 2f - d / 2, r.Y + r.Height * 0.30f - d / 2, d, d);
+        }
+
+        // Lines of a list (the variables).
+        public static void ListMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+                foreach (float y in new float[] { 0.24f, 0.5f, 0.76f })
+                {
+                    g.DrawLine(p, Pts(r, 0.10f, y)[0], Pts(r, 0.16f, y)[0]);
+                    g.DrawLine(p, Pts(r, 0.32f, y)[0], Pts(r, 0.92f, y)[0]);
+                }
+        }
+
         // A secondary button with a mark before its text.
         public static Button Button(string text, Action<Graphics, Rectangle, Color> mark)
         {
@@ -716,6 +793,9 @@ namespace Larp
     {
         readonly ButtonKind kind;
         bool hover, down;
+        float heat;   // 0 at rest to 1 under the mouse, eased in and out
+        float pulse;  // Play's slow glow, 0 to 1
+        readonly System.Windows.Forms.Timer ease = new System.Windows.Forms.Timer();
         public bool PlayMark;   // a play triangle before the text
         public Color Brand = Color.Empty;   // a primary button in this colour instead of the accent (a channel's link)
         public Action<Graphics, Rectangle, Color> Mark;   // drawn before the text, in the text's colour
@@ -729,13 +809,32 @@ namespace Larp
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             FlatStyle = FlatStyle.Flat;
             FlatAppearance.BorderSize = 0;
+            ease.Interval = 16;
+            ease.Tick += delegate { Step(); };
         }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        // The hover's light eases in and out (about 0.15 s); Play also glows slowly while it can be pressed.
+        void Step()
+        {
+            float target = hover && Enabled ? 1f : 0f;
+            heat += Math.Sign(target - heat) * 0.12f;
+            if (Math.Abs(target - heat) < 0.12f) heat = target;
+            bool glowing = PlayMark && Enabled && Visible;
+            if (glowing) pulse = (float)((Math.Sin(Environment.TickCount / 700.0) + 1) / 2);
+            if (heat == target && !glowing) ease.Stop();
+            ease.Interval = heat == target && glowing ? 50 : 16;
+            Invalidate();
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); if (PlayMark) ease.Start(); }
+        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Visible && PlayMark) ease.Start(); }
+        protected override void Dispose(bool disposing) { if (disposing) ease.Dispose(); base.Dispose(disposing); }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; ease.Start(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; ease.Start(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) down = true; Invalidate(); base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
-        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnEnabledChanged(EventArgs e) { ease.Start(); Invalidate(); base.OnEnabledChanged(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -754,13 +853,14 @@ namespace Larp
             else if (kind == ButtonKind.Primary)
             {
                 Color from = Brand.IsEmpty ? Theme.Accent : Theme.Mix(Brand, Color.White, 0.10), to = Brand.IsEmpty ? Theme.AccentPurple : Theme.Mix(Brand, Color.Black, 0.22);
-                Color c1 = down ? Theme.Mix(from, Color.Black, 0.16) : hover ? Theme.Mix(from, Color.White, 0.14) : from;
-                Color c2 = down ? Theme.Mix(to, Color.Black, 0.16) : hover ? Theme.Mix(to, Color.White, 0.12) : to;
+                double lift = Math.Max(heat, PlayMark ? pulse * 0.45f : 0f);
+                Color c1 = down ? Theme.Mix(from, Color.Black, 0.16) : Theme.Mix(from, Color.White, 0.14 * lift);
+                Color c2 = down ? Theme.Mix(to, Color.Black, 0.16) : Theme.Mix(to, Color.White, 0.12 * lift);
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (GraphicsPath p = Theme.Round(box, radius))
                 using (LinearGradientBrush grad = new LinearGradientBrush(box, c1, c2, 20f))
-                using (Pen rim = new Pen(hover ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(85, 255, 255, 255), 1f))
+                using (Pen rim = new Pen(Color.FromArgb(85 + (int)(80 * lift), 255, 255, 255), 1f))
                 {
                     g.FillPath(grad, p);
                     g.DrawPath(rim, p);
@@ -770,8 +870,8 @@ namespace Larp
             }
             else if (kind == ButtonKind.Secondary)
             {
-                Color fill = down ? Color.FromArgb(225, Theme.Panel) : hover ? Color.FromArgb(230, Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.24)) : Color.FromArgb(205, Theme.Raised);
-                Color edge = hover ? Theme.BorderHot : Color.FromArgb(180, Theme.Border);
+                Color fill = down ? Color.FromArgb(225, Theme.Panel) : Color.FromArgb(205 + (int)(25 * heat), Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.24 * heat));
+                Color edge = Color.FromArgb(180 + (int)(75 * heat), Theme.Mix(Theme.Border, Theme.BorderHot, heat));
                 Theme.FillRound(g, box, radius, fill, edge);
                 ink = Theme.Text;
             }
@@ -952,7 +1052,7 @@ namespace Larp
 
         public static Color Of(Tone t)
         {
-            return t == Tone.Good ? Color.FromArgb(84, 222, 160) : t == Tone.Warn ? Color.FromArgb(255, 183, 77) : Theme.AccentSoft;
+            return t == Tone.Good ? Theme.Good : t == Tone.Warn ? Theme.Caution : Theme.AccentSoft;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1026,6 +1126,7 @@ namespace Larp
         string TagOf(int i)
         {
             string tag = row.Tags != null ? row.Tags[i] : null;
+            if (row.Values[i] == row.Recommended) return tag == null ? L.T("recomendado") : tag + ", " + L.T("recomendado");
             return row.Values[i] != row.Otherwise ? tag : tag == null ? L.T("predeterminado") : tag + ", " + L.T("predeterminado");
         }
 
@@ -1106,8 +1207,9 @@ namespace Larp
             {
                 int wide = TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(14);
                 Rectangle pill = new Rectangle(x + name + Theme.S(8), line.Y + (line.Height - Theme.S(18)) / 2, wide, Theme.S(18));
-                Theme.FillRound(g, pill, Theme.S(9), Theme.Mix(Theme.Panel, Theme.Dim, 0.25), Color.Empty);
-                TextRenderer.DrawText(g, tag, Theme.Caption, pill, Theme.Dim, flags | TextFormatFlags.HorizontalCenter);
+                Color hue = Theme.TagColour(tag);
+                Theme.FillRound(g, pill, Theme.S(9), Theme.Mix(Theme.Panel, hue, 0.22), Color.FromArgb(150, hue));
+                TextRenderer.DrawText(g, tag, Theme.Caption, pill, Theme.Mix(hue, Color.White, 0.35), flags | TextFormatFlags.HorizontalCenter);
             }
             if (note != null)
                 TextRenderer.DrawText(g, note, Theme.Small, new Rectangle(x, r.Y + Theme.S(24), r.Width - Theme.S(48), Theme.S(18)), Theme.Dim, flags | TextFormatFlags.EndEllipsis);
@@ -1242,6 +1344,16 @@ namespace Larp
                 int x = seg.X + (seg.Width - name - after) / 2;
                 TextRenderer.DrawText(g, Row.Names[i], font, new Rectangle(x, 0, name, Height), !Enabled ? Theme.Faint : i == Picked ? Theme.Text : Theme.Dim, flags | TextFormatFlags.EndEllipsis);
                 if (tag != null) TextRenderer.DrawText(g, tag, Theme.Caption, new Rectangle(x + name + Theme.S(6), 1, after, Height), Theme.Faint, flags);
+                // The value recommended for this PC: a green dot in the segment's corner.
+                if (Enabled && Row.Values[i] == Row.Recommended)
+                {
+                    int dot = Math.Max(4, Theme.S(5));
+                    SmoothingMode was = g.SmoothingMode;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (SolidBrush b = new SolidBrush(Theme.Good))
+                        g.FillEllipse(b, seg.Right - dot - Theme.S(4), seg.Y + Theme.S(4), dot, dot);
+                    g.SmoothingMode = was;
+                }
             }
         }
     }
@@ -1344,15 +1456,20 @@ namespace Larp
     class Section : Panel
     {
         readonly bool hasTitle;
+        readonly Action<Graphics, Rectangle, Color> mark;
 
-        public Section(string title)
+        public Section(string title) : this(title, null) { }
+
+        // `mark`: drawn before the title in place of the accent's bar (null: the bar).
+        public Section(string title, Action<Graphics, Rectangle, Color> mark)
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Surface;
+            this.mark = mark;
             hasTitle = title.Length > 0;
             if (!hasTitle) return;
             Label l = Theme.Label(Theme.Spaced(title.ToUpperInvariant()), Theme.Caption, Theme.AccentSoft);
-            l.Location = new Point(26, 13);
+            l.Location = new Point(mark != null ? 38 : 26, 13);
             Controls.Add(l);
         }
 
@@ -1371,6 +1488,14 @@ namespace Larp
                     g.DrawLine(sheen, inset, 1, Width - inset, 1);
             }
             if (!hasTitle) return;
+            if (mark != null)
+            {
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                mark(g, new Rectangle(Theme.S(15), Theme.S(12), Theme.S(16), Theme.S(16)), Theme.Accent);
+                g.SmoothingMode = was;
+                return;
+            }
             Rectangle pill = new Rectangle(Theme.S(16), Theme.S(14), Math.Max(3, Theme.S(3)), Theme.S(13));
             using (LinearGradientBrush b = new LinearGradientBrush(pill, Theme.Accent, Theme.AccentPurple, 90f))
                 g.FillRectangle(b, pill);
@@ -1411,7 +1536,7 @@ namespace Larp
         readonly Label heading, body;
         readonly GlassScroll scroll = new GlassScroll();
 
-        public HelpPane() : base(L.T("Ayuda"))
+        public HelpPane() : base(L.T("Ayuda"), Theme.InfoMark)
         {
             heading = Theme.Label("", Theme.Strong, Theme.Text);
             heading.AutoSize = false; heading.AutoEllipsis = true;
@@ -1476,6 +1601,23 @@ namespace Larp
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         public const int LabelWidth = 224, RowPitch = 32;
         readonly Action changed;
+        readonly List<Control[]> rowControls = new List<Control[]>();
+        int hot = -1;
+
+        // The band of the row under the mouse, in this panel's pixels (empty: none).
+        public Rectangle Band
+        {
+            get { return hot < 0 ? Rectangle.Empty : new Rectangle(0, rowControls[hot][1].Top - Theme.S(2), Width, rowControls[hot][1].Height + Theme.S(4)); }
+        }
+
+        void Hover(int row)
+        {
+            if (hot == row) return;
+            hot = row;
+            Invalidate(true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { Theme.PaintBehind(e.Graphics, this); }
 
         // `changed`: after a row's new value is in the store. Every window's panel writes the game's
         // settings.ini there (a panel that did not lost its choice to the file's old value: Advanced, 1.2.x).
@@ -1498,7 +1640,7 @@ namespace Larp
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
                 l.AutoSize = false;
                 l.AutoEllipsis = true;
-                l.SetBounds(0, y + 4, labelWidth - 10, 22);
+                l.SetBounds(10, y + 4, labelWidth - 18, 22);
                 Controls.Add(l);
                 Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
                 c.SetBounds(labelWidth, y, width - labelWidth, 28);
@@ -1511,6 +1653,12 @@ namespace Larp
                 };
                 c.MouseUp += reset;
                 l.MouseUp += reset;
+                int index = rowControls.Count;
+                rowControls.Add(new Control[] { l, c });
+                EventHandler enter = delegate { Hover(index); };
+                EventHandler leave = delegate { if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) Hover(-1); };
+                l.MouseEnter += enter; c.MouseEnter += enter;
+                l.MouseLeave += leave; c.MouseLeave += leave;
                 Controls.Add(c);
                 picks[o.Key] = pick;
                 y += RowPitch;

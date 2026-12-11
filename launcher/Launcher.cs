@@ -614,7 +614,7 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
                 new string[] { "No", "Sí" },
-                "Incluido con Vespera (bin\\mfg). Da la generación de fotogramas DLSS a las RTX 20 y 30 (experimental). Las RTX 40 y 50 ya la tienen. Si el juego falla o se ve mal, desactívalo.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+                "Incluido con Vespera (bin\\mfg). Da la generación de fotogramas DLSS a las RTX 20 y 30 (experimental). Las RTX 40 y 50 ya la tienen. Si el juego falla o se ve mal, desactívalo.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" }, Tags = new string[] { null, "experimental" } });
             list.Add(new Opt(Group.Advanced, "priority", "Prioridad del proceso", "normal",
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Superior", "Alta" },
@@ -637,6 +637,13 @@ namespace Larp
                 o.Names = L.All(o.Names);
                 o.Notes = L.All(o.Notes);
                 o.Tags = L.All(o.Tags);
+            }
+            // What this PC is recommended (the first start's picks): tagged in the lists, a dot on the segments.
+            string pc;
+            foreach (KeyValuePair<string, string> pick in Recommended.For(out pc))
+            {
+                Opt o = list.Find(x => x.Key == pick.Key);
+                if (o != null) o.Recommended = pick.Value;
             }
             return list.ToArray();
         }
@@ -1107,7 +1114,7 @@ namespace Larp
             EventHandler sayCaptures = delegate { help.Set(L.T("Abrir capturas"), captureShortcut); };
             captures.Enter += sayCaptures;
             captures.MouseEnter += sayCaptures;
-            Section gameCard = new Section(L.T("Juego"));
+            Section gameCard = new Section(L.T("Juego"), Theme.GamepadMark);
             gameBox = PathRow(gameCard, L.T("Ejecutable"), pad, 38, w, PickGame);
             EventHandler sayGame = delegate { help.Set(L.T("Ejecutable"), GameExe.Hint()); };
             gameBox.Enter += sayGame;
@@ -1116,7 +1123,7 @@ namespace Larp
             main.Location = new Point(pad, 38 + 34);
             gameCard.Controls.Add(main);
             gameCard.SetBounds(m, top, leftW, main.Bottom + 18);
-            Section pictureCard = new Section(L.T("Imagen"));
+            Section pictureCard = new Section(L.T("Imagen"), Theme.PictureMark);
             picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture), Push);
             picture.Location = new Point(pad, 38);
             pictureCard.Controls.Add(picture);
@@ -1381,7 +1388,7 @@ namespace Larp
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
             l.AutoSize = false;
             l.AutoEllipsis = true;
-            l.SetBounds(x, y + 4, labelWidth - 10, 22);
+            l.SetBounds(x + 10, y + 4, labelWidth - 18, 22);
             FieldBox field = new FieldBox(false);
             field.Box.ReadOnly = true;
             const int btnW = 92;
@@ -1649,7 +1656,7 @@ namespace Larp
             Theme.Header(this, m, 20, L.T("AJUSTES AVANZADOS"), L.T("Opciones técnicas de memoria, vídeo, entrada y rutas de Vespera"));
 
             HelpPane help = new HelpPane();
-            Section rows = new Section(L.T("Ajustes avanzados"));
+            Section rows = new Section(L.T("Ajustes avanzados"), Theme.GearMark);
             GlassScroll rowsScroll = new GlassScroll();
             rowsScroll.SetBounds(pad - 4, 38, w + 8, rowsH - 52);
             int innerW = w - 18;
@@ -1659,7 +1666,7 @@ namespace Larp
             rows.Controls.Add(rowsScroll);
             rows.SetBounds(m, top, leftW, rowsH);
 
-            Section folders = new Section(L.T("Carpetas y archivos"));
+            Section folders = new Section(L.T("Carpetas y archivos"), Theme.FolderMark);
             cacheBox = MainForm.PathRow(folders, L.T("Caché"), pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", L.T("Carpeta de cachés de Vespera (shaders y pipelines compilados). Cancela para volver al valor por defecto.")); });
             dataBox = MainForm.PathRow(folders, L.T("Datos"), pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", L.T("Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto.")); });
             streamlineBox = MainForm.PathRow(folders, L.T("SDK de Streamline"), pad, 38 + 68, w, pathLabelW, PickStreamline);
@@ -1668,7 +1675,7 @@ namespace Larp
 
             help.Place(m + leftW + gap, top, helpW, rowsH);
 
-            Section extraCard = new Section(L.T("Variables extra"));
+            Section extraCard = new Section(L.T("Variables extra"), Theme.ListMark);
             FieldBox extraField = new FieldBox(true);
             extraBox = extraField.Box;
             extraBox.ScrollBars = ScrollBars.Vertical;
