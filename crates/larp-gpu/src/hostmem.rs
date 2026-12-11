@@ -465,6 +465,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
+    if let Some(earlier) = crate::poolheap::earlier() {
+        tracing::info!("alias pool: {earlier}");
+    }
     let [buffer_heaps, buffer_heaps_empty, buffer_heaps_free] = crate::heaps::card_heaps();
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \

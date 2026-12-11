@@ -99,6 +99,8 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// Host copies placed in its heaps so far: textures, buffers.
+    placed: [u64; 2],
 }
 
 #[derive(Default)]
@@ -109,9 +111,24 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// The heaps of layouts dropped ([`place`]) that something placed in
+    /// them still held at the last look ([`earlier`]).
+    earlier: Vec<Earlier>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
+
+/// A heap of a dropped layout, watched until nothing but this holds it: a
+/// heap of the pool goes with the last resource placed in it, so one held
+/// past its placement is the card's memory of a frame reset ago. Seen: a 6
+/// GB card's pool at 499, 1011 and 1545 MB after two resets (2026-12-10).
+struct Earlier {
+    heap: ID3D12Heap,
+    placement: u64,
+    bytes: u64,
+    /// What its layout placed in it: textures, buffers.
+    placed: [u64; 2],
+}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -162,7 +179,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, desc);
+    let found = place(address, desc, 0);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -172,7 +189,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(address, &buffer_desc(size), 1);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -187,19 +204,100 @@ pub(crate) fn refused() {
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
+/// The private data a placed resource holds its heap by ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            note_held(resource, heap);
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
             false
         }
     }
+}
+
+/// A host copy placed in a heap of the pool, alive on our side: its
+/// texture (`crate::resource` `HostTexture`) or buffer copy
+/// (`crate::shadow`) keeps one until it drops. With [`earlier`]: what still
+/// holds a heap of a placement before this one is ours or a reference held
+/// elsewhere (the memory line names both).
+pub(crate) struct Holder {
+    id: u64,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        HOLDERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+/// The holders alive, by id: the placement of their heap, kind (0 a
+/// texture, 1 a buffer) and what they are.
+static HOLDERS: Mutex<BTreeMap<u64, (u64, usize, String)>> = Mutex::new(BTreeMap::new());
+
+/// Resources [`hold`] made hold a heap of a layout, not yet taken by
+/// [`holder`]: the resource (its address) and the layout's placement.
+static JUST_HELD: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+fn note_held(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    use windows::core::Interface;
+    let placement = state().as_ref().and_then(|s| {
+        s.layouts.iter().find(|l| l.heaps.iter().any(|h| h.as_raw() == heap.as_raw())).map(|l| l.placement)
+    });
+    if let Some(placement) = placement {
+        let mut just = JUST_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        just.retain(|j| j.0 != resource.as_raw() as usize);
+        // (Bounded: one is taken right after it is noted.)
+        if just.len() >= 64 {
+            just.remove(0);
+        }
+        just.push((resource.as_raw() as usize, placement));
+    }
+}
+
+/// The holder for `resource` if [`hold`] just made it hold a heap of the
+/// pool's layouts (`None` for a heap of `crate::ownedslab`'s, or one made
+/// on its own). `kind`: 0 a texture, 1 a buffer.
+pub(crate) fn holder(resource: &ID3D12Resource, kind: usize, what: impl FnOnce() -> String) -> Option<Holder> {
+    use windows::core::Interface;
+    let placement = {
+        let mut just = JUST_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let at = just.iter().position(|j| j.0 == resource.as_raw() as usize)?;
+        just.remove(at).1
+    };
+    Some(register(placement, kind, what()))
+}
+
+fn register(placement: u64, kind: usize, what: String) -> Holder {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    HOLDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (placement, kind, what));
+    Holder { id }
+}
+
+/// Of the holders alive whose heap is of `placement`: textures, buffers
+/// and the first few named.
+fn holders_of(placement: u64) -> ([u64; 2], Vec<String>) {
+    let holders = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0u64; 2];
+    let mut named = Vec::new();
+    for (p, kind, what) in holders.values() {
+        if *p == placement {
+            n[*kind] += 1;
+            if named.len() < 6 {
+                named.push(what.clone());
+            }
+        }
+    }
+    (n, named)
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -225,7 +323,8 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `kind`: 0 a texture, 1 a buffer (for [`Layout::placed`]).
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -236,9 +335,18 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
-        // them.
+        // them (watched: [`earlier`]).
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        let (kept, gone): (Vec<Layout>, Vec<Layout>) =
+            std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
+        s.layouts = kept;
+        for l in gone {
+            for heap in l.heaps {
+                // SAFETY: a plain query of a live heap.
+                let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+                s.earlier.push(Earlier { heap, placement: l.placement, bytes, placed: l.placed });
+            }
+        }
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
@@ -256,7 +364,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    let layout = s.layouts.iter_mut().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -265,7 +373,119 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    let found = (layout.heaps[place.heap].clone(), place.offset);
+    layout.placed[kind] += 1;
+    Some(found)
+}
+
+/// Lets go of the heaps of dropped layouts nothing placed in them holds any
+/// more (once a second: `crate::host` `sweep`), so that watching them keeps
+/// none much past its last resource.
+pub(crate) fn let_go_earlier() {
+    let away: Vec<usize> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.earlier.retain(|e| crate::host::references(&e.heap) > 1);
+        s.earlier.iter().filter_map(|e| identity(&e.heap)).collect()
+    };
+    if away.is_empty() {
+        return;
+    }
+    // At most every 5 s while a heap of an earlier placement is held: the
+    // look goes through every slot of the title's view heaps.
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let (slots, resources) =
+        crate::descriptor::host::let_go_stale(&|r: &ID3D12Resource| heap_of(r).is_some_and(|h| away.contains(&h)));
+    if slots > 0 {
+        STALE[0].fetch_add(slots, Relaxed);
+        STALE[1].fetch_add(resources, Relaxed);
+        tracing::info!(
+            slots,
+            resources,
+            "alias pool: slots of the title's view heaps whose views had ended still showed copies in heaps of \
+             earlier placements: made null, so those copies and their heaps can go"
+        );
+    }
+}
+
+/// Since the start: the title's view slots [`let_go_earlier`] made null,
+/// and the resources they kept.
+static STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `object`'s identity: its `IUnknown` (the same for every interface of
+/// one object).
+fn identity(object: &impl windows::core::Interface) -> Option<usize> {
+    use windows::core::Interface;
+    object.cast::<windows::core::IUnknown>().ok().map(|u| u.as_raw() as usize)
+}
+
+/// The identity of the heap a placed resource holds ([`hold`]), if any.
+fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    use windows::core::Interface;
+    let mut size = size_of::<*mut std::ffi::c_void>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a pointer-sized buffer; data set as an interface comes back
+    // as its pointer with a reference taken, released below.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    if raw.is_null() || size as usize != size_of::<*mut std::ffi::c_void>() {
+        return None;
+    }
+    // SAFETY: the interface pointer just returned, with its reference.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+    identity(&unknown)
+}
+
+/// The heaps of dropped layouts that something placed in them still holds:
+/// those nothing else holds any more are let go here (each holder is one
+/// reference: [`hold`]). Returns, for the memory line, how many are held,
+/// their bytes and, for each, its placement, holders and what its layout
+/// placed; nothing when none is.
+pub(crate) fn earlier() -> Option<String> {
+    let mut g = state();
+    let s = g.as_mut()?;
+    // The count less this table's own reference.
+    s.earlier.retain(|e| crate::host::references(&e.heap) > 1);
+    if s.earlier.is_empty() {
+        return None;
+    }
+    let bytes: u64 = s.earlier.iter().map(|e| e.bytes).sum();
+    let each: Vec<String> = s
+        .earlier
+        .iter()
+        .map(|e| {
+            let (ours, named) = holders_of(e.placement);
+            format!(
+                "placement {} {} MB held by {} (its layout placed {} textures, {} buffers; of the holders, our textures \
+                 alive {} and buffer copies {}{})",
+                e.placement,
+                e.bytes >> 20,
+                crate::host::references(&e.heap) - 1,
+                e.placed[0],
+                e.placed[1],
+                ours[0],
+                ours[1],
+                if named.is_empty() { String::new() } else { format!(": {}", named.join(", ")) }
+            )
+        })
+        .collect();
+    Some(format!(
+        "{} heap(s) of earlier placements still held, {} MB: {}; textures kept for the run at the pool's addresses \
+         {} (with a host copy {}); view slots made null so far {} (keeping {} resources)",
+        s.earlier.len(),
+        bytes >> 20,
+        each.join("; "),
+        crate::resource::placed_in_pool()[0],
+        crate::resource::placed_in_pool()[1],
+        STALE[0].load(Relaxed),
+        STALE[1].load(Relaxed),
+    ))
 }
 
 enum Why {
@@ -433,7 +653,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, places, placed: [0; 2] })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -491,3 +711,29 @@ pub(crate) fn report() {
         c[NO_HEAP],
     );
 }
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+
+    /// A heap of an earlier placement names the holders still alive of that
+    /// placement only, and a holder that drops leaves the count (the 6 GB
+    /// card's first placement stayed held by 37 after three frame resets,
+    /// Test #21, 2026-12-10).
+    #[test]
+    fn holders_count_by_placement_and_leave_when_dropped() {
+        let (a, b) = (u64::MAX - 11, u64::MAX - 12);
+        let t = register(a, 0, "texture 1920x1080".into());
+        let u = register(a, 1, "buffer 0x10+0x20".into());
+        let _other = register(b, 0, "texture of another".into());
+        let (n, named) = holders_of(a);
+        assert_eq!(n, [1, 1]);
+        assert_eq!(named.len(), 2);
+        drop(t);
+        assert_eq!(holders_of(a).0, [0, 1]);
+        drop(u);
+        assert_eq!(holders_of(a).0, [0, 0]);
+        assert_eq!(holders_of(b).0, [1, 0]);
+    }
+}
+
