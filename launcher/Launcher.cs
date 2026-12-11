@@ -1041,6 +1041,32 @@ namespace Larp
 
         // "by JonathanMXO" beside a window's title (Theme.Header's, drawn at x, y).
 
+        // This PC's facts for the help card: the card, its memory, the RAM, the threads and its frame generation,
+        // green where they are enough and amber where they are tight (the thresholds the recommendations use).
+        static Chips PcChips(Store store)
+        {
+            Chips chips = new Chips();
+            double vram;
+            string card = Machine.Card(out vram);
+            double ram = Machine.RamGB();
+            int threads = Environment.ProcessorCount, most;
+            string fg = Machine.FrameGeneration(card, vram, store.Get("mfg_unlocker", "off") == "on", out most);
+            if (card != null)
+            {
+                string name = card;
+                foreach (string maker in new string[] { "NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "Intel(R) " })
+                    if (name.StartsWith(maker, StringComparison.OrdinalIgnoreCase)) { name = name.Substring(maker.Length); break; }
+                chips.Add(name, Tone.Info);
+            }
+            if (vram > 0) chips.Add(L.F("{0:0} GB de VRAM", vram), vram < 8 ? Tone.Warn : Tone.Good);
+            if (ram > 0) chips.Add(L.F("{0:0} GB de RAM", ram), ram < 20 ? Tone.Warn : Tone.Good);
+            chips.Add(L.F("{0} hilos", threads), threads < 12 ? Tone.Warn : Tone.Good);
+            chips.Add(fg == "dlss" ? L.F("Generación DLSS hasta {0}x", most) : fg == "fsr" ? L.T("Generación FSR 2x") : L.T("Sin generación de fotogramas"),
+                fg != null ? Tone.Good : Tone.Warn);
+            if (!Machine.RayTracing(card)) chips.Add(L.T("Sin trazado de rayos"), Tone.Warn);
+            return chips;
+        }
+
         // The project's channels, shown as buttons in the main window.
         public const string FluxerUrl = "https://fluxer.gg/i4K1jnZd", TelegramUrl = "https://t.me/+Lcnu3ad0yzgwODMx";
         static readonly Color FluxerBlue = Color.FromArgb(70, 65, 217), TelegramBlue = Color.FromArgb(42, 171, 238);
@@ -1056,6 +1082,7 @@ namespace Larp
         bool quitting;     // closed while the game runs: end with it
         Release release;   // a newer signed release, once a check found one
         bool checking;
+        HelpPane helpPane;   // the window's help card
 
         public MainForm()
         {
@@ -1088,6 +1115,9 @@ namespace Larp
                 Fill();
             };
             HelpPane help = new HelpPane();
+            helpPane = help;
+            help.Idle(L.T("Ajustes de Vespera"), L.T("Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.")
+                + "\n\n" + L.T("Tu equipo (verde: va bien; ámbar: va justo):"), PcChips(store));
             // Under Play, where a player looks after a run that went wrong.
             Button logs = Theme.Button(L.T("Registros"), Theme.FolderMark);
             logs.Click += delegate
@@ -1307,6 +1337,10 @@ namespace Larp
                         {
                             release = found;
                             update.Text = L.F("Actualizar a {0}", found.Version);
+                            // Its news in the help card, where a player reads before pressing.
+                            helpPane.Set(L.F("Nueva versión: Vespera {0}", found.Version),
+                                L.F("Pulsa «Actualizar a {0}» para instalarla. Solo se instala si su firma digital es la del proyecto.", found.Version)
+                                + (string.IsNullOrEmpty(found.Notes) ? "" : "\n\n" + found.Notes));
                             check.Visible = false;
                             update.Visible = true;
                             if (said || status.Text.Length == 0) status.Say(L.F("Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", found.Version), Tone.Good);
@@ -1508,8 +1542,9 @@ namespace Larp
                 string arguments = Settings.Arguments(store, opts, env["LARP_CACHE_DIR"]);
                 if (Settings.Value(store, opts, "close_on_play") == "on")
                 {
-                    Detached.Start(Start(larp, arguments, env), Path.Combine(Store.LogDir, "play.log"), Settings.Value(store, opts, "priority"));
-                    Close();
+                    int pid = Detached.Start(Start(larp, arguments, env), Path.Combine(Store.LogDir, "play.log"), Settings.Value(store, opts, "priority"));
+                    // The launcher shows the start until the game's window is there (at most CloseWait), then closes.
+                    ShowProgress(pid, true);
                     return;
                 }
                 // The last 8 logs are kept.
@@ -1551,6 +1586,7 @@ namespace Larp
                 placed = false;
                 Busy(true);
                 status.Text = L.T("Iniciando Vespera. La primera compilación de shaders puede tardar varios minutos. Registro: ") + logPath;
+                ShowProgress(p2.Id, false);
                 watch.Start();
             }
             catch (Exception e)
@@ -1559,9 +1595,68 @@ namespace Larp
             }
         }
 
+        // ---- the start's progress ----
+
+        LaunchProgress progress;
+        readonly System.Windows.Forms.Timer progressWatch = new System.Windows.Forms.Timer();
+        DateTime progressFrom;
+        public static double CloseWait = 10;   // the tests' launcher closes sooner
+        const double ShadersAfter = 8;
+
+        // Over the window: the start's phases (starting, the shaders, opening the game) until the game's window
+        // shows. `closing`: the launcher closes then, or after CloseWait seconds (it is not needed by the game);
+        // else it stays and the progress goes when the window shows.
+        void ShowProgress(int pid, bool closing)
+        {
+            if (progress == null)
+            {
+                progress = new LaunchProgress();
+                progress.Bounds = ClientRectangle;
+                Controls.Add(progress);
+            }
+            progress.Phase = 0;
+            progress.Visible = true;
+            progress.BringToFront();
+            progressFrom = DateTime.Now;
+            progressWatch.Stop();
+            progressWatch.Interval = 250;
+            progressWatch.Tick -= OnProgressTick;
+            progressWatch.Tick += OnProgressTick;
+            progressPid = pid;
+            progressCloses = closing;
+            progressWatch.Start();
+        }
+
+        int progressPid;
+        bool progressCloses;
+        DateTime windowAt = DateTime.MinValue;
+
+        void OnProgressTick(object sender, EventArgs e)
+        {
+            double since = (DateTime.Now - progressFrom).TotalSeconds;
+            bool gone = false, shown = false;
+            try
+            {
+                using (Process p = Process.GetProcessById(progressPid))
+                {
+                    gone = p.HasExited;
+                    shown = !gone && p.MainWindowHandle != IntPtr.Zero;
+                }
+            }
+            catch (ArgumentException) { gone = true; }
+            catch (InvalidOperationException) { gone = true; }
+            if (shown && progress.Phase < 2) { progress.Phase = 2; windowAt = DateTime.Now; }
+            else if (!shown && progress.Phase == 0 && since >= ShadersAfter) progress.Phase = 1;
+            bool done = gone || (shown && (DateTime.Now - windowAt).TotalSeconds >= 1.5);
+            if (progressCloses && (done || since >= CloseWait)) { progressWatch.Stop(); Close(); return; }
+            if (!progressCloses && done) { progressWatch.Stop(); progress.Visible = false; }
+        }
+
         void Ended(string text, Tone tone)
         {
             watch.Stop();
+            progressWatch.Stop();
+            if (progress != null) progress.Visible = false;
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;

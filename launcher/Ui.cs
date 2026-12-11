@@ -1023,6 +1023,152 @@ namespace Larp
 
     enum Tone { Info, Good, Warn }
 
+    // Over the whole window while the game starts: the mark, the phase in the launcher's type, a neon bar that
+    // runs and the three steps (starting, the shaders, opening the game), the one in hand lit.
+    class LaunchProgress : Control
+    {
+        int phase;
+        readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer();
+
+        public LaunchProgress()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            tick.Interval = 33;
+            tick.Tick += delegate { Invalidate(); };
+        }
+
+        // 0 starting, 1 the shaders, 2 opening the game.
+        public int Phase { get { return phase; } set { phase = Math.Max(0, Math.Min(2, value)); Invalidate(); } }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible) tick.Start(); else tick.Stop();
+        }
+
+        protected override void Dispose(bool disposing) { if (disposing) tick.Dispose(); base.Dispose(disposing); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Form f = FindForm();
+            if (f != null) Theme.PaintFormBackdrop(g, f, Theme.OffsetInForm(this, f));
+            using (SolidBrush veil = new SolidBrush(Color.FromArgb(205, Theme.Back)))
+                g.FillRectangle(veil, ClientRectangle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            int w = Math.Min(Width - Theme.S(48), Theme.S(560)), h = Theme.S(300);
+            Rectangle card = new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
+            Theme.FillRound(g, card, Theme.S(14), Color.FromArgb(235, Theme.Surface), Color.FromArgb(170, Theme.Accent));
+            int logo = Theme.S(56);
+            Theme.Logo(g, new Rectangle(card.X + (w - logo) / 2, card.Y + Theme.S(22), logo, logo));
+            string[] titles = { L.T("Iniciando Vespera"), L.T("Preparando shaders"), L.T("Abriendo el juego") };
+            string[] lines = { L.T("Cargando el traductor, tus ajustes y la copia del juego."),
+                L.T("La primera vez puede tardar varios minutos. Las siguientes, segundos."), L.T("La ventana del juego ya está aquí.") };
+            using (StringFormat centre = new StringFormat { Alignment = StringAlignment.Center })
+            using (SolidBrush text = new SolidBrush(Theme.Text))
+            using (SolidBrush dim = new SolidBrush(Theme.Dim))
+            {
+                g.DrawString(titles[phase], Theme.Head, text, new RectangleF(card.X, card.Y + Theme.S(90), w, Theme.S(40)), centre);
+                g.DrawString(lines[phase], Theme.Help, dim, new RectangleF(card.X + Theme.S(24), card.Y + Theme.S(132), w - Theme.S(48), Theme.S(40)), centre);
+            }
+            // The bar: a lit stretch that runs along the track.
+            Rectangle track = new Rectangle(card.X + Theme.S(40), card.Y + Theme.S(184), w - Theme.S(80), Theme.S(6));
+            Theme.FillRound(g, track, track.Height / 2, Theme.Panel, Color.Empty);
+            double t = (Environment.TickCount % 1600) / 1600.0;
+            int run = track.Width / 3, x = track.X - run + (int)((track.Width + run) * t);
+            Rectangle lit = Rectangle.Intersect(new Rectangle(x, track.Y, run, track.Height), track);
+            if (lit.Width > 2)
+                using (GraphicsPath p = Theme.Round(lit, lit.Height / 2))
+                using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(x, track.Y, run, track.Height), Theme.Accent, Theme.AccentPurple, 0f))
+                    g.FillPath(b, p);
+            // The steps.
+            int y = card.Y + Theme.S(222), step = (w - Theme.S(80)) / 3;
+            for (int i = 0; i < 3; i++)
+            {
+                int cx = track.X + step * i + step / 2, d = Theme.S(i == phase ? 12 : 9);
+                Color c = i < phase ? Theme.Good : i == phase ? Theme.Accent : Theme.Faint;
+                using (SolidBrush b = new SolidBrush(c))
+                    g.FillEllipse(b, cx - d / 2, y - d / 2, d, d);
+                if (i == phase)
+                    using (Pen ring = new Pen(Color.FromArgb(90, Theme.Accent), Theme.S(3)))
+                        g.DrawEllipse(ring, cx - d, y - d, 2 * d, 2 * d);
+                TextRenderer.DrawText(g, titles[i], Theme.Small, new Rectangle(cx - step / 2, y + Theme.S(14), step, Theme.S(20)),
+                    i == phase ? Theme.Text : Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+        }
+    }
+
+    // Facts as pills that wrap on lines, each in the colour of its tone (this PC in the help card).
+    class Chips : Control
+    {
+        readonly List<KeyValuePair<string, Tone>> items = new List<KeyValuePair<string, Tone>>();
+
+        public Chips()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            TabStop = false;
+            Font = Theme.Tag;
+        }
+
+        public void Add(string text, Tone tone) { items.Add(new KeyValuePair<string, Tone>(text, tone)); }
+
+        // Each pill's place at this width, and the height they take.
+        List<Rectangle> Places(Graphics g, out int height)
+        {
+            List<Rectangle> at = new List<Rectangle>();
+            int x = 0, y = 0, h = Theme.S(24), gap = Theme.S(6);
+            foreach (KeyValuePair<string, Tone> i in items)
+            {
+                int w = TextRenderer.MeasureText(g, i.Key, Font, Size.Empty, TextFormatFlags.NoPadding).Width + Theme.S(30);
+                if (x > 0 && x + w > Width) { x = 0; y += h + gap; }
+                at.Add(new Rectangle(x, y, Math.Min(w, Width - 1), h));
+                x += w + gap;
+            }
+            height = items.Count == 0 ? 0 : y + h + 1;
+            return at;
+        }
+
+        public void Fit()
+        {
+            if (!IsHandleCreated) return;
+            using (Graphics g = CreateGraphics())
+            {
+                int height;
+                Places(g, out height);
+                if (Height != height) Height = height;
+            }
+            Invalidate();
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Fit(); }
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (IsHandleCreated) Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintBehind(g, this);
+            int height;
+            List<Rectangle> at = Places(g, out height);
+            for (int n = 0; n < items.Count; n++)
+            {
+                Rectangle r = at[n];
+                Color c = Notice.Of(items[n].Value);
+                Theme.FillRound(g, r, r.Height / 2, Color.FromArgb(60, c), Color.FromArgb(150, c));
+                int d = Theme.S(6);
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush dot = new SolidBrush(c))
+                    g.FillEllipse(dot, r.X + Theme.S(10), r.Y + (r.Height - d) / 2, d, d);
+                g.SmoothingMode = was;
+                TextRenderer.DrawText(g, items[n].Key, Font, new Rectangle(r.X + Theme.S(21), r.Y, r.Width - Theme.S(25), r.Height), Theme.Text,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            }
+        }
+    }
+
     // The window's line of news: a strip of dark glass with a mark of its tone (news, done, a problem) and the
     // text wrapped on its lines, so a long warning is read whole instead of cut. Setting Text says news;
     // Say gives the tone.
@@ -1535,6 +1681,8 @@ namespace Larp
     {
         readonly Label heading, body;
         readonly GlassScroll scroll = new GlassScroll();
+        Control extra;   // shown under the idle text only (the main window's chips of this PC)
+        string idleTitle, idleText;
 
         public HelpPane() : base(L.T("Ayuda"), Theme.InfoMark)
         {
@@ -1546,8 +1694,21 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
-            Set(L.T("Ajustes de Vespera"), L.T("Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto."));
+            idleTitle = L.T("Ajustes de Vespera");
+            idleText = L.T("Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.");
+            Set(idleTitle, idleText);
         }
+
+        // What the card shows while no setting is in hand, with `under` below its text.
+        public void Idle(string title, string text, Control under)
+        {
+            if (extra != null) scroll.Controls.Remove(extra);
+            idleTitle = title; idleText = text; extra = under;
+            if (extra != null) scroll.Controls.Add(extra);
+            Set(title, text);
+        }
+
+        public void ShowIdle() { Set(idleTitle, idleText); }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
         public void Place(int x, int y, int width, int height)
@@ -1562,6 +1723,17 @@ namespace Larp
         {
             int width = Math.Max(60, scroll.Width - SystemInformation.VerticalScrollBarWidth - Theme.S(6));
             if (body.MaximumSize.Width != width || body.MaximumSize.Height != 0) body.MaximumSize = new Size(width, 0);
+            PlaceExtra(width);
+        }
+
+        // The chips under the text, at the text's wrapped height (which changes as the card is placed and scaled).
+        void PlaceExtra(int width)
+        {
+            if (extra == null || !extra.Visible) return;
+            Rectangle want = new Rectangle(0, body.Bottom + Theme.S(12), width, extra.Height);
+            if (extra.Bounds != want) extra.Bounds = want;
+            Chips chips = extra as Chips;
+            if (chips != null) chips.Fit();
         }
 
         public void Set(string title, string text)
@@ -1569,6 +1741,9 @@ namespace Larp
             heading.Text = title;
             body.Text = text;
             scroll.AutoScrollPosition = new Point(0, 0);
+            if (extra == null) return;
+            extra.Visible = title == idleTitle && text == idleText;
+            Wrap();
         }
     }
 
