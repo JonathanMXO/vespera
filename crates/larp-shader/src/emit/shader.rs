@@ -699,6 +699,26 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program an
+        // index without the non-uniform mark is read as one value for the wave first, ahead of
+        // the clamps below, so the driver makes the handle from a scalar. Other stages are left
+        // as they are: there such an index is often a lane's own (a compute thread's), and the
+        // first lane's value gave the other lanes a wrong view. The programs named in
+        // `heap_nonuniform_programs` have every non-constant index marked instead. (From jaxe,
+        // GPL-3.0.)
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
+        let index = if super::lower::heap_first_lane()
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1328,6 +1348,41 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// The `dx.op` calls that making a heap handle emits, in a pixel or compute program, from an
+    /// index loaded per lane or a constant one, on a host taken as `(amd, rdna2)`.
+    fn heap_handle_ops(host: (bool, bool), pixel: bool, constant: bool) -> Vec<String> {
+        let was = crate::emit::lower::TEST_HOST_AMD.replace(Some(host));
+        let ((), ops) = super::recording(|| {
+            let mut s = Shader::new(pixel);
+            if !pixel {
+                s.threads = Some([64, 1, 1]);
+            }
+            let b = s.entry;
+            let index = if constant {
+                s.m.i32(5)
+            } else {
+                let h = s.root_srv_handle(0);
+                let (zero, undef, mask, four) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+                let res_ret = s.t.res_ret;
+                let loaded = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h, zero, undef, mask, four]);
+                s.m.extract(b, loaded, 0)
+            };
+            s.heap_handle(b, index, false, false, (0, 0));
+        });
+        crate::emit::lower::TEST_HOST_AMD.set(was);
+        ops
+    }
+
+    #[test]
+    fn rdna2_pixel_programs_read_a_lane_loaded_heap_index_as_one_value_for_the_wave_and_no_other_host_does() {
+        let first = |ops: &[String]| ops.iter().filter(|o| *o == "waveReadLaneFirst.i32").count();
+        assert_eq!(first(&heap_handle_ops((true, true), true, false)), 1, "RDNA 2, pixel, loaded index");
+        assert_eq!(first(&heap_handle_ops((true, true), true, true)), 0, "a constant index stays");
+        assert_eq!(first(&heap_handle_ops((true, true), false, false)), 0, "compute programs are left as they are");
+        assert_eq!(first(&heap_handle_ops((true, false), true, false)), 0, "RDNA 3 and later");
+        assert_eq!(first(&heap_handle_ops((false, false), true, false)), 0, "NVIDIA and others");
     }
 }
 

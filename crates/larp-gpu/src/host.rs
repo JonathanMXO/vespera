@@ -2749,6 +2749,33 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        // AMD (VendorId 0x1002), before any program is translated: the translation's AMD-only
+        // forms, and those for RDNA 2 under Windows, told by what its driver lacks (byte offset
+        // views, `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`; see `crate::byteviews`).
+        // Other hosts translate as before.
+        let is_amd = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
+        if is_amd {
+            tracing::info!(
+                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host device: AMD GPU: the structure builder's atomics fence UAV memory; on RDNA 2 (no byte offset \
+                 views) pixel programs read heap indices as one value for the wave"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

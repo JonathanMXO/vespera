@@ -2278,6 +2278,80 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the host as AMD and RDNA 2 or not (`Some((amd, rdna2))`),
+    /// whatever [`set_host_amd`] and [`set_host_rdna2`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host as AMD, and as RDNA 2.
+fn host_amd() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
+    (HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed), HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the host GPU is AMD's (`VendorId` 0x1002): the translation's AMD-only forms
+/// ([`bvh_fences_enabled`]), which no other host gets.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card whose driver reports
+/// no byte offset views (`D3D12_OPTIONS22`), as every RDNA 2 card does and no RDNA 3 or 4 one
+/// ([`heap_first_lane`], [`heap_nonuniform_programs`]).
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an atomic of the ray-tracing structure builder (a spilled program) first fences UAV
+/// memory (`dx.op.barrier(2)`): on AMD hosts only. (From jaxe, GPL-3.0.)
+pub fn bvh_fences_enabled() -> bool {
+    host_amd().0
+}
+
+/// Whether a pixel program's heap index without the non-uniform mark is read as one value for
+/// the wave (`WaveReadLaneFirst`) before its handle is made (`Shader::heap_handle`): on AMD
+/// RDNA 2 hosts only. AMD's Windows driver for RDNA 2 makes a wrong address from
+/// `createHandleFromHeap` with an index loaded per lane in a pixel program's divergent code: the
+/// card faults inside the view heap although the index is clamped ("device hung" seconds into
+/// the world; measured by jaxe's testers on an RX 6750 XT). An index without the mark is the
+/// same in every lane by D3D12's rules, so no result changes where they hold. (From jaxe,
+/// GPL-3.0.)
+pub fn heap_first_lane() -> bool {
+    host_amd() == (true, true)
+}
+
+/// Programs whose every non-constant heap index is marked non-uniform (`Shader::heap_handle`),
+/// by hash: on AMD RDNA 2 hosts, 3e28ebd6128bd351, whose lanes of one wave hold different
+/// indices without the mark (a scalar joined behind a per-lane branch) and which faulted on an
+/// RX 6650 XT in the first cutscene and damage effects (jaxe issue #13). A short list: marking
+/// every index of non-pixel programs made AMD's compiler crash on an RX 7800 XT. (From jaxe,
+/// GPL-3.0.)
+pub fn heap_nonuniform_programs() -> &'static [u64] {
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    if heap_first_lane() { RDNA2 } else { &[] }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
+/// Whether the program is being lowered with console lanes in pairs, where a wave operation in
+/// a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -7400,6 +7474,16 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if let Some(live) = live {
+        // AMD (`set_host_amd`): an atomic of the ray-tracing structure builder (a spilled
+        // program) first fences UAV memory, so the leaf and node writes before it are seen by the
+        // other thread groups that read what the atomic hands over. AMD's builder needs it; on
+        // NVIDIA the order already holds. (From jaxe, GPL-3.0.)
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
             let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
@@ -7421,6 +7505,16 @@ impl<'a> Lower<'a> {
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD (`set_host_amd`): an atomic of the ray-tracing structure builder (a spilled
+        // program) first fences UAV memory, so the leaf and node writes before it are seen by the
+        // other thread groups that read what the atomic hands over. AMD's builder needs it; on
+        // NVIDIA the order already holds. (From jaxe, GPL-3.0.)
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -7560,6 +7654,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A UAV memory fence across the device (`dx.op.barrier` mode 2: no thread sync), in the
+    /// block being emitted ([`bvh_fences_enabled`]).
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
