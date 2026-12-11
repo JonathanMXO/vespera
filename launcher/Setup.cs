@@ -65,7 +65,8 @@ namespace Larp
         readonly Store store;
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
-        readonly Label fgNote, status;
+        readonly Label fgNote;
+        readonly Notice status;
         string generator;   // again when MFG Unlocker is turned on
         int most;
         public bool Again;   // the language changed: the window is shown again in it
@@ -85,8 +86,7 @@ namespace Larp
             store.Save();
 
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."));
-            MainForm.ShowAuthor(this, m, 24, L.T("PRIMER INICIO"));
+            Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."), MainForm.Author, full - 50);
             HelpPane help = new HelpPane();
 
             // Language and game: the language row is the Advanced window's (larp's F9 and F10 too), with the two
@@ -185,9 +185,9 @@ namespace Larp
             help.Place(m + leftW + gap, top + pcH + gap, helpW, Math.Max(controls.Bottom - top - pcH - gap, 160));
 
             int foot = Math.Max(controls.Bottom, top + pcH + gap + Math.Max(controls.Bottom - top - pcH - gap, 160)) + 10;
-            status = Theme.Label("", Theme.Small, Theme.AccentSoft);
-            status.AutoSize = false;
-            status.SetBounds(m, foot, full - 260, 34);
+            status = new Notice();
+            status.SetBounds(m, foot, full - 260, 46);
+            foot += 6;
             Button skip = Theme.Button(L.T("Omitir"), false);
             skip.SetBounds(m + full - 250, foot, 110, 34);
             skip.Click += delegate { Done(); };
@@ -195,11 +195,11 @@ namespace Larp
             go.SetBounds(m + full - 130, foot, 130, 34);
             go.Click += delegate
             {
-                if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { status.Text = L.T("Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después."); return; }
+                if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { status.Say(L.T("Selecciona el ejecutable del juego para continuar, u Omitir para hacerlo después."), Tone.Warn); return; }
                 Done();
             };
             Controls.AddRange(new Control[] { basics, graphics, controls, pc, help, status, skip, go });
-            ClientSize = new Size(full + 2 * m, go.Bottom + 18);
+            ClientSize = new Size(full + 2 * m, status.Bottom + 14);
             AcceptButton = go;
             ActiveControl = go;
             ShowGame();
@@ -248,7 +248,7 @@ namespace Larp
             Settings.SelectPath(store, "game_exe", picked);
             store.Save();
             ShowGame();
-            status.Text = warning;
+            status.Say(warning, Tone.Warn);
         }
 
         // What frame generation does here, with the FPS limit picked.
