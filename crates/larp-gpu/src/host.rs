@@ -14497,16 +14497,26 @@ impl Meter {
             crate::reflex::line();
             // (After Reflex's: the card's memory alone comes between the
             // frame line and it.)
+            let prep_us: [u64; PREP_PARTS] = std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed));
+            let prep_copies: [u64; COPY_CLASSES + 1] = std::array::from_fn(|i| PREP_COPIES[i].swap(0, Ordering::Relaxed));
             tracing::info!(
                 "{}",
                 prep_parts_line(
-                    std::array::from_fn(|i| PREP_US[i].swap(0, Ordering::Relaxed)),
+                    prep_us,
                     std::array::from_fn(|i| PREP_OPEN_SENT[i].swap(0, Ordering::Relaxed)),
-                    std::array::from_fn(|i| PREP_COPIES[i].swap(0, Ordering::Relaxed)),
+                    prep_copies,
                     std::array::from_fn(|i| PREP_TEX[i].swap(0, Ordering::Relaxed)),
                     line_frames
                 )
             );
+            if line_frames > 0.0 {
+                crate::rebaradvice::look(
+                    prep_us[PREP_COPY_QUEUE] as f64 / line_frames / 1e3,
+                    prep_copies[CopyClass::Heap as usize] as f64 / line_frames,
+                    draws,
+                    crate::pipeline::making(),
+                );
+            }
             crate::heapfeed::in_place_line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();
@@ -16122,9 +16132,11 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
+            let note = |mapped| crate::rebaradvice::note(mapped, self.adapter_memory(), on_wine());
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
+                note(crate::rebaradvice::Mapped::GpuUpload);
                 Some(Kind::GpuUpload)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
@@ -16138,6 +16150,7 @@ impl Host {
                         "card memory the CPU maps"
                     );
                     crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
+                    note(crate::rebaradvice::Mapped::Cvv);
                     Some(Kind::Cvv)
                 } else {
                     let mib = total >> 20;
@@ -16147,11 +16160,16 @@ impl Host {
                         "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
                     );
                     crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
+                    note(crate::rebaradvice::Mapped::SmallBar { mib });
                     None
                 }
             } else {
                 tracing::info!(supported = false, "card memory the CPU maps");
                 crate::nvapi::note_status("off or unavailable");
+                note(crate::rebaradvice::Mapped::Neither {
+                    nvidia: self.is_discrete_nvidia(),
+                    cvv_tried: crate::nvapi::cvv_asked(),
+                });
                 None
             }
         }))?;

@@ -2095,6 +2095,12 @@ fn lie_line(frames: f64) {
 /// waited for it, and wrote bytes with it let go ([`write_unlocked`]); the
 /// announcements that waited behind an earlier one of the same bytes, and
 /// the card's own ranges that waited for writes cut before them.
+/// Whether the fed heap is written in place (a buffer in card memory the
+/// CPU maps), not fed through the copy queue (`crate::rebaradvice`).
+pub(crate) fn in_place_on() -> bool {
+    IN_PLACE_ON.load(Ordering::Acquire)
+}
+
 pub(crate) fn in_place_line(frames: f64) {
     let c = IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let by = IN_PLACE_BY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));

@@ -53,6 +53,8 @@ pub mod dlss;
 pub mod dlssfg;
 /// A word on screen for frame generation of 3x or more from a low frame rate.
 mod fgadvice;
+/// A word on screen when the fed heap's copies cost real time (Resizable BAR).
+mod rebaradvice;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
