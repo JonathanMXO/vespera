@@ -178,9 +178,10 @@ pub fn run(
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
+    // at most 32 lanes (as the runtime does on such a card); kept when a
+    // device is made later in the run (`larp_gpu::keep_host_max_wave`).
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
-        larp_shader::emit::set_host_max_wave(n);
+        larp_gpu::keep_host_max_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

@@ -2392,6 +2392,27 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
+/// The widest wave [`keep_host_max_wave`] set, which a device made later leaves as it is;
+/// 0 while the device's own is taken.
+static KEPT_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
+
+/// Translates as for a host whose widest wave is `lanes` (`larp translate` with
+/// `LARP_HOST_MAX_WAVE`), whatever device the process makes afterwards. `larp translate` made
+/// one halfway through a run: the replacement for 191ecaed66eea3b1 asks the device for the
+/// driver's version (`shader_replace::apply`), and the device's `WaveLaneCountMax` (32 on an
+/// RTX 4050) then took the place of the 64 asked for, so that the programs translated after it
+/// were translated for waves of 32 (2026-12-11: 139, 165 and 184 programs of LDS meetings in
+/// three runs of one archive asked for 64, 204 in each asked for 32).
+pub fn keep_host_max_wave(lanes: u32) {
+    KEPT_MAX_WAVE.store(lanes, Ordering::Relaxed);
+    larp_shader::emit::set_host_max_wave(lanes);
+}
+
+/// The widest wave the translation takes: the one kept, if any, else the device's.
+fn max_wave_to_set(kept: u32, device: u32) -> u32 {
+    if kept != 0 { kept } else { device }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
@@ -2715,8 +2736,9 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let kept = KEPT_MAX_WAVE.load(Ordering::Relaxed);
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, kept, "host device: wave lanes");
+            larp_shader::emit::set_host_max_wave(max_wave_to_set(kept, o1.WaveLaneCountMax));
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -17489,5 +17511,18 @@ mod settle_tests {
         assert!(super::late(), "settling is skipped with LARP_GPU_TIMING set: nothing to test");
         super::settle_for_fence();
         assert!(super::host_cell().get().is_none(), "a fence wait made the device");
+    }
+}
+
+#[cfg(test)]
+mod kept_max_wave_tests {
+    use super::max_wave_to_set;
+
+    #[test]
+    fn a_kept_wave_width_outlasts_the_device_made_after_it() {
+        assert_eq!(max_wave_to_set(64, 32), 64, "LARP_HOST_MAX_WAVE=64 on an NVIDIA card");
+        assert_eq!(max_wave_to_set(32, 64), 32);
+        assert_eq!(max_wave_to_set(0, 32), 32, "the runtime: the device's own");
+        assert_eq!(max_wave_to_set(0, 64), 64);
     }
 }
