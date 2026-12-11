@@ -529,7 +529,7 @@ namespace Larp
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
             string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
-                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, un tercio de la memoria en otras de menos de 10 GB y el de la consola en las demás."));
+                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, la mitad de la memoria en las de 8 GB, un tercio en las de 4 GB y el de la consola en las de 10 GB o más."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
                 "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
