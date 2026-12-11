@@ -1328,6 +1328,38 @@ mod env_tests {
     }
 
     #[test]
+    fn every_interface_file_of_the_tree_reads_and_the_water_ones_carry_their_translations_samplers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut read = 0;
+        for entry in std::fs::read_dir(&dir).expect("shaders/replace") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_some_and(|e| e == "interface") {
+                super::read_interface(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                read += 1;
+            }
+        }
+        assert!(read >= 7, "{read} interface files");
+        // The water's volumetrics translate only for 32-lane waves (NVIDIA): for waves of 64
+        // (AMD) their replacements take these files, whose samplers are the translation's
+        // for 32-lane hosts, in its order, the fifth a comparison sampler.
+        let words = [
+            [0x92, 0x00c0_0000, 0x1400_0000, 0],
+            [0x92, 0x00c0_0000, 0x1450_0000, 0],
+            [0, 0x00c0_0000, 0x1850_0000, 0],
+            [0x1b6, 0x00c0_0000, 0x1850_0000, 0],
+            [0x3092, 0x00c0_0000, 0x1850_0000, 0],
+            [0x92, 0x00c0_0000, 0x1850_0000, 0],
+        ];
+        for hash in ["6871d6e4b3ac9a10", "926c46bab3b86bd6"] {
+            let f = super::read_interface(&dir.join(format!("{hash}.compute.interface"))).expect(hash);
+            assert_eq!(f.group_base, None, "{hash}");
+            assert!(!f.strides, "{hash}");
+            let samplers: Vec<([u32; 4], bool)> = words.iter().enumerate().map(|(n, &w)| (w, n == 4)).collect();
+            assert_eq!(f.samplers, samplers, "{hash}");
+        }
+    }
+
+    #[test]
     fn a_named_folder_is_taken_without_the_spaces_around_it() {
         // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
         // before `&&`; Windows names never end in a space.
