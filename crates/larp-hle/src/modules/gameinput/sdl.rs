@@ -21,6 +21,14 @@
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
+//!
+//! Sony's pads (DualShock 4, DualSense) are left to the native reader
+//! (`super::playstation`) unless `LARP_DUALSENSE=0`, as with XInput: only it
+//! carries the title's adaptive trigger effects, the light bar, the haptics
+//! and the R2 notch. SDL opened them before, and the native reader never
+//! started (a player's DualSense, 2026-12-11: the triggers did nothing).
+//! SDL's own HID drivers for them are off then, so the two never share a pad;
+//! the native pads take the slots SDL's leave free.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -83,6 +91,29 @@ const AXES: usize = 6;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
+/// Sony's USB vendor id (`super::playstation`).
+const SONY: u16 = 0x054C;
+
+/// With the native reader on: SDL's HID drivers for Sony's pads off, so SDL
+/// neither opens them nor writes to them.
+const NATIVE_HINTS: [(&CStr, &CStr); 2] = [(c"SDL_JOYSTICK_HIDAPI_PS4", c"0"), (c"SDL_JOYSTICK_HIDAPI_PS5", c"0")];
+
+/// Whether Sony's pads are the native reader's (`LARP_DUALSENSE` not 0).
+fn native() -> bool {
+    super::playstation::mode() != super::playstation::Mode::Off
+}
+
+/// Whether SDL leaves the pad of `vendor` to the native reader.
+fn left_to_native(vendor: u16, native: bool) -> bool {
+    native && vendor == SONY
+}
+
+/// The place among the native pads of the one `slot` shows: the slots
+/// before it that SDL leaves free.
+fn native_place(slot: usize, sdl_has: &[bool; PADS]) -> usize {
+    sdl_has[..slot].iter().filter(|&&taken| !taken).count()
+}
+
 const HINTS: [(&CStr, &CStr); 3] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
@@ -138,6 +169,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
 }
 
 impl Api {
@@ -229,26 +261,50 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// The native PlayStation pads, asked for at slot 0's poll.
+    native: Vec<(u64, PadState)>,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
-            self.packets.gone(slot);
-            return None;
-        };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        let pads = *lock(&self.shared.pads);
+        if let Some(pad) = pads[slot] {
+            host::ps_slot(slot, u64::MAX);
+            self.packets.read(slot, pad.changes, pad.down, &pad.state);
+            return Some(pad.state);
+        }
+        self.packets.gone(slot);
+        if native() {
+            if slot == 0 {
+                super::playstation::pads_into(&mut self.native);
+            }
+            let has = pads.map(|p| p.is_some());
+            if let Some(&(id, state)) = self.native.get(native_place(slot, &has)) {
+                host::ps_slot(slot, id);
+                super::ACTIVITY.observe(slot, &state, super::now());
+                return Some(state);
+            }
+        }
+        host::ps_slot(slot, u64::MAX);
+        None
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Leaves the speeds for the thread, which owns SDL, or for the native
+    /// reader when the slot shows one of its pads.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            let id = host::ps_id(slot);
+            if id != u64::MAX {
+                super::playstation::rumble(id, low, high);
+                return;
+            }
+            lock(&shared.rumble)[slot] = Some((low, high));
+        })
     }
 }
 
@@ -273,6 +329,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                native: Vec::new(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -294,6 +351,11 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if native() {
+            for (name, value) in NATIVE_HINTS {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+            }
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -394,6 +456,8 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    /// Sony's pads SDL lists and leaves to the native reader (said once each).
+    native: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -414,6 +478,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        native: Vec::new(),
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -458,8 +523,16 @@ impl Thread<'_> {
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
+        self.native.retain(|id| listed.contains(id));
+        let native = native();
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            if self.refused.contains(&id) || self.native.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+                continue;
+            }
+            // SAFETY: an id SDL listed.
+            if left_to_native(unsafe { (self.api.get_gamepad_vendor_for_id)(id) }, native) {
+                tracing::info!(id, "host pads: a PlayStation pad is read natively (adaptive triggers, light bar, haptics)");
+                self.native.push(id);
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -608,6 +681,28 @@ mod tests {
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
         assert_eq!(raw.down(), 0x0020);
+    }
+
+    /// A DualSense with SDL3.dll there: SDL leaves it to the native reader,
+    /// which alone carries the title's trigger effects; with
+    /// `LARP_DUALSENSE=0`, SDL keeps it. Other pads stay SDL's.
+    #[test]
+    fn playstation_pads_are_left_to_the_native_reader() {
+        assert!(left_to_native(SONY, true));
+        assert!(!left_to_native(SONY, false));
+        assert!(!left_to_native(0x045E, true));
+    }
+
+    /// The native pads take the slots SDL leaves free, in order.
+    #[test]
+    fn native_pads_take_the_slots_sdl_leaves_free() {
+        let mut has = [false; PADS];
+        assert_eq!(native_place(0, &has), 0);
+        has[0] = true;
+        assert_eq!(native_place(1, &has), 0);
+        assert_eq!(native_place(2, &has), 1);
+        has[2] = true;
+        assert_eq!(native_place(3, &has), 1);
     }
 
     #[test]

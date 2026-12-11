@@ -1902,7 +1902,13 @@ mod host {
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
-    fn ps_slot(slot: usize, id: u64) {
+    /// The native PlayStation pad in `slot` (its connection id), `u64::MAX`
+    /// for none: its motors are the native reader's (`super::sdl` too).
+    pub(super) fn ps_id(slot: usize) -> u64 {
+        PS_SLOT_IDS[slot].load(Ordering::Relaxed)
+    }
+
+    pub(super) fn ps_slot(slot: usize, id: u64) {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
             ACTIVITY.gone(slot);
             PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
