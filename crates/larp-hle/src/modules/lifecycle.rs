@@ -404,6 +404,11 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    relaunch_without(args, &[]);
+}
+
+/// [`relaunch`], with the variables `removed` left out of the new process's environment.
+pub(crate) fn relaunch_without(args: Vec<std::ffi::OsString>, removed: &[String]) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -421,6 +426,9 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        for var in removed {
+            command.env_remove(var);
+        }
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }

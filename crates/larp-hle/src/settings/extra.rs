@@ -536,27 +536,23 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 // ---------------------------------------------------------------- restart
 
-/// Starts larp again with the same command line and ends this run. The
-/// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// Ends this run as Quit does (the title suspends, the pipeline cache is saved, the pads are
+/// let go) and then starts larp again with the same command line; the new run waits for this
+/// one to be gone. The variables `larp run` set from the menu's file are left out, so the new
+/// run reads that file again. False if the executable is not known.
 pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        cmd.env_remove(var);
+    if std::env::current_exe().is_err() {
+        return false;
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
-        }
-        Err(e) => {
-            println!("settings       menu: restart not started ({e})");
-            false
-        }
-    }
+    println!("settings       menu: restarting");
+    larp_gpu::overlay::hide();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let removed: Vec<String> = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.to_string()).collect();
+    crate::modules::lifecycle::end_title(
+        "restart from F10 menu",
+        Box::new(move || crate::modules::lifecycle::relaunch_without(args, &removed)),
+    );
+    true
 }
 
 /// Gracefully constrains and suspends the title, saves the pipeline cache,
