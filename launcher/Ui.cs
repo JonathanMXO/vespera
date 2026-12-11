@@ -517,6 +517,132 @@ namespace Larp
             return b;
         }
 
+        // The marks of the window's own buttons, drawn in code in `r` with the button's ink.
+        static Pen Line(Rectangle r, Color ink) { Pen p = new Pen(ink, Math.Max(1.4f, r.Width / 9f)); p.StartCap = p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round; return p; }
+
+        static PointF[] Pts(Rectangle r, params float[] xy)
+        {
+            PointF[] pts = new PointF[xy.Length / 2];
+            for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(r.X + xy[2 * i] * r.Width, r.Y + xy[2 * i + 1] * r.Height);
+            return pts;
+        }
+
+        // A folder (the logs).
+        public static void FolderMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+                g.DrawPolygon(p, Pts(r, 0.06f, 0.20f, 0.40f, 0.20f, 0.50f, 0.32f, 0.94f, 0.32f, 0.94f, 0.84f, 0.06f, 0.84f));
+        }
+
+        // A picture with a mountain and a sun (the captures).
+        public static void PictureMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                g.DrawRectangle(p, r.X + r.Width * 0.06f, r.Y + r.Height * 0.16f, r.Width * 0.88f, r.Height * 0.70f);
+                g.DrawLines(p, Pts(r, 0.14f, 0.78f, 0.40f, 0.48f, 0.60f, 0.68f, 0.72f, 0.56f, 0.88f, 0.76f));
+            }
+            using (SolidBrush b = new SolidBrush(ink))
+                g.FillEllipse(b, r.X + r.Width * 0.62f, r.Y + r.Height * 0.28f, r.Width * 0.16f, r.Height * 0.16f);
+        }
+
+        // A circling arrow (look for an update).
+        public static void RefreshMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                RectangleF ring = new RectangleF(r.X + r.Width * 0.14f, r.Y + r.Height * 0.14f, r.Width * 0.72f, r.Height * 0.72f);
+                g.DrawArc(p, ring, -60f, 300f);
+                g.DrawLines(p, Pts(r, 0.62f, 0.06f, 0.70f, 0.22f, 0.54f, 0.30f));
+            }
+        }
+
+        // An arrow down to a tray (install an update).
+        public static void DownloadMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                g.DrawLine(p, Pts(r, 0.5f, 0.08f)[0], Pts(r, 0.5f, 0.62f)[0]);
+                g.DrawLines(p, Pts(r, 0.26f, 0.40f, 0.5f, 0.64f, 0.74f, 0.40f));
+                g.DrawLines(p, Pts(r, 0.10f, 0.66f, 0.10f, 0.90f, 0.90f, 0.90f, 0.90f, 0.66f));
+            }
+        }
+
+        // A cog (the advanced settings).
+        public static void GearMark(Graphics g, Rectangle r, Color ink)
+        {
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f, outer = r.Width * 0.46f, inner = r.Width * 0.33f;
+            PointF[] teeth = new PointF[32];
+            for (int i = 0; i < 32; i++)
+            {
+                double a = Math.PI * 2 * i / 32 - Math.PI / 16;
+                float rad = (i / 2) % 2 == 0 ? outer : inner;
+                teeth[i] = new PointF(cx + (float)Math.Cos(a) * rad, cy + (float)Math.Sin(a) * rad);
+            }
+            using (Pen p = Line(r, ink))
+            {
+                p.Width = Math.Max(1.2f, r.Width / 11f);
+                g.DrawPolygon(p, teeth);
+                g.DrawEllipse(p, cx - r.Width * 0.13f, cy - r.Height * 0.13f, r.Width * 0.26f, r.Height * 0.26f);
+            }
+        }
+
+        // A memory chip (the 6 GB profile).
+        public static void ChipMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                g.DrawRectangle(p, r.X + r.Width * 0.22f, r.Y + r.Height * 0.22f, r.Width * 0.56f, r.Height * 0.56f);
+                foreach (float t in new float[] { 0.38f, 0.62f })
+                {
+                    g.DrawLine(p, Pts(r, t, 0.04f)[0], Pts(r, t, 0.20f)[0]);
+                    g.DrawLine(p, Pts(r, t, 0.80f)[0], Pts(r, t, 0.96f)[0]);
+                    g.DrawLine(p, Pts(r, 0.04f, t)[0], Pts(r, 0.20f, t)[0]);
+                    g.DrawLine(p, Pts(r, 0.80f, t)[0], Pts(r, 0.96f, t)[0]);
+                }
+            }
+        }
+
+        // A box with an arrow out of it (prepare a report to share).
+        public static void ShareMark(Graphics g, Rectangle r, Color ink)
+        {
+            using (Pen p = Line(r, ink))
+            {
+                g.DrawLines(p, Pts(r, 0.34f, 0.36f, 0.12f, 0.36f, 0.12f, 0.92f, 0.88f, 0.92f, 0.88f, 0.36f, 0.66f, 0.36f));
+                g.DrawLine(p, Pts(r, 0.5f, 0.06f)[0], Pts(r, 0.5f, 0.64f)[0]);
+                g.DrawLines(p, Pts(r, 0.30f, 0.26f, 0.5f, 0.06f, 0.70f, 0.26f));
+            }
+        }
+
+        // The notice's mark: an i for news, a tick for done, an exclamation for a problem, in a ring of `c`.
+        public static void ToneMark(Graphics g, Rectangle r, Tone tone, Color c)
+        {
+            using (SolidBrush fill = new SolidBrush(Color.FromArgb(46, c)))
+                g.FillEllipse(fill, r);
+            using (Pen p = Line(r, c))
+            {
+                p.Width = Math.Max(1.2f, r.Width / 10f);
+                g.DrawEllipse(p, r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
+                if (tone == Tone.Good) g.DrawLines(p, Pts(r, 0.30f, 0.52f, 0.45f, 0.67f, 0.72f, 0.36f));
+                else if (tone == Tone.Warn) g.DrawLine(p, Pts(r, 0.5f, 0.26f)[0], Pts(r, 0.5f, 0.56f)[0]);
+                else g.DrawLine(p, Pts(r, 0.5f, 0.46f)[0], Pts(r, 0.5f, 0.74f)[0]);
+            }
+            float dot = Math.Max(2f, r.Width / 8f);
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                if (tone == Tone.Warn) g.FillEllipse(b, r.X + r.Width / 2f - dot / 2, r.Y + r.Height * 0.70f - dot / 2, dot, dot);
+                else if (tone == Tone.Info) g.FillEllipse(b, r.X + r.Width / 2f - dot / 2, r.Y + r.Height * 0.30f - dot / 2, dot, dot);
+            }
+        }
+
+        // A secondary button with a mark before its text.
+        public static Button Button(string text, Action<Graphics, Rectangle, Color> mark)
+        {
+            FlatButton b = (FlatButton)Button(text, ButtonKind.Secondary);
+            b.Mark = mark;
+            return b;
+        }
+
         // A paper plane (Telegram's channels), in `r`.
         public static void PlaneMark(Graphics g, Rectangle r, Color ink)
         {
@@ -575,6 +701,9 @@ namespace Larp
         public bool PlayMark;   // a play triangle before the text
         public Color Brand = Color.Empty;   // a primary button in this colour instead of the accent (a channel's link)
         public Action<Graphics, Rectangle, Color> Mark;   // drawn before the text, in the text's colour
+        string sub;
+        // A smaller line under the text (Play: what it starts with), or null.
+        public string Sub { get { return sub; } set { if (sub != value) { sub = value; Invalidate(); } } }
 
         public FlatButton(ButtonKind kind)
         {
@@ -641,23 +770,89 @@ namespace Larp
             Size text = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), flags);
             int mark = PlayMark ? Theme.S(11) : Mark != null ? Theme.S(16) : 0, gap = PlayMark ? Theme.S(9) : Mark != null ? Theme.S(8) : 0;
             int left = Math.Max(Theme.S(6), (Width - mark - gap - text.Width) / 2);
+            // With a line under it, the text sits higher and the line is centred under the whole button.
+            int under = 0, textTop = 0, textHeight = Height;
+            if (!string.IsNullOrEmpty(sub))
+            {
+                under = TextRenderer.MeasureText(g, sub, Theme.Small, Size.Empty, flags).Height;
+                textHeight = text.Height;
+                textTop = (int)(Height * 0.40f) - textHeight / 2;
+            }
             if (Mark != null)
             {
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                Mark(g, new Rectangle(left, (Height - mark) / 2, mark, mark), ink);
+                Mark(g, new Rectangle(left, textTop + (textHeight - mark) / 2, mark, mark), ink);
                 g.SmoothingMode = was;
             }
             if (PlayMark)
             {
-                int half = Theme.S(6), mid = Height / 2;
+                int half = Theme.S(6), mid = textTop + textHeight / 2;
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (SolidBrush b = new SolidBrush(ink))
                     g.FillPolygon(b, new PointF[] { new PointF(left, mid - half), new PointF(left + mark, mid), new PointF(left, mid + half) });
                 g.SmoothingMode = was;
             }
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(left + mark + gap, 0, Width - left - mark - gap - Theme.S(4), Height), ink, flags | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(left + mark + gap, textTop, Width - left - mark - gap - Theme.S(4), textHeight), ink, flags | TextFormatFlags.EndEllipsis);
+            if (under > 0)
+                TextRenderer.DrawText(g, sub, Theme.Small, new Rectangle(Theme.S(8), (int)(Height * 0.76f) - under / 2 - Theme.S(3), Width - Theme.S(16), under + Theme.S(6)),
+                    Enabled ? Theme.Mix(ink, Theme.Accent, 0.12) : ink, flags | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    enum Tone { Info, Good, Warn }
+
+    // The window's line of news: a strip of dark glass with a mark of its tone (news, done, a problem) and the
+    // text wrapped on its lines, so a long warning is read whole instead of cut. Setting Text says news;
+    // Say gives the tone.
+    class Notice : Label
+    {
+        Tone tone;
+
+        public Notice()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            AutoSize = false;
+            UseMnemonic = false;
+            Font = Theme.Small;
+            ForeColor = Theme.Text;
+        }
+
+        public Tone Tone { get { return tone; } }
+
+        public override string Text
+        {
+            get { return base.Text; }
+            set { tone = Tone.Info; base.Text = value; Invalidate(); }
+        }
+
+        public void Say(string text, Tone t) { base.Text = text; tone = t; Invalidate(); }
+
+        public static Color Of(Tone t)
+        {
+            return t == Tone.Good ? Color.FromArgb(84, 222, 160) : t == Tone.Warn ? Color.FromArgb(255, 183, 77) : Theme.AccentSoft;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintBehind(g, this);
+            if (Text.Length == 0) return;
+            Color c = Of(tone);
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            Theme.FillRound(g, box, Theme.S(8), Color.FromArgb(150, Theme.Surface), Color.FromArgb(tone == Tone.Info ? 120 : 150, c));
+            int d = Theme.S(18), x = Theme.S(12), y = (Height - d) / 2;
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Theme.ToneMark(g, new Rectangle(x, y, d, d), tone, c);
+            g.SmoothingMode = was;
+            int left = x + d + Theme.S(10);
+            Rectangle room = new Rectangle(left, Theme.S(2), Width - left - Theme.S(12), Height - Theme.S(4));
+            const TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.TextBoxControl;
+            int high = Math.Min(room.Height, TextRenderer.MeasureText(g, Text, Font, new Size(room.Width, int.MaxValue), flags).Height);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(room.X, room.Y + (room.Height - high) / 2, room.Width, high), Theme.Text, flags);
         }
     }
 
@@ -916,11 +1111,16 @@ namespace Larp
                 }
                 else if (i == Hover && Enabled) Theme.FillRound(g, seg, Theme.S(4), Theme.Raised, Color.Empty);
                 // The name, and after it the value's tag, smaller.
+                // A name wider than its segment is drawn smaller, and without its tag, before it would be cut.
                 string tag = Row.Tags != null ? Row.Tags[i] : null;
-                int name = TextRenderer.MeasureText(g, Row.Names[i], Font, Size.Empty, flags).Width;
+                Font font = Font;
+                int room = seg.Width - Theme.S(8);
+                int name = TextRenderer.MeasureText(g, Row.Names[i], font, Size.Empty, flags).Width;
                 int after = tag == null ? 0 : TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(6);
+                if (name + after > room && tag != null) { tag = null; after = 0; }
+                if (name > room) { font = Theme.Small; name = Math.Min(room, TextRenderer.MeasureText(g, Row.Names[i], font, Size.Empty, flags).Width); }
                 int x = seg.X + (seg.Width - name - after) / 2;
-                TextRenderer.DrawText(g, Row.Names[i], Font, new Rectangle(x, 0, name, Height), !Enabled ? Theme.Faint : i == Picked ? Theme.Text : Theme.Dim, flags);
+                TextRenderer.DrawText(g, Row.Names[i], font, new Rectangle(x, 0, name, Height), !Enabled ? Theme.Faint : i == Picked ? Theme.Text : Theme.Dim, flags | TextFormatFlags.EndEllipsis);
                 if (tag != null) TextRenderer.DrawText(g, tag, Theme.Caption, new Rectangle(x + name + Theme.S(6), 1, after, Height), Theme.Faint, flags);
             }
         }
