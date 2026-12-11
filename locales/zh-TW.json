@@ -380,6 +380,7 @@
         "menu.status.no_hooks": "目前版本無掛鉤：不會變更遊戲設定。",
         "menu.status.this_run": "本次執行：{0}。",
         "menu.title": "設定",
+        "menu.upscaler_missing": "{0} 在此電腦上無法使用（DLSS 需要 NVIDIA RTX 顯示卡；DittoSR 需要其資料夾）：已選擇下一個超解析度方案。",
         "menu.value.default": "預設",
         "menu.value.title": "遊戲原值",
         "menu.when.env": "環境變數",

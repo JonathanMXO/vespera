@@ -381,6 +381,7 @@
         "menu.status.no_hooks": "Aucun hook pour cette version : les paramètres du titre ne sont pas modifiés.",
         "menu.status.this_run": "Cette session : {0}.",
         "menu.title": "Paramètres",
+        "menu.upscaler_missing": "{0} n'est pas disponible sur ce PC (DLSS nécessite une carte NVIDIA RTX ; DittoSR, son dossier) : l'upscaler suivant a été choisi.",
         "menu.value.default": "défaut",
         "menu.value.title": "titre",
         "menu.when.env": "environnement",

@@ -378,6 +378,7 @@
         "menu.status.no_hooks": "Nessun hook per questa versione: le impostazioni del gioco non vengono modificate.",
         "menu.status.this_run": "Questa sessione: {0}.",
         "menu.title": "Impostazioni",
+        "menu.upscaler_missing": "{0} non è disponibile su questo PC (DLSS richiede una scheda NVIDIA RTX; DittoSR la sua cartella): è stato scelto l'upscaler successivo.",
         "menu.value.default": "predefinito",
         "menu.value.title": "gioco",
         "menu.when.env": "ambiente",

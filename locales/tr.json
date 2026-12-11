@@ -378,6 +378,7 @@
         "menu.status.no_hooks": "Bu sürüm için hook yok: oyun ayarları değiştirilmiyor.",
         "menu.status.this_run": "Bu oturum: {0}.",
         "menu.title": "Ayarlar",
+        "menu.upscaler_missing": "{0} bu bilgisayarda kullanılamıyor (DLSS bir NVIDIA RTX kart, DittoSR kendi klasörünü gerektirir): sonraki ölçekleyici seçildi.",
         "menu.value.default": "varsayılan",
         "menu.value.title": "oyun",
         "menu.when.env": "ortam",

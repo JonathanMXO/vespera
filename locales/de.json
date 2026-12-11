@@ -381,6 +381,7 @@
         "menu.status.no_hooks": "Keine Hooks für diesen Build: Spieleinstellungen bleiben unverändert.",
         "menu.status.this_run": "Dieser Lauf: {0}.",
         "menu.title": "Einstellungen",
+        "menu.upscaler_missing": "{0} ist auf diesem PC nicht verfügbar (DLSS braucht eine NVIDIA-RTX-Karte, DittoSR seinen Ordner): Der nächste Upscaler wurde gewählt.",
         "menu.value.default": "Standard",
         "menu.value.title": "Titel",
         "menu.when.env": "Umgebung",
