@@ -146,6 +146,83 @@ pub(crate) struct HostHeap {
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// The host heaps of the title's shader-visible heaps alive, by address
+/// ([`live`]; out at their drop), for [`let_go_stale`].
+static LIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// `heap` is in its place for good (its title heap's): [`let_go_stale`]
+/// looks through it.
+pub(crate) fn live(heap: &HostHeap) {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(std::ptr::from_ref(heap) as usize);
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // Under the lock: a look through it ([`let_go_stale`]) is over first.
+        let me = std::ptr::from_ref::<HostHeap>(self) as usize;
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&h| h != me);
+    }
+}
+
+/// Whether a title slot whose record is `made` and that keeps a host
+/// resource is let go by [`let_go_stale`]: its view ended (`view_alive`
+/// false: the title released what it viewed, or never wrote it since a
+/// slot free) and what it keeps lies in a heap let go (`held_away`). A
+/// slot made away from its record ([`REMADE_AWAY`]) is left alone.
+fn stale(made: u64, view_alive: bool, held_away: bool) -> bool {
+    held_away && made != REMADE_AWAY && !view_alive
+}
+
+/// Makes null the title's view slots whose view ended and that still keep
+/// a host resource `away` says lies in a heap let go (the alias pool's of
+/// an earlier placement, `crate::poolheap`): as a making of the slot would
+/// make it once the title wrote it again ([`HostHeap::make_from`] for a
+/// view that ended), which lets the resource go (retired) and with the
+/// last one the heap. A slot the title wrote at start-up and never again
+/// kept the first placement's heap for the run (Test #22, RTX 4050 6 GB:
+/// 511 MB held by 37 resources, none of them a copy's of ours, 2026-12-10).
+/// Returns the slots made null and the resources they kept.
+pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut slots, mut resources) = (0u64, std::collections::HashSet::new());
+    for &at in live.iter() {
+        // SAFETY: a host heap in its title heap's place; its drop takes
+        // `LIVE`'s lock first, which this holds.
+        let h = unsafe { &*(at as *const HostHeap) };
+        if h.sampler {
+            continue;
+        }
+        for index in 0..h.count {
+            let Some(kept) = h.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone()) else {
+                continue;
+            };
+            if !away(&kept) {
+                continue;
+            }
+            let _made_guard = h.made_locks[h.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let made = h.made[index as usize].load(Relaxed);
+            let alive = made != 0 && made != REMADE_AWAY && view_at(made as u32, (made >> 32) as u32).is_some();
+            let still = h.kept[index as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|k| k.as_raw() == kept.as_raw());
+            if !still || !stale(made, alive, true) {
+                continue;
+            }
+            h.made[index as usize].store(0, Relaxed);
+            h.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, Relaxed);
+            h.make_null(index);
+            h.note_buffer(index, None);
+            slots += 1;
+            resources.insert(kept.as_raw() as usize);
+        }
+    }
+    (slots, resources.len() as u64)
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -5126,5 +5203,25 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::{REMADE_AWAY, stale};
+
+    /// A slot is let go only where its view ended and what it keeps lies in
+    /// a heap let go: a live view, a resource of a heap still in use and a
+    /// slot made away from its record keep what they show (Test #22: the
+    /// alias pool's first heap held for the run by slots written before a
+    /// frame reset).
+    #[test]
+    fn only_ended_views_of_heaps_let_go_are_made_null() {
+        let record = 7u64 << 32 | 3;
+        assert!(stale(record, false, true), "ended view, heap let go");
+        assert!(stale(0, false, true), "a slot freed since, heap let go");
+        assert!(!stale(record, true, true), "a view the title still has");
+        assert!(!stale(record, false, false), "a heap still in use");
+        assert!(!stale(REMADE_AWAY, false, true), "made away from its record");
     }
 }

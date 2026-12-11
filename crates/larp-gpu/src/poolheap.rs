@@ -204,9 +204,11 @@ pub(crate) fn refused() {
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
+/// The private data a placed resource holds its heap by ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -380,12 +382,64 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3
 /// more (once a second: `crate::host` `sweep`), so that watching them keeps
 /// none much past its last resource.
 pub(crate) fn let_go_earlier() {
-    let mut g = state();
-    if let Some(s) = g.as_mut()
-        && !s.earlier.is_empty()
-    {
+    let away: Vec<usize> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
         s.earlier.retain(|e| crate::host::references(&e.heap) > 1);
+        s.earlier.iter().filter_map(|e| identity(&e.heap)).collect()
+    };
+    if away.is_empty() {
+        return;
     }
+    // At most every 5 s while a heap of an earlier placement is held: the
+    // look goes through every slot of the title's view heaps.
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let (slots, resources) =
+        crate::descriptor::host::let_go_stale(&|r: &ID3D12Resource| heap_of(r).is_some_and(|h| away.contains(&h)));
+    if slots > 0 {
+        STALE[0].fetch_add(slots, Relaxed);
+        STALE[1].fetch_add(resources, Relaxed);
+        tracing::info!(
+            slots,
+            resources,
+            "alias pool: slots of the title's view heaps whose views had ended still showed copies in heaps of \
+             earlier placements: made null, so those copies and their heaps can go"
+        );
+    }
+}
+
+/// Since the start: the title's view slots [`let_go_earlier`] made null,
+/// and the resources they kept.
+static STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `object`'s identity: its `IUnknown` (the same for every interface of
+/// one object).
+fn identity(object: &impl windows::core::Interface) -> Option<usize> {
+    use windows::core::Interface;
+    object.cast::<windows::core::IUnknown>().ok().map(|u| u.as_raw() as usize)
+}
+
+/// The identity of the heap a placed resource holds ([`hold`]), if any.
+fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    use windows::core::Interface;
+    let mut size = size_of::<*mut std::ffi::c_void>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a pointer-sized buffer; data set as an interface comes back
+    // as its pointer with a reference taken, released below.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    if raw.is_null() || size as usize != size_of::<*mut std::ffi::c_void>() {
+        return None;
+    }
+    // SAFETY: the interface pointer just returned, with its reference.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+    identity(&unknown)
 }
 
 /// The heaps of dropped layouts that something placed in them still holds:
@@ -423,12 +477,14 @@ pub(crate) fn earlier() -> Option<String> {
         .collect();
     Some(format!(
         "{} heap(s) of earlier placements still held, {} MB: {}; textures kept for the run at the pool's addresses \
-         {} (with a host copy {})",
+         {} (with a host copy {}); view slots made null so far {} (keeping {} resources)",
         s.earlier.len(),
         bytes >> 20,
         each.join("; "),
         crate::resource::placed_in_pool()[0],
         crate::resource::placed_in_pool()[1],
+        STALE[0].load(Relaxed),
+        STALE[1].load(Relaxed),
     ))
 }
 
