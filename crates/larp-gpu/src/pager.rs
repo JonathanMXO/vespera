@@ -195,7 +195,16 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if SIX_GB_CARD.contains(&physical) && process_budget != 0 {
         return SIX_GB_STREAM_BUDGET;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let card = process_budget.min(physical);
+    // Above a 6 GB card (an 8 GB one): half its memory, the share the 6 GB
+    // budget is of a 6 GB card's (2,600 of 5,152 MB), and never less than
+    // that. A third gave an RTX 4060 (7,188 MB) 2,396 MB, less than a 6 GB
+    // card's, and the city's roads at their lowest detail (a player's run,
+    // 2026-12-10).
+    if physical > *SIX_GB_CARD.end() && process_budget != 0 {
+        return ((card / 2) & !0xFFFF).max(SIX_GB_STREAM_BUDGET);
+    }
+    (card / 3) & !0xFFFF
 }
 
 /// A 6 GB card's dedicated memory as the adapter reports it (5,920 MB for
@@ -1284,15 +1293,31 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    /// An RTX 4060's run (7,188 MB budget, 7,956 MB card): more than a 6 GB
+    /// card's 2,600 MB, not the 2,396 MB a third gave it.
+    #[test]
+    fn an_8_gb_card_streams_more_than_a_6_gb_one() {
+        const MIB: u64 = 1 << 20;
+        let rtx_4060 = auto_stream_budget(0, 7188 * MIB, 7956 * MIB);
+        assert_eq!(rtx_4060, (7188 * MIB / 2) & !0xFFFF);
+        assert!(rtx_4060 > SIX_GB_STREAM_BUDGET);
+        assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), SIX_GB_STREAM_BUDGET);
+    }
+
+    #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // No ask, a card above 6 GB and under 10 GiB: half the smaller of
+        // process budget and the adapter's physical memory, never less than a
+        // 6 GB card's budget.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 4 << 30);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 3 << 30);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 8 << 30), SIX_GB_STREAM_BUDGET);
+        // Below a 6 GB card (4 GB): a third.
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1310,7 +1335,8 @@ mod tests {
         assert_eq!(auto_stream_budget(1800 * MIB, 5152 * MIB, 5920 * MIB), 1800 * MIB, "an ask still stands");
         // A 4 GB card keeps a third.
         assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6656 * MIB, 6657 * MIB), ((6656 * MIB) / 3) & !0xFFFF);
+        // Just above a 6 GB card: half, as an 8 GB one.
+        assert_eq!(auto_stream_budget(0, 6656 * MIB, 6657 * MIB), ((6656 * MIB) / 2) & !0xFFFF);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
