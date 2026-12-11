@@ -86,11 +86,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
+            ("look.section.game", &["*restart", "*quit"]),
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*theme", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
+            ("look.section.menu", &["*style", "*theme", "*see", "*text", "*export", "*import"]),
         ],
     ),
     (
@@ -1666,28 +1667,33 @@ fn draw_control(
     }
 }
 
-/// A button's word and its key at the foot, ending at `right`. Where it begins.
+/// A button's word and its key at the foot, ending at `right`. Where it begins. Measured only
+/// (nothing drawn) unless `draw`; the word left out when `word` is empty.
 #[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
+fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32, draw: bool) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
     let boxed = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
         let key_w = kw + geo.s(22.0);
-        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
-        c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
+        if draw {
+            c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
+            c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
+        }
         key_w
     };
     let key_w = if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
-        let cx = right - r;
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
-        let k = key.to_string();
-        let kf = (HEAD_FACE, geo.px(22.0), 400);
-        let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        if draw {
+            let cx = right - r;
+            c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
+            let k = key.to_string();
+            let kf = (HEAD_FACE, geo.px(22.0), 400);
+            let kw = c.width(&k, kf);
+            c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        }
         2.0 * r
     } else {
         boxed(
@@ -1700,11 +1706,36 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
             },
         )
     };
+    if word.is_empty() {
+        return right - key_w;
+    }
     let font = (HEAD_FACE, px, 400);
     let ww = c.width(word, font);
     let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
+    if draw {
+        c.text(x, mid, word, font, WHITE);
+    }
     x
+}
+
+/// How the foot's buttons fit between `left` and `right`: the text scale to draw them at (the
+/// menu's own, else down to 70 % of it) and whether their words are shown (else the keys alone).
+fn foot_fit(c: &mut Canvas, geo: Geo, left: f32, right: f32, buttons: &[(String, char)], pad: bool) -> (f32, bool) {
+    let span = |c: &mut Canvas, g: Geo, words: bool| {
+        let mut at = right;
+        for (word, key) in buttons.iter().rev() {
+            at = foot_button(c, g, at, 0.0, if words { word } else { "" }, *key, pad, g.px(30.0), false) - g.s(36.0);
+        }
+        right - (at + g.s(36.0))
+    };
+    let room = right - left;
+    for step in 0..=6 {
+        let text = geo.text * (1.0 - 0.05 * step as f32);
+        if span(c, Geo { text, ..geo }, true) <= room {
+            return (text, true);
+        }
+    }
+    (geo.text, false)
 }
 
 /// The picture of `v` for an output `w` x `h`.
@@ -1958,10 +1989,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
+    // Long words (German, Spanish) at a large text size: smaller, else the keys alone.
+    let (foot_text, foot_words) = foot_fit(&mut c, geo, geo.x(33.0), right, &v.words.buttons, v.pad);
+    let foot_geo = Geo { text: foot_text, ..geo };
     for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        let word = if foot_words { word.as_str() } else { "" };
+        right = foot_button(&mut c, foot_geo, right, foot_mid, word, *key, v.pad, foot_geo.px(30.0), true);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1989,9 +2023,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, geo.px(30.0), true);
         right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, geo.px(30.0), true);
     }
     Some((w, h, c.finish()))
 }
@@ -2114,6 +2148,44 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn the_foot_fits_long_words_at_the_largest_text_by_shrinking_them_else_by_keys_alone() {
+        let spanish = [
+            ("RESTABLECER TODO", 'Y'),
+            ("RESTABLECER AL VALOR POR DEFECTO", 'X'),
+            ("CAMBIAR PESTAÑA", 'T'),
+            ("SELECCIONAR", 'A'),
+            ("VOLVER", 'B'),
+        ]
+        .map(|(w, k)| (w.to_owned(), k));
+        let english = sample(false).words.buttons;
+        for (w, h) in [(1920u32, 1080u32), (1280, 720), (2560, 1440)] {
+            let mut c = Canvas::new(w, h, false).unwrap();
+            let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+            let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: 1.4 };
+            let (left, right) = (geo.x(33.0), geo.x(1884.0));
+            for pad in [false, true] {
+                let (text, words) = foot_fit(&mut c, geo, left, right, &spanish, pad);
+                if !pad {
+                    assert!(text < 1.4 || !words, "{w}x{h}: the Spanish keyboard foot at 1.4 ran past the edge as it was");
+                }
+                let g = Geo { text, ..geo };
+                let mut at = right;
+                for (word, key) in spanish.iter().rev() {
+                    at = foot_button(&mut c, g, at, 0.0, if words { word } else { "" }, *key, pad, g.px(30.0), false) - geo.s(36.0);
+                }
+                assert!(at + geo.s(36.0) >= left, "{w}x{h}: the foot runs past the left edge");
+                // English at the smallest text is left as it was.
+                assert_eq!(foot_fit(&mut c, Geo { text: 1.0, ..geo }, left, right, &english, pad), (1.0, true));
+            }
+        }
+        // Painted at the largest text with the long words: no panic.
+        let mut v = sample(false);
+        v.text = 1.4;
+        v.words.buttons = spanish;
+        assert!(paint(&v, 1920, 1080).is_some());
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.
