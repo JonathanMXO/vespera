@@ -141,6 +141,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Placed in a heap of the alias pool: counted as one of its holders
+    /// while it lives (`crate::poolheap::holder`).
+    #[allow(dead_code)]
+    pool: Option<crate::poolheap::Holder>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2284,6 +2288,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            pool: None,
         }
     }
 
@@ -2354,6 +2359,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.pool = crate::poolheap::holder(&shadow.buffer, 1, || format!("buffer {start:#x}+{len:#x}"));
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

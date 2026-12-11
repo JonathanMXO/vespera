@@ -210,13 +210,92 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            note_held(resource, heap);
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
             false
         }
     }
+}
+
+/// A host copy placed in a heap of the pool, alive on our side: its
+/// texture (`crate::resource` `HostTexture`) or buffer copy
+/// (`crate::shadow`) keeps one until it drops. With [`earlier`]: what still
+/// holds a heap of a placement before this one is ours or a reference held
+/// elsewhere (the memory line names both).
+pub(crate) struct Holder {
+    id: u64,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        HOLDERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+/// The holders alive, by id: the placement of their heap, kind (0 a
+/// texture, 1 a buffer) and what they are.
+static HOLDERS: Mutex<BTreeMap<u64, (u64, usize, String)>> = Mutex::new(BTreeMap::new());
+
+/// Resources [`hold`] made hold a heap of a layout, not yet taken by
+/// [`holder`]: the resource (its address) and the layout's placement.
+static JUST_HELD: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+fn note_held(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    use windows::core::Interface;
+    let placement = state().as_ref().and_then(|s| {
+        s.layouts.iter().find(|l| l.heaps.iter().any(|h| h.as_raw() == heap.as_raw())).map(|l| l.placement)
+    });
+    if let Some(placement) = placement {
+        let mut just = JUST_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        just.retain(|j| j.0 != resource.as_raw() as usize);
+        // (Bounded: one is taken right after it is noted.)
+        if just.len() >= 64 {
+            just.remove(0);
+        }
+        just.push((resource.as_raw() as usize, placement));
+    }
+}
+
+/// The holder for `resource` if [`hold`] just made it hold a heap of the
+/// pool's layouts (`None` for a heap of `crate::ownedslab`'s, or one made
+/// on its own). `kind`: 0 a texture, 1 a buffer.
+pub(crate) fn holder(resource: &ID3D12Resource, kind: usize, what: impl FnOnce() -> String) -> Option<Holder> {
+    use windows::core::Interface;
+    let placement = {
+        let mut just = JUST_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let at = just.iter().position(|j| j.0 == resource.as_raw() as usize)?;
+        just.remove(at).1
+    };
+    Some(register(placement, kind, what()))
+}
+
+fn register(placement: u64, kind: usize, what: String) -> Holder {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    HOLDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (placement, kind, what));
+    Holder { id }
+}
+
+/// Of the holders alive whose heap is of `placement`: textures, buffers
+/// and the first few named.
+fn holders_of(placement: u64) -> ([u64; 2], Vec<String>) {
+    let holders = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0u64; 2];
+    let mut named = Vec::new();
+    for (p, kind, what) in holders.values() {
+        if *p == placement {
+            n[*kind] += 1;
+            if named.len() < 6 {
+                named.push(what.clone());
+            }
+        }
+    }
+    (n, named)
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -327,13 +406,18 @@ pub(crate) fn earlier() -> Option<String> {
         .earlier
         .iter()
         .map(|e| {
+            let (ours, named) = holders_of(e.placement);
             format!(
-                "placement {} {} MB held by {} (its layout placed {} textures, {} buffers)",
+                "placement {} {} MB held by {} (its layout placed {} textures, {} buffers; of the holders, our textures \
+                 alive {} and buffer copies {}{})",
                 e.placement,
                 e.bytes >> 20,
                 crate::host::references(&e.heap) - 1,
                 e.placed[0],
-                e.placed[1]
+                e.placed[1],
+                ours[0],
+                ours[1],
+                if named.is_empty() { String::new() } else { format!(": {}", named.join(", ")) }
             )
         })
         .collect();
@@ -571,3 +655,29 @@ pub(crate) fn report() {
         c[NO_HEAP],
     );
 }
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+
+    /// A heap of an earlier placement names the holders still alive of that
+    /// placement only, and a holder that drops leaves the count (the 6 GB
+    /// card's first placement stayed held by 37 after three frame resets,
+    /// Test #21, 2026-12-10).
+    #[test]
+    fn holders_count_by_placement_and_leave_when_dropped() {
+        let (a, b) = (u64::MAX - 11, u64::MAX - 12);
+        let t = register(a, 0, "texture 1920x1080".into());
+        let u = register(a, 1, "buffer 0x10+0x20".into());
+        let _other = register(b, 0, "texture of another".into());
+        let (n, named) = holders_of(a);
+        assert_eq!(n, [1, 1]);
+        assert_eq!(named.len(), 2);
+        drop(t);
+        assert_eq!(holders_of(a).0, [0, 1]);
+        drop(u);
+        assert_eq!(holders_of(a).0, [0, 0]);
+        assert_eq!(holders_of(b).0, [1, 0]);
+    }
+}
+

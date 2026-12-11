@@ -1170,6 +1170,10 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Placed in a heap of the alias pool: counted as one of its holders
+    /// while it lives (`crate::poolheap::holder`).
+    #[allow(dead_code)]
+    pool: Option<crate::poolheap::Holder>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1591,6 +1595,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pool = crate::poolheap::holder(&host.texture, 0, || {
+            format!(
+                "texture {}x{} f{} flags {:#x}{}",
+                r.desc.width,
+                r.desc.height,
+                r.desc.format,
+                r.desc.flags,
+                crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
+            )
+        });
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -1893,6 +1907,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pool: None,
         }
     }
 
