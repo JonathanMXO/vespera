@@ -386,6 +386,7 @@ namespace Larp
                 fixture.Set("precompile", follow ? "off" : "on");
                 fixture.Set("auto_update", "off");   // no network in the tests
                 fixture.Save();
+                MainForm.CloseWait = 1;   // the child waits for the launcher's exit (at most 10 s)
                 using (MainForm form = new MainForm())
                 {
                     form.Opacity = 0;

@@ -91,7 +91,7 @@ namespace Larp
 
             // Language and game: the language row is the Advanced window's (larp's F9 and F10 too), with the two
             // languages the launcher has, each named in itself.
-            Section basics = new Section(L.T("Idioma y juego"));
+            Section basics = new Section(L.T("Idioma y juego"), Theme.GamepadMark);
             Opt language = new Opt(Group.Advanced, "language", L.T("Idioma"), "en", new string[] { "en", "es" }, new string[] { "English", "Español" },
                 L.T("Elige el idioma del launcher y de los menús F9 y F10 de Vespera. El idioma del propio juego se elige dentro del juego."));
             OptionsPanel languageRow = new OptionsPanel(store, help, w, new Opt[] { language }, delegate
@@ -113,7 +113,7 @@ namespace Larp
             basics.SetBounds(m, top, leftW, updates.Bottom + 18);
 
             // Graphics for this PC: the main window's rows, set for it above.
-            Section graphics = new Section(L.T("Gráficos para tu equipo"));
+            Section graphics = new Section(L.T("Gráficos para tu equipo"), Theme.PictureMark);
             OptionsPanel rows = null;
             List<Opt> graphicRows = new List<Opt>(Pick("upscaler", "upscaler_mode", "framegen"));
             graphicRows.Add(SteadyFps());
@@ -126,7 +126,7 @@ namespace Larp
             graphics.Controls.Add(fgNote);
             graphics.SetBounds(m, basics.Bottom + gap, leftW, fgNote.Bottom + 12);
 
-            Section controls = new Section(L.T("Controles"));
+            Section controls = new Section(L.T("Controles"), Theme.GamepadMark);
             OptionsPanel prompts = new OptionsPanel(store, help, w, Pick("prompts"), delegate { });
             prompts.Location = new Point(pad, 38);
             controls.Controls.Add(prompts);
@@ -139,7 +139,7 @@ namespace Larp
             // The PC: what it has, and its memory and space against what a run needs.
             // Then, where they apply: a card without the ray tracing the runtime needs, and NVIDIA's shader heap
             // (checked in the background), with its button while it is below what a run asks for.
-            Section pc = new Section(L.T("Tu equipo"));
+            Section pc = new Section(L.T("Tu equipo"), Theme.ChipMark);
             int pw = helpW - 2 * pad;
             double vram;
             string card = Machine.Card(out vram);

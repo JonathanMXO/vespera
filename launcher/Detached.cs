@@ -50,7 +50,8 @@ namespace Larp
         [DllImport("kernel32.dll")]
         static extern bool CloseHandle(IntPtr handle);
 
-        public static void Start(ProcessStartInfo start, string logPath, string priority)
+        // Returns the child's process id.
+        public static int Start(ProcessStartInfo start, string logPath, string priority)
         {
             const uint useStdHandles = 0x100, unicodeEnvironment = 0x400, noWindow = 0x08000000;
             uint priorityClass = priority == "high" ? 0x80u : priority == "above" ? 0x8000u : 0x20u;
@@ -78,6 +79,7 @@ namespace Larp
                         throw new Win32Exception();
                     CloseHandle(child.Thread);
                     CloseHandle(child.Process);
+                    return (int)child.ProcessId;
                 }
                 finally { Marshal.FreeHGlobal(env); }
             }
