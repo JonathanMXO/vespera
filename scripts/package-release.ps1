@@ -76,6 +76,10 @@ foreach ($profile in $profiles) { $files.Add($profile, (Join-Path $repo "docs\la
 #  - SDL3.dll: SDL3-3.4.22-win32-x64.zip (github.com/libsdl-org/SDL).
 #  - msvcp140, vcruntime140, vcruntime140_1: Visual Studio's redistributable folder,
 #    MSVC 14.50.35710 x64 Microsoft.VC145.CRT (14.50.35719, not older than the 14.50.35717 tools).
+#  - mfg/MFGUnlocker.dll: MFG Unlocker v1.7.3 by dashdogy (MIT), github.com/dashdogy/MFG-Unlocker release
+#    MFGUnlocker-v1.7.3.zip (SHA-256 004a2274...1222), its only file. Loaded only with the launcher's
+#    "MFG Unlocker" on, for DLSS frame generation through Streamline on an RTX 20 or 30 (apps\larp\src\mods.rs).
+#    Its notice: the project's LICENSE and NOTICE.md at commit 7539537 (Intel's XeSS program data it embeds).
 if (!$LibrariesPath) { $LibrariesPath = Join-Path (Split-Path -Parent $repo) 'third_party\vespera-libs' }
 $libraries = [ordered]@{
     'bin/D3D12/D3D12Core.dll' = '70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0'
@@ -94,7 +98,9 @@ $libraries = [ordered]@{
     'bin/msvcp140.dll' = 'def46aa6a8f72f27bafac0c43334419486a4d1dcdb6c479a8ef7034b3e1fa4cb'
     'bin/vcruntime140.dll' = '184146852727a9db4eea06178716bec3cdbb1015c911f6b0f915b184ad7775b2'
     'bin/vcruntime140_1.dll' = 'e6bfb3662ab4b1969a73441dbe35c96d51441b6bff8cf1fe7430bd5b246ca605'
+    'bin/mfg/MFGUnlocker.dll' = 'ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c'
     'notices/AMD-FidelityFX-LICENSE.md' = '410f9c138e766e846acf2dc93db768198def0293a017d7e3296815b451688dbe'
+    'notices/MFG-Unlocker-LICENSE.txt' = 'c19a037236a75babb5ed228b9add5fb3735578817e083caca7ed3af1beebc97a'
     'notices/Microsoft-D3D12-Agility-SDK-LICENSE.txt' = 'c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af'
     'notices/NVIDIA-DLSS-LICENSE.txt' = 'd4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0'
     'notices/NVIDIA-Reflex-LICENSE.txt' = 'ebf83c07fb3b2939908c3795d887afde3161c89a28ba391724efc784ce1bdabe'
