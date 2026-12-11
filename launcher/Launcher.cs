@@ -110,8 +110,15 @@ namespace Larp
         // with 4 GB or more (2x), null on none.
         public static string FrameGeneration(string card, double vram, out int most)
         {
+            return FrameGeneration(card, vram, false, out most);
+        }
+
+        // As above; `mfg`: MFG Unlocker is on, which gives an RTX 20 or 30 DLSS frame generation (2x).
+        public static string FrameGeneration(string card, double vram, bool mfg, out int most)
+        {
             most = 0;
             if (card == null) return null;
+            if (mfg && MfgHelps(card)) { most = 2; return "dlss"; }
             System.Text.RegularExpressions.Match rtx = System.Text.RegularExpressions.Regex.Match(card, @"RTX\s*(?:PRO\s*)?([4-9])0[5-9]0", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (rtx.Success) { most = rtx.Groups[1].Value == "4" ? 2 : 4; return "dlss"; }
             if (vram >= 4) { most = 2; return "fsr"; }
@@ -137,6 +144,22 @@ namespace Larp
         }
 
         public static bool Nvidia(string card) { return card != null && card.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; }
+
+        // Whether MFG Unlocker (bin\mfg\MFGUnlocker.dll, in the package) gives this card DLSS frame generation it
+        // lacks: an RTX 20 or 30 (desktop or laptop). An RTX 40 or 50 has it already; other cards cannot run it.
+        public static bool MfgHelps(string card)
+        {
+            return card != null && System.Text.RegularExpressions.Regex.IsMatch(card, @"RTX\s*[23]0[5-9]0",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        // MFG Unlocker's DLL beside the runtime (bin\mfg), or null.
+        public static string MfgDll(string runtime)
+        {
+            if (runtime == null) return null;
+            string path = Path.Combine(Path.Combine(Path.GetDirectoryName(runtime), "mfg"), "MFGUnlocker.dll");
+            return File.Exists(path) ? path : null;
+        }
 
         // The MiB of NVIDIA's shader heap the driver's profiles give `exe`, from `nv-profile`'s report (`output`):
         // 0 when it is the driver's 512 MiB (no profile, or one without it), -1 when the report does not name `exe`.
@@ -591,7 +614,7 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "mfg_unlocker", "MFG Unlocker", "off",
                 new string[] { "off", "on" },
                 new string[] { "No", "Sí" },
-                "Activa el complemento externo para usar la generación de fotogramas DLSS en tarjetas sin soporte oficial. Debes instalarlo en bin\\mfg o junto al ejecutable de Vespera.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
+                "Incluido con Vespera (bin\\mfg). Da la generación de fotogramas DLSS a las RTX 20 y 30 (experimental). Las RTX 40 y 50 ya la tienen. Si el juego falla o se ve mal, desactívalo.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
             list.Add(new Opt(Group.Advanced, "priority", "Prioridad del proceso", "normal",
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Superior", "Alta" },
@@ -643,25 +666,46 @@ namespace Larp
             return L.F("Perfil ligero aplicado: {0} en modo Rendimiento, texturas un nivel por debajo, 30 fps y generación de fotogramas desactivada.", upscaler == "dlss" ? "DLSS" : "FSR");
         }
 
+        // The 6 GB profile with this PC's steady limit (Recommended.Fps) and frame generation where the card has it,
+        // as the first start sets them. It was 60 fps, Balanced and no frame generation, which a 6 GB laptop with
+        // 16 GB of RAM did not hold: 12 to 18 fps in the city over its card's budget (a player's log, 2026-12-10).
         public static void Apply6GB(Store s)
+        {
+            double vram;
+            string card = Machine.Card(out vram);
+            int most;
+            bool fg = Machine.FrameGeneration(card, vram, s.Get("mfg_unlocker", "off") == "on", out most) != null;
+            Apply6GB(s, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
+        }
+
+        public static void Apply6GB(Store s, string fps, bool frameGeneration)
         {
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
-            s.Set("fps", "60");
+            s.Set("fps", fps);
             s.Set("stream_budget", "2600");
             s.Set("raytracing", "series-s-6gb");
             s.Set("upscaler", "dlss");
-            s.Set("upscaler_mode", "balanced");
+            s.Set("upscaler_mode", "performance");
             s.Set("sharpening", "0.3");
             s.Set("textures", "1 level down");
             s.Set("kept_mips", "160");
             s.Set("audio_lock", "on");
             s.Set("heap_block", "16");
             s.Set("close_on_play", "on");
-            s.Set("framegen", "off");
+            s.Set("framegen", frameGeneration ? "2x" : "off");
             s.Set("reflex", "on");
             s.Set("keyboard_driving", "on");
             s.Set("prompts", "keys");
+            s.Save();
+        }
+
+        // MFG Unlocker on (an RTX 20 or 30): DLSS frame generation, 2x unless the player picked more.
+        public static void EnableMfg(Store s)
+        {
+            s.Set("mfg_unlocker", "on");
+            s.Set("framegen_by", "dlss");
+            if (s.Get("framegen", "off") == "off") s.Set("framegen", "2x");
             s.Save();
         }
 
@@ -1026,7 +1070,14 @@ namespace Larp
             ShowAuthor(this, m, 24, "VESPERA");
             preset = Theme.Button(L.T("Perfil 6 GB (1080p)"), ButtonKind.Secondary);
             preset.SetBounds(m + full - 294, 28, 178, 32);
-            preset.Click += delegate { Settings.Apply6GB(store); Push(); Fill(); status.Text = L.T("Perfil de 6 GB aplicado."); };
+            preset.Click += delegate
+            {
+                Settings.Apply6GB(store);
+                Push();
+                Fill();
+                status.Text = L.F("Perfil de 6 GB aplicado: DLSS en Rendimiento, {0} fps y generación de fotogramas {1}.", store.Get("fps", "30"),
+                    store.Get("framegen", "off") == "off" ? L.T("desactivada") : store.Get("framegen", "2x"));
+            };
             advanced = Theme.Button(L.T("Avanzado..."), ButtonKind.Secondary);
             advanced.SetBounds(m + full - 108, 28, 108, 32);
             advanced.Click += delegate

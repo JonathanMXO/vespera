@@ -33,8 +33,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to save the 6 GB preset' }
     Assert-LaunchPlan @('--console series-s --stream-budget 2600 --execute', 'LARP_RESOLUTION=1920x1080',
         'LARP_REFLEX=on', 'LARP_PROMPTS=keys', 'LARP_KEYBOARD_DRIVING=1',
-        'upscaler = dlss', 'upscaler_mode = balanced', 'frame_rate = 60', 'texture_detail = 1 level down',
-        'upscaler_sharpening = 0.3', 'frame_generation = off', 'LARP_KEPT_MIPS_MB=160',
+        'upscaler = dlss', 'upscaler_mode = performance', 'texture_detail = 1 level down',
+        'upscaler_sharpening = 0.3', 'LARP_KEPT_MIPS_MB=160',
         'LARP_TEXHEAP_BLOCK_MB=16', 'LARP_AUDIO_LOCK=1', 'close_on_play = on',
         'rt_directional_shadows, rt_local_shadows, bvh_quality, rt_dynamic_shadows, rt_lod_light_shadows = default, low, low, default, default')
     'launcher --print-env: defaults and 6 GB preset passed'

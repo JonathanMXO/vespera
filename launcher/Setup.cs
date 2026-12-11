@@ -23,7 +23,7 @@ namespace Larp
         {
             double vram;
             string card = Machine.Card(out vram);
-            string by = Machine.FrameGeneration(card, vram, out most);
+            string by = Machine.FrameGeneration(card, vram, s.Get("mfg_unlocker", "off") == "on", out most);
             if (by != null && !s.Has("framegen_set_up") && (!s.Has("framegen") || s.Get("framegen", "") == "off")) s.Set("framegen", "2x");
             s.Set("framegen_set_up", "1");
             return by;
@@ -66,8 +66,8 @@ namespace Larp
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
         readonly Label fgNote, status;
-        readonly string generator;
-        readonly int most;
+        string generator;   // again when MFG Unlocker is turned on
+        int most;
         public bool Again;   // the language changed: the window is shown again in it
 
         public SetupForm(Store store)
@@ -157,6 +157,28 @@ namespace Larp
                 pc.Controls.Add(heapButton);
                 below = heapButton.Bottom + 10;
                 Shown += delegate { CheckHeap(); };   // with the window's handle, which the answer is sent to
+            }
+            // An RTX 20 or 30: DLSS frame generation through MFG Unlocker, which the package carries.
+            if (Machine.MfgHelps(card) && Machine.MfgDll(Settings.LarpExe()) != null)
+            {
+                string offer = L.T("Tu tarjeta puede usar la generación de fotogramas DLSS con MFG Unlocker, incluido con Vespera (experimental).");
+                string on = L.T("MFG Unlocker activado: la generación de fotogramas DLSS se usará al jugar. Si algo falla, desactívalo en Avanzado.");
+                Label mfgNote = Note(pc, offer.Length > on.Length ? offer : on, Theme.Dim, pad, below, pw);   // as tall as the longer
+                mfgNote.Text = store.Get("mfg_unlocker", "off") == "on" ? on : offer;
+                Button mfgButton = Theme.Button(L.T("Activar generación DLSS"), false);
+                mfgButton.SetBounds(pad, mfgNote.Bottom + 4, pw, 32);
+                mfgButton.Enabled = store.Get("mfg_unlocker", "off") != "on";
+                mfgButton.Click += delegate
+                {
+                    Settings.EnableMfg(store);
+                    generator = Setup.FrameGeneration(store, out most);
+                    mfgNote.Text = on;
+                    mfgButton.Enabled = false;
+                    rows.Fill();
+                    SayFrameGeneration();
+                };
+                pc.Controls.Add(mfgButton);
+                below = mfgButton.Bottom + 10;
             }
             int pcH = Math.Max(below + 4, 300);
             pc.SetBounds(m + leftW + gap, top, helpW, pcH);

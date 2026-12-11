@@ -111,7 +111,23 @@ namespace Larp
             Same("Vespera beside launcher first", Settings.FindRuntime(dir), Path.Combine(dir, "vespera.exe"));
             Store preset = new Store();
             preset.Set("close_on_play", "off");
-            Settings.Apply6GB(preset);
+            Settings.Apply6GB(preset, "30", true);
+            Same("6 GB profile as the first start", Settings.Value(preset, options, "upscaler_mode") + "|" + Settings.Value(preset, options, "fps")
+                + "|" + Settings.Value(preset, options, "framegen"), "performance|30|2x");
+            Store noFg = new Store();
+            Settings.Apply6GB(noFg, "60", false);
+            Same("6 GB profile without frame generation", Settings.Value(noFg, options, "fps") + "|" + Settings.Value(noFg, options, "framegen"), "60|off");
+            Store mfg = new Store();
+            Settings.EnableMfg(mfg);
+            Same("MFG Unlocker on", Settings.Value(mfg, options, "mfg_unlocker") + "|" + Settings.Value(mfg, options, "framegen_by") + "|"
+                + Settings.Value(mfg, options, "framegen"), "on|dlss|2x");
+            Same("MFG Unlocker environment", Settings.Environment_(mfg, options, runtime)["LARP_MFG_UNLOCKER"], "1");
+            int mostMfg;
+            Same("MFG cards", (Machine.MfgHelps("NVIDIA GeForce RTX 3050") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 2060 SUPER") ? "y" : "n")
+                + (Machine.MfgHelps("NVIDIA GeForce RTX 3070 Laptop GPU") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 4050 Laptop GPU") ? "y" : "n")
+                + (Machine.MfgHelps("NVIDIA GeForce GTX 1660 Ti") ? "y" : "n") + (Machine.MfgHelps(null) ? "y" : "n"), "yyynnn");
+            Same("MFG gives an RTX 30 DLSS 2x", Machine.FrameGeneration("NVIDIA GeForce RTX 3050", 6, true, out mostMfg) + mostMfg, "dlss2");
+            Same("without MFG an RTX 30 has FSR", Machine.FrameGeneration("NVIDIA GeForce RTX 3050", 6, false, out mostMfg) + mostMfg, "fsr2");
             Same("close on play by default", Settings.Value(preset, options, "close_on_play"), "on");
             Same("6 GB budget", Settings.Arguments(preset, options), "run \"\" --console series-s --stream-budget 2600 --execute");
             var env = Settings.Environment_(preset, options, runtime);
@@ -142,8 +158,8 @@ namespace Larp
             File.WriteAllText(ini, "[untested]\nrt_directional_shadows = high\nglobal_illumination_quality = high\nreflection_quality = medium\n");
             Settings.Push(preset, options, ini);
             var picture = GameIni.Read(ini);
-            Same("6 GB picture", picture["upscaler"] + "|" + picture["upscaler_mode"] + "|" + picture["frame_rate"], "dlss|balanced|60");
-            Same("6 GB texture, sharpness and FG", picture["texture_detail"] + "|" + picture["upscaler_sharpening"] + "|" + picture["frame_generation"], "1 level down|0.3|off");
+            Same("6 GB picture", picture["upscaler"] + "|" + picture["upscaler_mode"] + "|" + picture["frame_rate"], "dlss|performance|30");
+            Same("6 GB texture, sharpness and FG", picture["texture_detail"] + "|" + picture["upscaler_sharpening"] + "|" + picture["frame_generation"], "1 level down|0.3|2x");
             Same("6 GB shadows and BVH", picture["rt_directional_shadows"] + "|" + picture["rt_local_shadows"] + "|" + picture["bvh_quality"], "default|low|low");
             Same("GI and reflections preserved", picture["global_illumination_quality"] + "|" + picture["reflection_quality"], "high|medium");
             Store reloaded = new Store();
