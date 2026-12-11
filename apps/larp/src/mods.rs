@@ -172,8 +172,14 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
     lines.join("\n  ")
 }
 
-fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle::mfg::Arch) -> bool {
-    !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
+/// Whether the built-in unlocker serves (RTX 40 / 50) in place of an
+/// external DLL. `beside_proxy`: an unlocker `winmm.dll` already loaded
+/// beside the program; `explicit_dll`: `LARP_MFG_UNLOCKER_DLL` names one. A
+/// DLL found in an `mfg` folder does not count: the package carries
+/// `bin\mfg\MFGUnlocker.dll` for RTX 20 and 30 cards, and an RTX 40 or 50
+/// keeps the built-in one.
+fn should_use_builtin_unlocker(beside_proxy: bool, explicit_dll: bool, arch: larp_hle::mfg::Arch) -> bool {
+    !beside_proxy && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
@@ -188,7 +194,7 @@ pub fn load_mfg() {
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     let arch = larp_hle::mfg::arch();
-    if should_use_builtin_unlocker(dll.is_some() || beside_proxy.is_some(), explicit_dll, arch) {
+    if should_use_builtin_unlocker(beside_proxy.is_some(), explicit_dll, arch) {
         tracing::info!(
             ?arch,
             "LARP_MFG_UNLOCKER=1: built-in native MFG unlocker active (no external mfg\\winmm.dll needed on RTX 40/50)"
@@ -538,6 +544,18 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    /// The package's `bin\mfg\MFGUnlocker.dll` is for RTX 20 and 30 cards: an
+    /// RTX 40 or 50 keeps the built-in unlocker with it there, and an RTX 20
+    /// or 30 never takes the built-in one.
+    #[test]
+    fn a_packaged_unlocker_dll_leaves_rtx_40_and_50_on_the_built_in_one() {
+        use larp_hle::mfg::Arch;
+        // No proxy beside the program, none named: a DLL in bin\mfg is not asked about.
+        assert!(should_use_builtin_unlocker(false, false, Arch::Ada));
+        assert!(should_use_builtin_unlocker(false, false, Arch::Blackwell));
+        assert!(!should_use_builtin_unlocker(false, false, Arch::AmpereTuring));
     }
 
     #[test]
