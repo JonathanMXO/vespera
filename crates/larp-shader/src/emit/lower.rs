@@ -1223,6 +1223,10 @@ pub(super) fn branches_around_of(
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
+/// What [`Lower::half_sum`] says where not every lane of the wave runs the sum: on a host of
+/// 64-lane waves `super::half_sums_on_wide_host` tries the exact forms that make it every lane's.
+pub(super) const HALF_SUM_WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
+
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
 }
@@ -3732,7 +3736,6 @@ impl<'a> Lower<'a> {
     /// runs, in a thread group that does not fill its waves, and for each half-wave on its
     /// own (half a sum is no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
-        const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
@@ -3755,7 +3758,7 @@ impl<'a> Lower<'a> {
             if halves {
                 need(self.cur_ir);
             }
-            return Err(WHERE);
+            return Err(HALF_SUM_WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;

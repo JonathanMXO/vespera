@@ -753,6 +753,24 @@ fn emit_forms(
             }
         }
     }
+    // A console wave64 compute program on a host of 64-lane waves (AMD) stopped at a 16-bit
+    // wave sum where not every lane runs ([`lower::HALF_SUM_WHERE`]): the exact forms a host
+    // of 32-lane waves takes first (above), without its early-outs and without the branches
+    // that only skip code no lane is left for, which make the body around the sum a block
+    // every lane runs ([`half_sums_on_wide_host`]). A host of 32-lane waves translates
+    // CS_TransposeVecMatMulAlignedOperation (b22a16a178976e1b) that way; an RX 6550M refused
+    // it and a26a38d61f256901, and dropped their dispatches (a player's log, 2026-12-11).
+    if half_sums_on_wide_host(native.stage, native.wave64, &original) {
+        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+            let Some(p) = form else { continue };
+            let (Ok(st), Ok(io)) = (structure::structure(&p), io::raise(&p, native)) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, native, &p, &st, &io, &res);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
@@ -800,6 +818,18 @@ fn emit_forms(
         r => r,
     }
     .map(|(shader, _)| shader)
+}
+
+/// Whether `original`, the translation of a console compute program (`stage`) of 64-lane waves
+/// (`wave64`), stopped at a
+/// 16-bit wave sum where not every lane runs on a host whose waves have 64 lanes: the case
+/// the forms without early-outs and skips are tried for there (a host of 32-lane waves takes
+/// them in its own retries, and its sums are lowered as two halves that exchange).
+fn half_sums_on_wide_host(stage: HwStage, wave64: bool, original: &Result<(HostShader, Option<u32>), ShaderError>) -> bool {
+    stage == HwStage::Cs
+        && wave64
+        && !host_uses_wave32()
+        && matches!(original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::HALF_SUM_WHERE)
 }
 
 #[cfg(test)]
@@ -1226,4 +1256,41 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod half_sum_retry_tests {
+    use super::{HostShader, HwStage, ShaderError, half_sums_on_wide_host, lower};
+
+    fn err(what: &'static str) -> Result<(HostShader, Option<u32>), ShaderError> {
+        Err(ShaderError::Unsupported { offset: 0x22c, what })
+    }
+
+    /// `f` as on a host whose widest wave is 32 lanes (`wave32`) or 64.
+    fn on_host<T>(wave32: bool, f: impl FnOnce() -> T) -> T {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let r = f();
+        lower::TEST_HOST_WAVE32.set(was);
+        r
+    }
+
+    #[test]
+    fn a_wave64_compute_half_sum_stopped_where_not_every_lane_runs_is_retried_on_a_64_lane_host() {
+        // CS_TransposeVecMatMulAlignedOperation (b22a16a178976e1b) and CS_TransposeVecMatMulOperation
+        // (a26a38d61f256901) on an RX 6550M, 2026-12-11.
+        let stopped = err(lower::HALF_SUM_WHERE);
+        assert!(on_host(false, || half_sums_on_wide_host(HwStage::Cs, true, &stopped)));
+    }
+
+    #[test]
+    fn a_32_lane_host_other_stages_other_waves_and_other_errors_are_left_as_they_were() {
+        let stopped = err(lower::HALF_SUM_WHERE);
+        assert!(!on_host(true, || half_sums_on_wide_host(HwStage::Cs, true, &stopped)), "NVIDIA: its own retries");
+        assert!(!on_host(false, || half_sums_on_wide_host(HwStage::Cs, false, &stopped)), "a wave32 program");
+        assert!(!on_host(false, || half_sums_on_wide_host(HwStage::Ps, true, &stopped)), "not compute");
+        let other = err("a wave sum of 16-bit floats in a half-wave");
+        assert!(!on_host(false, || half_sums_on_wide_host(HwStage::Cs, true, &other)), "another refusal");
+        let mask = err(lower::LANE_MASK);
+        assert!(!on_host(false, || half_sums_on_wide_host(HwStage::Cs, true, &mask)));
+    }
 }
