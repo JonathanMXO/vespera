@@ -28,7 +28,13 @@ namespace Larp
         {
             DoubleBuffered = true; BackColor = Theme.Back;
             clock.Interval = FrameMs;
-            clock.Tick += delegate { if (Visible && FindForm() != null) Tick(); else Stop(); };
+            // Each frame checks its window is still the one in use: a dialog opened over it (Advanced,
+            // Controls) does not always tell the window, by Deactivate, before it shows.
+            clock.Tick += delegate
+            {
+                Form owner = FindForm();
+                if (Visible && owner != null && Form.ActiveForm == owner) Tick(); else Stop();
+            };
         }
         public void Release() { if (cached != null) { cached.Dispose(); cached = null; } }
         protected override void OnSizeChanged(EventArgs e) { Release(); base.OnSizeChanged(e); }
