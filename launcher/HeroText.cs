@@ -77,7 +77,7 @@ namespace Larp
         }
     }
 
-    // Home's headline (`title`: a kicker in spaced capitals over the words in the neon type) or the line under
+    // Home's headline (`title`: the state in spaced capitals over the words in the neon type) or the line under
     // it (its parts split by neon diamonds). Text is read by screen readers as it is.
     sealed class HeroText : Control
     {
@@ -119,25 +119,19 @@ namespace Larp
                 Neon.Line(g, Text, Theme.Lead, Theme.Mix(Theme.Text, Theme.Dim, 0.25), Theme.Accent, 2 * s, Height / 2f, Width - s);
                 return;
             }
-            // The kicker: a glowing diamond in the state's colour, the brand and the state in spaced capitals.
+            // The kicker: a glowing diamond and the state in spaced capitals, in the state's colour.
             float cy = 9 * s;
             Color ink = SystemInformation.HighContrast ? Theme.Text : tone;
             if (!SystemInformation.HighContrast)
                 using (SolidBrush halo = new SolidBrush(Color.FromArgb(48, ink)))
                     g.FillEllipse(halo, 2 * s, cy - 6 * s, 12 * s, 12 * s);
             Neon.Diamond(g, ink, 8 * s, cy, 8 * s);
-            float x = 20 * s;
-            string brand = Theme.Spaced("VICE NOIR");
-            Size bs = TextRenderer.MeasureText(g, brand, Theme.Tag, new Size(4000, 400), TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, brand, Theme.Tag, new Point((int)x, (int)(cy - bs.Height / 2f)), Theme.AccentSoft, TextFormatFlags.NoPadding);
-            x += bs.Width;
+            // (The brand is the window's wordmark: the kicker names only the state.)
             if (kicker.Length > 0)
             {
-                using (Pen rule = new Pen(Color.FromArgb(150, Theme.Border), Math.Max(1, s)))
-                    g.DrawLine(rule, x + 9 * s, cy - 5 * s, x + 9 * s, cy + 5 * s);
-                x += 18 * s;
                 string state = Theme.Spaced(kicker.ToUpperInvariant());
-                TextRenderer.DrawText(g, state, Theme.Tag, new Point((int)x, (int)(cy - bs.Height / 2f)), ink, TextFormatFlags.NoPadding);
+                Size ks = TextRenderer.MeasureText(g, state, Theme.Tag, new Size(4000, 400), TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, state, Theme.Tag, new Point((int)(20 * s), (int)(cy - ks.Height / 2f)), ink, TextFormatFlags.NoPadding);
             }
             Neon.Title(g, Text, Theme.Display, 3 * s, 29 * s, Width - 10 * s, true);
         }
