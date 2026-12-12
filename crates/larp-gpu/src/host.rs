@@ -6528,7 +6528,10 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Until the device is made no flight can be in the air: a fence the
+    // title blocks on must not make it (`host` would, and the wait would
+    // stand behind the device's creation).
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -17470,5 +17473,21 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    /// Settling for a fence wait before the device exists leaves it unmade.
+    /// The device is the process's, and other tests make it: run this one
+    /// alone, `<larp-gpu test binary> --ignored --exact
+    /// host::settle_tests::a_fence_wait_does_not_make_the_device`.
+    #[test]
+    #[ignore = "needs a process of its own: other tests make the device"]
+    fn a_fence_wait_does_not_make_the_device() {
+        assert!(super::host_cell().get().is_none(), "the device was made before the test");
+        assert!(super::late(), "settling is skipped with LARP_GPU_TIMING set: nothing to test");
+        super::settle_for_fence();
+        assert!(super::host_cell().get().is_none(), "a fence wait made the device");
     }
 }
