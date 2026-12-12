@@ -4207,6 +4207,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        crate::cardzones::dispatched(list, Some([x, y, z].iter().map(|&n| u64::from(n)).product()));
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6926,6 +6927,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            crate::cardzones::dispatched(list, None);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);

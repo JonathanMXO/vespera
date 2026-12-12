@@ -191,6 +191,35 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// The dispatches recorded in its stretch ([`dispatched`]).
+    work: Work,
+}
+
+/// Dispatches recorded in a stretch, or summed over stretches of one kind:
+/// how many, how many of them were indirect, and the thread groups of the
+/// direct ones (an indirect dispatch's are in a buffer the card reads).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Work {
+    dispatches: u64,
+    indirect: u64,
+    groups: u64,
+}
+
+impl Work {
+    /// One dispatch of `groups` thread groups; `None`: indirect.
+    fn add(&mut self, groups: Option<u64>) {
+        self.dispatches += 1;
+        match groups {
+            Some(groups) => self.groups = self.groups.saturating_add(groups),
+            None => self.indirect += 1,
+        }
+    }
+
+    fn sum(&mut self, other: Work) {
+        self.dispatches += other.dispatches;
+        self.indirect += other.indirect;
+        self.groups = self.groups.saturating_add(other.groups);
+    }
 }
 
 #[derive(Default)]
@@ -323,7 +352,22 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, work: Work::default() });
+}
+
+/// A dispatch recorded into `list` behind its last mark, with the sums on:
+/// counted in that mark's stretch, which holds its time. `groups`: its
+/// thread groups, x times y times z as run (`None`: an indirect one). A
+/// dispatch past a full list's marks counts in its last stretch, as its
+/// time does.
+#[inline(always)]
+pub(crate) fn dispatched(list: &HostList, groups: Option<u64>) {
+    if !times() {
+        return;
+    }
+    if let Some(last) = list.zones.marks().marks.last_mut() {
+        last.work.add(groups);
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -798,8 +842,21 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// [`Work`] by mark name, per host queue: of the stretches in [`SUMS`].
+static WORKS: [Mutex<Option<std::collections::HashMap<String, Work>>>; 2] = [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    if marks.iter().any(|m| m.work.dispatches > 0) {
+        let mut works = WORKS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let works = works.get_or_insert_with(Default::default);
+        for mark in marks.iter().filter(|m| m.work.dispatches > 0) {
+            match works.get_mut(mark.name.as_ref()) {
+                Some(w) => w.sum(mark.work),
+                None => works.entry(mark.name.as_ref().to_owned()).or_default().sum(mark.work),
+            }
+        }
+    }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -954,12 +1011,15 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // The kinds that dispatched: their ms a frame and what they dispatched.
+    let mut dispatching: Vec<(f64, Work, String)> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let works = WORKS[queue].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -969,6 +1029,10 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        for (name, w) in works {
+            let took = sums.get(&name).map_or(0.0, |s| ms(s.ticks) / frames);
+            dispatching.push((took, w, format!("{name}{tag}")));
+        }
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1040,6 +1104,18 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if !dispatching.is_empty() {
+        dispatching.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let heaviest: Vec<String> =
+            dispatching.iter().take(30).map(|(ms, w, name)| dispatch_entry(name, *ms, *w, frames)).collect();
+        tracing::info!(
+            "the dispatches by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames, the heaviest thirty of {} \
+             kinds that dispatched as ms a frame (dispatches a frame, of them indirect, thread groups a frame of the \
+             direct ones, and where none was indirect the microseconds a thread group): {}",
+            dispatching.len(),
+            heaviest.join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1050,6 +1126,22 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// One kind's entry in the report's dispatches line: `ms` a frame of its
+/// stretches, which hold `w` over `frames` frames.
+fn dispatch_entry(name: &str, ms: f64, w: Work, frames: f64) -> String {
+    let per_group = if w.indirect == 0 && w.groups > 0 {
+        format!(", {:.3} us a group", ms * frames * 1e3 / w.groups as f64)
+    } else {
+        String::new()
+    };
+    format!(
+        "{name} {ms:.3} ({:.1} dispatches, {:.1} indirect, {:.1} groups{per_group})",
+        w.dispatches as f64 / frames,
+        w.indirect as f64 / frames,
+        w.groups as f64 / frames,
+    )
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1295,5 +1387,52 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::{Mark, WORKS, Work, dispatch_entry, sum};
+    use std::borrow::Cow;
+
+    fn mark(name: &'static str, groups: &[Option<u64>]) -> Mark {
+        let mut work = Work::default();
+        for &g in groups {
+            work.add(g);
+        }
+        Mark { scope: None, name: Cow::Borrowed(name), work }
+    }
+
+    /// A program's dispatches are summed by the name its stretches go
+    /// under, over lists, with the groups of the direct ones only: what a
+    /// report divides that name's time by.
+    #[test]
+    fn dispatches_count_under_the_stretch_that_holds_their_time() {
+        let marks = [
+            mark("compute a", &[Some(4), Some(6)]),
+            mark("draws: b", &[]),
+            mark("compute a", &[None, Some(u64::MAX)]),
+        ];
+        sum(1, &marks, &[0, 10, 20, 30]);
+        let works = WORKS[1].lock().unwrap().take().unwrap();
+        assert_eq!(works.len(), 1, "a kind that dispatched nothing has no work");
+        assert_eq!(works["compute a"], Work { dispatches: 4, indirect: 1, groups: u64::MAX });
+    }
+
+    #[test]
+    fn a_kind_with_an_indirect_dispatch_has_no_time_a_group() {
+        let mut direct = Work::default();
+        direct.add(Some(1000));
+        direct.add(Some(1000));
+        assert_eq!(
+            dispatch_entry("compute a", 2.0, direct, 2.0),
+            "compute a 2.000 (1.0 dispatches, 0.0 indirect, 1000.0 groups, 2.000 us a group)"
+        );
+        let mut mixed = direct;
+        mixed.add(None);
+        assert_eq!(
+            dispatch_entry("compute a", 2.0, mixed, 2.0),
+            "compute a 2.000 (1.5 dispatches, 0.5 indirect, 1000.0 groups)"
+        );
     }
 }
