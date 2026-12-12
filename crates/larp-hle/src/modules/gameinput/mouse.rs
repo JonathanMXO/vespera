@@ -2940,10 +2940,18 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
 }
 
 /// Whether the mouse places the right stick on the open weapon / equipment
-/// wheel: only while the mouse is captured, and not on the map, while the
-/// right-stick key (Alt) is held or while the mouse flies.
-fn wheel_aims(wheel_open: bool, captured: bool, map_open: bool, rs_mouse_held: bool, flight_mouse: bool) -> bool {
-    wheel_open && captured && !map_open && !rs_mouse_held && !flight_mouse
+/// wheel: only on foot (in a vehicle the wheel is the radio's), while the
+/// mouse is captured, and not on the map, while the right-stick key (Alt)
+/// is held or while the mouse flies.
+fn wheel_aims(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    rs_mouse_held: bool,
+    flight_mouse: bool,
+    in_vehicle: bool,
+) -> bool {
+    wheel_open && captured && !map_open && !rs_mouse_held && !flight_mouse && !in_vehicle
 }
 
 fn drag_range() -> f32 {
@@ -3343,7 +3351,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // right stick, as the puzzle drag does: the pick stays on the slot the
     // mouse points at. The look curve gave the stick the mouse's speed, so
     // the pick followed each stroke's direction and fell back on a stop.
-    let wheel_aim_on = wheel_aims(wheel_open, captured, map_open, rs_mouse_held, flight_mouse);
+    // On foot only, as VODKA 0.6.3 leaves the radio out (`mnk.rs`
+    // `positional_mode`).
+    // In a vehicle the same wheel is the radio's: it keeps the look curve.
+    let in_vehicle = wheel_open && crate::vehicle::seat() != crate::vehicle::Seat::None;
+    let wheel_aim_on = wheel_aims(wheel_open, captured, map_open, rs_mouse_held, flight_mouse, in_vehicle);
     let (left_drag, right_drag, wheel_aim) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
@@ -4408,12 +4420,14 @@ mod tests {
     /// stroke the other way turns it round the rim, and closing recenters.
     #[test]
     fn the_open_wheel_keeps_the_pick_where_the_mouse_points() {
-        assert!(wheel_aims(true, true, false, false, false));
-        assert!(!wheel_aims(false, true, false, false, false));
-        assert!(!wheel_aims(true, false, false, false, false));
-        assert!(!wheel_aims(true, true, true, false, false));
-        assert!(!wheel_aims(true, true, false, true, false));
-        assert!(!wheel_aims(true, true, false, false, true));
+        assert!(wheel_aims(true, true, false, false, false, false));
+        assert!(!wheel_aims(false, true, false, false, false, false));
+        assert!(!wheel_aims(true, false, false, false, false, false));
+        assert!(!wheel_aims(true, true, true, false, false, false));
+        assert!(!wheel_aims(true, true, false, true, false, false));
+        assert!(!wheel_aims(true, true, false, false, true, false));
+        // In a vehicle the wheel is the radio's: it keeps the look curve.
+        assert!(!wheel_aims(true, true, false, false, false, true));
 
         let mut slot = None;
         // Up and right, then the mouse rests for many polls.
