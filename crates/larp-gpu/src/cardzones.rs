@@ -206,6 +206,8 @@ struct Work {
 }
 
 impl Work {
+    const NONE: Work = Work { dispatches: 0, indirect: 0, groups: 0 };
+
     /// One dispatch of `groups` thread groups; `None`: indirect.
     fn add(&mut self, groups: Option<u64>) {
         self.dispatches += 1;
@@ -415,7 +417,8 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] =
+    [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, work: Work::NONE }) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -831,32 +834,22 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
 }
 
 /// What the card's time by what ran holds of one kind of work on one queue
-/// since the last report: its stretches, their ticks, the longest one's.
+/// since the last report: its stretches, their ticks, the longest one's,
+/// and the dispatches recorded in them. Time and dispatches are kept
+/// together, so a report takes both of a landed list or neither.
 #[derive(Default, Clone, Copy)]
 struct Sum {
     stretches: u64,
     ticks: u64,
     longest: u64,
+    work: Work,
 }
 
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// [`Work`] by mark name, per host queue: of the stretches in [`SUMS`].
-static WORKS: [Mutex<Option<std::collections::HashMap<String, Work>>>; 2] = [const { Mutex::new(None) }; 2];
-
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    if marks.iter().any(|m| m.work.dispatches > 0) {
-        let mut works = WORKS[queue].lock().unwrap_or_else(|e| e.into_inner());
-        let works = works.get_or_insert_with(Default::default);
-        for mark in marks.iter().filter(|m| m.work.dispatches > 0) {
-            match works.get_mut(mark.name.as_ref()) {
-                Some(w) => w.sum(mark.work),
-                None => works.entry(mark.name.as_ref().to_owned()).or_default().sum(mark.work),
-            }
-        }
-    }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -868,6 +861,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        s.work.sum(mark.work);
     }
 }
 
@@ -1019,7 +1013,6 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let works = WORKS[queue].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -1029,11 +1022,10 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
-        for (name, w) in works {
-            let took = sums.get(&name).map_or(0.0, |s| ms(s.ticks) / frames);
-            dispatching.push((took, w, format!("{name}{tag}")));
-        }
         for (name, s) in &sums {
+            if s.work.dispatches > 0 {
+                dispatching.push((ms(s.ticks) / frames, s.work, format!("{name}{tag}")));
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -1392,7 +1384,7 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod work_tests {
-    use super::{Mark, WORKS, Work, dispatch_entry, sum};
+    use super::{Mark, SUMS, Work, dispatch_entry, sum};
     use std::borrow::Cow;
 
     fn mark(name: &'static str, groups: &[Option<u64>]) -> Mark {
@@ -1414,9 +1406,12 @@ mod work_tests {
             mark("compute a", &[None, Some(u64::MAX)]),
         ];
         sum(1, &marks, &[0, 10, 20, 30]);
-        let works = WORKS[1].lock().unwrap().take().unwrap();
-        assert_eq!(works.len(), 1, "a kind that dispatched nothing has no work");
-        assert_eq!(works["compute a"], Work { dispatches: 4, indirect: 1, groups: u64::MAX });
+        let sums = SUMS[1].lock().unwrap().take().unwrap();
+        assert_eq!(sums["draws: b"].work, Work::NONE, "a kind that dispatched nothing has no work");
+        // Its time and its dispatches are one entry, taken by a report at once.
+        let a = sums["compute a"];
+        assert_eq!((a.stretches, a.ticks), (2, 20));
+        assert_eq!(a.work, Work { dispatches: 4, indirect: 1, groups: u64::MAX });
     }
 
     #[test]
