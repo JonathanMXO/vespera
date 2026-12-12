@@ -23,7 +23,6 @@ namespace Larp
 {
     static class Native
     {
-        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     }
@@ -79,7 +78,9 @@ namespace Larp
             if (ram > 0 && ram < 20) low.Add(L.F("{0:0} GB de RAM", ram));
             if (card != null && vram > 0 && vram < 10) low.Add(L.F("una GPU con {0:0} GB de VRAM", vram));
             if (low.Count == 0) return "";
-            return L.F("Este equipo tiene {0}. Si hay tirones, usa el perfil ligero (Avanzado) y cierra los programas que usen mucha memoria.", string.Join(L.T(" y "), low.ToArray()));
+            if (vram > 0 && vram <= 6.5 && Nvidia(card))
+                return L.T("Si notas tirones, compara tus ajustes con el perfil de 6 GB.");
+            return L.T("Si notas tirones, prueba el perfil ligero en Avanzado.");
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -310,7 +311,7 @@ namespace Larp
             foreach (KeyValuePair<string, string> p in auto) parts.Add(p.Key + ":" + p.Value);
             parts.Sort(StringComparer.Ordinal);
             store.Set("auto_values", string.Join(",", parts.ToArray()));
-            store.Save();
+            if (!store.Save()) return L.T("Cambios pendientes de guardar.");
             if (set == 0) return null;
             return kept > 0 ? L.F("Ajustes aplicados para este equipo ({0}). Ajustes personales conservados: {1}.", pc, kept) : L.F("Ajustes aplicados para este equipo ({0}).", pc);
         }
@@ -352,9 +353,9 @@ namespace Larp
 
         // Each of `set` in place of its key's last line (a key the file lacks: under [picture]); every other
         // line stays. Nothing is written when nothing changes.
-        public static void Write(string file, Dictionary<string, string> set)
+        public static bool Write(string file, Dictionary<string, string> set, bool launcherSaved)
         {
-            try
+            return SaveFile.Try(file, launcherSaved, delegate
             {
                 List<string> lines = File.Exists(file) ? new List<string>(File.ReadAllLines(file)) : new List<string>();
                 bool changed = false;
@@ -380,9 +381,7 @@ namespace Larp
                 if (!changed) return;
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
                 File.WriteAllLines(file, lines.ToArray(), new UTF8Encoding(false));
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            });
         }
     }
 
@@ -508,11 +507,11 @@ namespace Larp
                 "Muestra la vista del personaje a pie y al conducir. En la versión 1.0.2.1 de GAME TITLE, F7 alterna la cámara en cualquier momento." + f10) { Ini = "first_person" });
 
             // ---- the main window: Picture ----
-            list.Add(new Opt(Group.Picture, "sharpening", "Nitidez", "off",
+            list.Add(new Opt(Group.Main, "sharpening", "Nitidez", "off",
                 new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
                 new string[] { "Sin filtro", "0.1", "0.2", "0,3 (suave)", "0.4", "0,5 (media)", "0.6", "0.7", "0,8 (alta)", "0.9", "1.0" },
                 "Realza los detalles tras el reescalado. FSR usa su propio filtro y DLSS usa NVIDIA Image Scaling. El reescalado interno de GAME TITLE prescinde de este filtro." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
-            list.Add(new Opt(Group.Picture, "exposure", "Exposición", "0.0",
+            list.Add(new Opt(Group.Main, "exposure", "Exposición", "0.0",
                 new string[] { "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" },
                 new string[] { "-2.0 EV", "-1.5 EV", "-1.0 EV", "-0.75 EV", "-0.5 EV", "-0.25 EV", "0 EV", "+0.25 EV", "+0.5 EV", "+0.75 EV", "+1.0 EV", "+1.5 EV", "+2.0 EV" },
                 "Ajusta el brillo de la imagen final en pasos de exposición (EV). Los valores negativos oscurecen la imagen y los positivos la aclaran." + f10) { Ini = "exposure", Kind = Kind.Slider });
@@ -685,7 +684,23 @@ namespace Larp
             Apply6GB(s, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
         }
 
+        public static Store Preview6GB(Store current)
+        {
+            int most;
+            double vram;
+            bool fg = Machine.FrameGeneration(Machine.Card(out vram), vram, current.Get("mfg_unlocker", "off") == "on", out most) != null;
+            Store preview = new Store();
+            Set6GB(preview, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
+            return preview;
+        }
+
         public static void Apply6GB(Store s, string fps, bool frameGeneration)
+        {
+            Set6GB(s, fps, frameGeneration);
+            s.Save();
+        }
+
+        static void Set6GB(Store s, string fps, bool frameGeneration)
         {
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
@@ -704,7 +719,6 @@ namespace Larp
             s.Set("reflex", "on");
             s.Set("keyboard_driving", "on");
             s.Set("prompts", "keys");
-            s.Save();
         }
 
         // MFG Unlocker on (an RTX 20 or 30): DLSS frame generation, 2x unless the player picked more.
@@ -815,7 +829,7 @@ namespace Larp
         }
 
         // The rows that have a key in settings.ini, written there.
-        public static void Push(Store s, Opt[] opts, string ini)
+        public static bool Push(Store s, Opt[] opts, string ini, bool launcherSaved = false)
         {
             Dictionary<string, string> set = new Dictionary<string, string>();
             foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
@@ -828,7 +842,8 @@ namespace Larp
                 for (int k = 0; texts != null && k < texts.Length; k++)
                     if (texts[k] != "default" || file.ContainsKey(o.Inis[k])) set[o.Inis[k]] = texts[k];
             }
-            GameIni.Write(ini, set);
+            s.PendingIni = !GameIni.Write(ini, set, launcherSaved);
+            return !s.PendingIni;
         }
 
         // The folder to show for a log path: the path's own folder if it is a file, else the path, made if missing.
@@ -1022,6 +1037,11 @@ namespace Larp
                 d.FileName = Name;
                 if (now.Length > 0 && Directory.Exists(Path.GetDirectoryName(now))) d.InitialDirectory = Path.GetDirectoryName(now);
                 if (d.ShowDialog(owner) != DialogResult.OK) return null;
+            if (!PathActions.Valid(new[] { d.FileName }, false))
+            {
+                warn(L.T("Elige un archivo ejecutable existente."));
+                return null;
+            }
                 if (!string.Equals(Path.GetFileName(d.FileName), Name, StringComparison.OrdinalIgnoreCase))
                     warn(L.F("Elegiste {0}; el ejecutable esperado es {1}, en la carpeta del juego junto a los archivos .rpf.", Path.GetFileName(d.FileName), Name));
                 return d.FileName;
@@ -1079,44 +1099,94 @@ namespace Larp
         IntPtr window = IntPtr.Zero;
         DateTime windowSeen;
         bool placed;
+        bool autoMinimized;
+        FormWindowState priorState;
         bool quitting;     // closed while the game runs: end with it
         Release release;   // a newer signed release, once a check found one
-        bool checking;
+        CancellationTokenSource checking;
+
+        void StopChecking()
+        {
+            if (checking == null) return;
+            checking.Cancel();
+            checking = null;
+        }
         HelpPane helpPane;   // the window's help card
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible && game != null) Theme.ReleaseArt();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (game != null && WindowState == FormWindowState.Minimized) Theme.ReleaseArt();
+        }
 
         public MainForm()
         {
+            ShellTheme.Apply();
             Text = "Vespera Launcher";
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimumSize = new Size(510, 362);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, "VESPERA", L.T("Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego"), Author, 456);
+            string installed = Updater.Installed(PackageRoot());
+            Theme.Header(this, m, 24, "VESPERA", "Vice Noir" + (installed == "0" ? "" : " · v" + installed)
+                + " · " + L.T("Usa tu propia copia del juego"), Author, 456);
             advanced = Theme.Button(L.T("Avanzado..."), Theme.GearMark);
             advanced.SetBounds(m + full - 128, 28, 128, 34);
-            preset = Theme.Button(L.T("Perfil 6 GB (1080p)"), Theme.ChipMark);
+            preset = Theme.Button(L.T("Comparar perfiles"), Theme.ChipMark);
             preset.SetBounds(advanced.Left - 8 - 200, 28, 200, 34);
-            preset.Click += delegate
+            Button library = Theme.Button(L.T("Mis perfiles"), ButtonKind.Ghost);
+            library.Name = "ProfileLibrary";
+            library.Visible = false;
+            Controls.Add(library);
+            Button six = Theme.Button(L.T("Comparar 6 GB"),Theme.ChipMark);
+            six.Name = "SixGBShortcut";
+            six.Visible = false;
+            Controls.Add(six);
+            EventHandler compareProfiles = delegate(object sender, EventArgs args)
             {
-                Settings.Apply6GB(store);
-                Push();
+                using (var compare = new ProfileDialog(store, opts, sender == library, sender == six))
+                {
+                    if (compare.ShowDialog(this) != DialogResult.OK) return;
+                    store.ApplyChoices(compare.Changes, opts);
+                    store.Save();
+                }
+                bool saved = TryPush();
                 Fill();
-                status.Say(L.F("Perfil de 6 GB aplicado: DLSS en Rendimiento, {0} fps y generación de fotogramas {1}.", store.Get("fps", "30"),
-                    store.Get("framegen", "off") == "off" ? L.T("desactivada") : store.Get("framegen", "2x")), Tone.Good);
+                if (!saved) { status.Say(L.T("Cambios pendientes de guardar."), Tone.Warn); return; }
+                status.Text = L.T("Deshacer el último cambio con Ctrl+Z.");
+            };
+            preset.Click += compareProfiles;
+            library.Click += compareProfiles;
+            six.Click += compareProfiles;
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyData != (Keys.Control | Keys.Z) || !play.Enabled || game != null || ActiveControl is TextBoxBase || !store.UndoChoice()) return;
+                e.SuppressKeyPress = true;
+                store.Save();
+                this.Push();
+                this.Fill();
             };
             advanced.Click += delegate
             {
                 using (AdvancedForm d = new AdvancedForm(this, store, opts)) d.ShowDialog(this);
-                Pull();   // the data folder may be another one now
+                if (!store.SaveFailed && !store.PendingIni) Pull();   // the data folder may be another one now
                 Fill();
             };
             HelpPane help = new HelpPane();
             helpPane = help;
-            help.Idle(L.T("Ajustes de Vespera"), L.T("Selecciona un ajuste para ver su efecto. Clic derecho sobre cualquier fila la devuelve a su valor por defecto.")
+            help.Idle(L.T("Ajustes de Vespera"), L.T("Selecciona un ajuste para ver su efecto. Abre su menú con clic derecho o Mayús+F10.")
                 + "\n\n" + L.T("Tu equipo (verde: va bien; ámbar: va justo):"), PcChips(store));
             // Under Play, where a player looks after a run that went wrong.
             Button logs = Theme.Button(L.T("Registros"), Theme.FolderMark);
@@ -1147,22 +1217,39 @@ namespace Larp
             Section gameCard = new Section(L.T("Juego"), Theme.GamepadMark);
             gameBox = PathRow(gameCard, L.T("Ejecutable"), pad, 38, w, PickGame);
             EventHandler sayGame = delegate { help.Set(L.T("Ejecutable"), GameExe.Hint()); };
+            PathActions.Menu(gameBox, delegate { return Settings.SelectedPath(store, "game_exe"); });
+            PathActions.Drop(this, false, delegate { return game == null && precompiling == null && play.Enabled; },
+                delegate(string path)
+                {
+                    Settings.SelectPath(store, "game_exe", path);
+                    store.Save();
+                    ShowGame();
+                });
             gameBox.Enter += sayGame;
             gameBox.MouseEnter += sayGame;
-            main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); Summarize(); });   // the render sizes follow the resolution
+            Opt[] visual = Settings.In(opts, Group.Main);
+            Array.Sort(visual, (left,right) => ImageGuide.Rank(left).CompareTo(ImageGuide.Rank(right)));
+            main = new OptionsPanel(store, help, w, visual, delegate { Push(); main.Fill(); Summarize(); });   // the render sizes follow the resolution
             main.Location = new Point(pad, 38 + 34);
             gameCard.Controls.Add(main);
             gameCard.SetBounds(m, top, leftW, main.Bottom + 18);
-            Section pictureCard = new Section(L.T("Imagen"), Theme.PictureMark);
-            picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture), Push);
+            Section pictureCard = new Section(L.T("Texturas y memoria"), Theme.ChipMark);
+            picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture), delegate { Push(); RefreshHome(); });
             picture.Location = new Point(pad, 38);
             pictureCard.Controls.Add(picture);
+            SettingsSearch.Attach(this, store, main, picture);
             pictureCard.SetBounds(m, gameCard.Bottom + gap, leftW, picture.Bottom + 18);
             play = Theme.Button(L.T("Jugar"), true);
             ((FlatButton)play).PlayMark = true;
             play.Font = Theme.Head;
             play.SetBounds(m + leftW + gap, pictureCard.Bottom - 64, helpW, 64);
-            play.Click += delegate { Play(); };
+            play.Click += delegate
+            {
+                if (Settings.LarpExe() == null) { home.Installation(); return; }
+                if (Settings.SelectedPath(store, "game_exe").Length == 0 || !File.Exists(Settings.SelectedPath(store, "game_exe")))
+                { PickGame(); return; }
+                Play();
+            };
             // The channels, above Play: news, help and reports.
             Button fluxer = Theme.Brand("Fluxer", FluxerBlue, delegate(Graphics g, Rectangle r, Color ink) { Theme.BubbleMark(g, r, ink, FluxerBlue); });
             Button telegram = Theme.Brand("Telegram", TelegramBlue, Theme.PlaneMark);
@@ -1174,30 +1261,70 @@ namespace Larp
             // Above them, what a report there needs: the logs' ZIP and the PC's facts.
             Button report = Theme.Button(L.T("Preparar registros para reportar"), Theme.ShareMark);
             report.SetBounds(fluxer.Left, fluxer.Top - 8 - 34, helpW, 34);
+            report.Name = "SessionReport";
             report.Click += delegate { PrepareReport(report); };
             EventHandler sayReport = delegate { help.Set(L.T("Preparar registros para reportar"), L.T("Crea un ZIP con tus registros (sin tu nombre de usuario de Windows), lo muestra en su carpeta y copia los datos de tu equipo. Adjunta el ZIP en Telegram o Fluxer, pega los datos (Ctrl+V) y cuenta qué pasó.")); };
             report.Enter += sayReport;
             report.MouseEnter += sayReport;
             Controls.Add(report);
-            help.Place(m + leftW + gap, top, helpW, report.Top - gap - top);
+            var controlsTab = Theme.Button(L.T("Controles"), false);
+            controlsTab.Name = "ControlsTab";
+            controlsTab.SetBounds(report.Left, report.Top - 40, report.Width, 34);
+            controlsTab.Click += delegate
+            {
+                if (game != null || precompiling != null || !play.Enabled) return;
+                string runtime = Settings.LarpExe();
+                var start = runtime == null || GameRuns() ? null : Start(runtime, "controls-preview \"" + Settings.IniFile(store, runtime) + "\"", Settings.Environment_(store, opts, runtime));
+                using (var preview = new KeyPreviewForm(start)) preview.ShowDialog(this);
+            };
+            Controls.Add(controlsTab);
+            help.Place(m + leftW + gap, top, helpW, controlsTab.Top - gap - top);
             // The bottom row: the notice, wrapped on up to three lines, and the folders' buttons.
             status = new Notice();
+            status.AccessibleName = L.T("Estado de la sesión");
+            status.Click += delegate { if (session != null && game == null) session.Open(this, status); };
+            status.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (session == null || game != null || (e.KeyCode != Keys.Enter && e.KeyCode != Keys.Space)) return;
+                e.SuppressKeyPress = true;
+                session.Open(this, status);
+            };
+            status.TextChanged += delegate
+            {
+                bool available = session != null && status.Text == session.Summary;
+                status.TabStop = available;
+                status.Cursor = available ? Cursors.Hand : Cursors.Default;
+                if (!available) session = null;
+            };
             logs.SetBounds(m + full - 120, pictureCard.Bottom + gap + 11, 120, 32);
             captures.SetBounds(logs.Left - 8 - 116, logs.Top, 116, 32);
             status.SetBounds(m, pictureCard.Bottom + gap, captures.Left - m - 12, 54);
             // Beside the folders' buttons: a check for a newer signed release, which becomes "Update to ..." once
             // one is found.
-            check = Theme.Button(L.T("Buscar actualización"), Theme.RefreshMark);
+            bool packaged = CanUpdate(PackageRoot());
+            check = Theme.Button(packaged ? L.T("Buscar actualización") : L.T("Compilación de desarrollo"), ButtonKind.Ghost);
+            ((FlatButton)check).Mark = packaged ? (Action<Graphics, Rectangle, Color>)Theme.RefreshMark : Theme.InfoMark;
             check.SetBounds(captures.Left - 8 - 184, logs.Top, 184, 32);
-            check.Click += delegate { CheckUpdate(true); };
-            EventHandler sayCheck = delegate { help.Set(L.T("Buscar actualización"), L.T("Comprueba ahora si hay una versión nueva de Vespera.")); };
+            check.Click += delegate
+            {
+                if (CanUpdate(PackageRoot())) CheckUpdate(true);
+                else status.Text = L.T("Esta copia no tiene una versión instalada. Las actualizaciones automáticas están desactivadas.");
+            };
+            EventHandler sayCheck = delegate { if (packaged) help.Set(L.T("Buscar actualización"), L.T("Comprueba ahora si hay una versión nueva de Vespera.")); };
             check.Enter += sayCheck;
             check.MouseEnter += sayCheck;
-            update = Theme.Button("", true);
+            update = Theme.Button("", ButtonKind.Ghost);
             ((FlatButton)update).Mark = Theme.DownloadMark;
             update.Bounds = check.Bounds;
             update.Visible = false;
-            update.Click += delegate { Install(); };
+            update.Click += delegate
+            {
+                if (release == null || game != null || GameRuns()) return;
+                string notes = L.F("Nueva versión: Vespera {0}", release.Version) + "\n\n" + release.Notes +
+                    "\n\n" + L.T("¿Continuar a la instalación?");
+                if (MessageBox.Show(this, notes, update.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    Install();
+            };
             status.Width = check.Left - status.Left - 12;
             ToolTip whole = new ToolTip();
             whole.SetToolTip(captures, captureShortcut);
@@ -1207,30 +1334,64 @@ namespace Larp
             Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, fluxer, telegram, advanced, preset, check, update, captures, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
+            InstallHome(gameCard, pictureCard, help, captures, logs, report, fluxer, telegram);
             ActiveControl = play;
+            Load += delegate { WindowPlacement.Restore(this, store); };
+            FormClosing += delegate
+            {
+                if (game == null && !progressCloses) WindowPlacement.Remember(this, store);
+            };
             watch.Interval = 250;
             watch.Tick += delegate { Watch(); };
+            FormClosed += delegate { StopChecking(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                store.Save();
                 // larp writes to this launcher's pipe: the launcher stays (hidden) until the game ends.
-                if (game != null) { e.Cancel = true; quitting = true; Hide(); }
+                if (game != null) { e.Cancel = true; quitting = true; Hide(); return; }
+                if ((store.HasChanges && !store.Save()) || (store.PendingIni && !TryPush()))
+                    e.Cancel = MessageBox.Show(this, L.T("¿Salir y descartar los cambios pendientes?"),
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes;
             };
             ShowGame();
             Shown += delegate
             {
                 ShowGame();   // at its scaled size, which the path is shortened to
-                if (Settings.LarpExe() == null) status.Say(L.T("Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin."), Tone.Warn);
-                else if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) PickGame();
+                // The banner owns installation issues. Keep the notice available for real errors.
+                RefreshHome();
                 string warning = Machine.Warning();
-                if (status.Text.Length == 0) status.Say(set != null && warning.Length > 0 ? set + " " + warning : set ?? warning, warning.Length > 0 ? Tone.Warn : Tone.Info);
-                if (Settings.Value(store, opts, "auto_update") == "on") CheckUpdate(false);
+                if (Settings.LarpExe() != null && status.Text.Length == 0) status.Say(warning.Length > 0 ? warning : set ?? "", warning.Length > 0 ? Tone.Warn : Tone.Info);
+                if (packaged && Settings.Value(store, opts, "auto_update") == "on") CheckUpdate(false);
             };
         }
 
         // The game's settings.ini, read into the rows / written from them (nothing without larp.exe).
         void Pull() { string larp = Settings.LarpExe(); if (larp != null) Settings.Pull(store, opts, Settings.IniFile(store, larp)); }
-        public void Push() { string larp = Settings.LarpExe(); if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp)); }
+        internal static string SaveMessage(bool ok, bool runtime)
+        {
+            if (!ok) return L.T("Cambios pendientes de guardar.");
+            return runtime ? L.T("Cambios guardados  ·  Ctrl+Z para deshacer el último ajuste") :
+                L.T("Ajustes locales guardados. Falta instalar el motor.");
+        }
+
+        public void Push()
+        {
+            bool ok = TryPush();
+            if (status != null && game == null && Visible && !progressWatch.Enabled)
+                status.Say(SaveMessage(ok, Settings.LarpExe() != null), ok ? Tone.Good : Tone.Warn);
+        }
+
+        bool TryPush()
+        {
+            if (store.SaveFailed) { store.PendingIni = true; return false; }
+            string larp = Settings.LarpExe();
+            if (larp == null) { store.PendingIni = false; return true; }
+            return Settings.Push(store, opts, Settings.IniFile(store, larp), true);
+        }
+
+        bool SaveBeforeRun()
+        {
+            return (!store.HasChanges || store.Save()) && TryPush();
+        }
         void Fill() { main.Fill(); picture.Fill(); Summarize(); }
 
         // Under Play, what it starts with: the upscaler and its mode, frame generation and the FPS limit.
@@ -1242,15 +1403,34 @@ namespace Larp
             string[] modeNames = L.All(new string[] { "Nativa", "Calidad ultra", "Calidad", "Equilibrada", "Rendimiento", "Rendimiento ultra" });
             int at = Array.IndexOf(modes, mode);
             string upName = up == "dlss" ? "DLSS" : up == "fsr" ? "FSR" : up == "ditto" ? "DittoSR" : L.T("Interno");
+            RefreshHome();
             List<string> parts = new List<string>();
             parts.Add(at >= 0 ? upName + " " + modeNames[at] : upName);
             if (fg != null && fg != "off") parts.Add(L.F("generación {0}", fg));
-            parts.Add(fps + " fps");
-            ((FlatButton)play).Sub = string.Join(" · ", parts.ToArray());
+            parts.Add(L.F("Base {0} FPS", fps));
+            play.AccessibleDescription = string.Join(" · ", parts.ToArray());
+            ((FlatButton)play).Sub = play.AccessibleDescription;
         }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
         void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+
+        HomeView home;
+        void RefreshHome()
+        {
+            if (home != null) home.RefreshValues(Settings.LarpExe() != null, File.Exists(Settings.SelectedPath(store, "game_exe")));
+        }
+
+        void InstallHome(Section gameCard, Section pictureCard, HelpPane help, Button captures, Button logs,
+            Button report, Button fluxer, Button telegram)
+        {
+            var launch = new Button[] { play, preset, advanced, captures, logs, check, update, report, fluxer, telegram };
+            home = new HomeView(this, store, opts, gameCard, pictureCard, help, status, launch, PickGame);
+            play.EnabledChanged += delegate { home.SetBusy(!play.Enabled); };
+            Load += delegate { AutoScroll = false; AutoScrollMinSize = Size.Empty; home.Arrange(); };
+            SizeChanged += delegate { if (WindowState != FormWindowState.Minimized) home.Arrange(); };
+            ClientSize = new Size(1000, 708);
+        }
 
         // A channel's button: opens its page in the browser; its line in the help card.
         void Link(Button b, HelpPane help, string url, string about)
@@ -1316,34 +1496,41 @@ namespace Larp
 
         // Looks for a newer signed release without holding the window; `said`: asked for (its button), so the
         // status line also says when there is none or the check failed.
+        internal static bool CanUpdate(string folder)
+        {
+            string version = Updater.Installed(folder);
+            return version != "0" && Updater.Compare(version, "0") > 0;
+        }
+
         public void CheckUpdate(bool said)
         {
-            if (checking) return;
-            checking = true;
+            if (!CanUpdate(PackageRoot())) return;
+            if (checking != null || game != null || precompiling != null || progressWatch.Enabled || GameRuns()) return;
+            var source = new CancellationTokenSource();
+            checking = source;
             if (said) status.Text = L.T("Buscando actualizaciones...");
             string installed = Updater.Installed(PackageRoot());
             ThreadPool.QueueUserWorkItem(delegate
             {
                 Release found = null;
                 string error = null;
-                try { found = Updater.Latest(installed); }
+                try { found = Updater.Latest(installed, source.Token); }
                 catch (Exception e) { error = e.Message; }
                 try
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        checking = false;
+                        if (checking != source || source.IsCancellationRequested) return;
+                    checking = null;
+                    if (game != null || progressWatch.Enabled || GameRuns()) return;
                         if (found != null)
                         {
                             release = found;
                             update.Text = L.F("Actualizar a {0}", found.Version);
-                            // Its news in the help card, where a player reads before pressing.
-                            helpPane.Set(L.F("Nueva versión: Vespera {0}", found.Version),
-                                L.F("Pulsa «Actualizar a {0}» para instalarla. Solo se instala si su firma digital es la del proyecto.", found.Version)
-                                + (string.IsNullOrEmpty(found.Notes) ? "" : "\n\n" + found.Notes));
-                            check.Visible = false;
+                            update.AccessibleDescription = release.Notes;
+                        check.Visible = false;
                             update.Visible = true;
-                            if (said || status.Text.Length == 0) status.Say(L.F("Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", found.Version), Tone.Good);
+                            if (said) status.Say(L.F("Hay una versión nueva de Vespera: {0}. Pulsa «Actualizar» para instalarla.", found.Version), Tone.Good);
                         }
                         else if (said)
                             status.Say(error != null ? L.F("No se pudo buscar una actualización: {0}", error) : L.F("Vespera está al día ({0}).", installed), error != null ? Tone.Warn : Tone.Good);
@@ -1374,8 +1561,8 @@ namespace Larp
             if (game != null || precompiling != null || GameRuns()) { status.Say(L.T("Cierra el juego antes de actualizar."), Tone.Warn); return; }
             if (MessageBox.Show(this, L.F("¿Instalar Vespera {0}?\n\n{1}\n\nSe descargan unos {2:0} MB. Tus ajustes, partidas, caché y registros se conservan. El launcher se cerrará y volverá a abrirse.",
                     r.Version, r.Notes, r.Size / 1048576.0), L.T("Actualización"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (!store.Save() || (store.PendingIni && !TryPush())) return;
             Busy(true);
-            store.Save();
             string root = PackageRoot();
             long shown = -1;
             ThreadPool.QueueUserWorkItem(delegate
@@ -1417,7 +1604,7 @@ namespace Larp
             return PathRow(host, label, x, y, w, OptionsPanel.LabelWidth, pick);
         }
 
-        public static TextBox PathRow(Control host, string label, int x, int y, int w, int labelWidth, Action pick)
+        public static TextBox PathRow(Control host, string label, int x, int y, int w, int labelWidth, Action pick, Action reset = null)
         {
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
             l.AutoSize = false;
@@ -1426,9 +1613,18 @@ namespace Larp
             FieldBox field = new FieldBox(false);
             field.Box.ReadOnly = true;
             const int btnW = 92;
-            field.SetBounds(x + labelWidth, y, w - labelWidth - btnW - 8, 28);
+            int resetWidth = reset == null ? 0 : 112;
+            field.SetBounds(x + labelWidth, y, w - labelWidth - btnW - 8 - resetWidth, 28);
+            if (reset != null)
+            {
+                Button useDefault = Theme.Button(L.T("Por defecto"), false);
+                useDefault.SetBounds(x + w - resetWidth + 8, y, resetWidth - 8, 28);
+                useDefault.AccessibleName = label + " " + useDefault.Text;
+                useDefault.Click += delegate { reset(); };
+                host.Controls.Add(useDefault);
+            }
             Button b = Theme.Button(L.T("Cambiar..."), false);
-            b.SetBounds(x + w - btnW, y, btnW, 28);
+            b.SetBounds(x + w - btnW - resetWidth, y, btnW, 28);
             b.Click += delegate { pick(); };
             host.Controls.AddRange(new Control[] { l, field, b });
             return field.Box;
@@ -1437,6 +1633,7 @@ namespace Larp
         void ShowGame()
         {
             GameExe.Show(gameBox, Settings.SelectedPath(store, "game_exe"));
+            RefreshHome();
         }
 
         // The game's executable itself (GameExe.Name; larp is given the file).
@@ -1449,7 +1646,12 @@ namespace Larp
             ShowGame();
         }
 
-        public void LowEnd() { status.Text = Settings.LowEnd(store); Push(); Fill(); }
+        public void LowEnd()
+        {
+            string text = Settings.LowEnd(store);
+            status.Text = TryPush() ? text : L.T("Cambios pendientes de guardar.");
+            Fill();
+        }
 
         public void ShaderHeap()
         {
@@ -1479,8 +1681,10 @@ namespace Larp
         public void Precompile(Action then)
         {
             if (game != null || precompiling != null) return;
+            StopChecking();
             string larp = Settings.LarpExe();
             if (larp == null) { status.Say(L.T("Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin."), Tone.Warn); return; }
+            if (!SaveBeforeRun()) return;
             string exe = Settings.SelectedPath(store, "game_exe");
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             if (!File.Exists(exe)) { status.Say(L.T("Selecciona primero el ejecutable de GAME TITLE."), Tone.Warn); return; }
@@ -1490,7 +1694,6 @@ namespace Larp
             {
                 Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
                 Process p2 = new Process();
-                Push();
                 p2.StartInfo = Start(larp, args, env);
                 p2.EnableRaisingEvents = true;
                 p2.Exited += delegate
@@ -1519,9 +1722,19 @@ namespace Larp
 
         // ---- starting ----
 
+        protected override bool ProcessDialogKey(Keys keyData)
+        {
+            if (keyData == Keys.Enter && !(ActiveControl is Button)) return true;
+            return base.ProcessDialogKey(keyData);
+        }
+
         void Play()
         {
             if (game != null || precompiling != null || !play.Enabled) return;
+            StopChecking();
+            WindowPlacement.Remember(this, store);
+            store.Save();
+            if (Instance.OfferReturn(Settings.LarpExe())) return;
             if (Settings.Value(store, opts, "precompile") == "on" && File.Exists(Settings.SelectedPath(store, "game_exe"))) Precompile(Launch);
             else Launch();
         }
@@ -1531,19 +1744,20 @@ namespace Larp
             if (game != null) return;
             string larp = Settings.LarpExe();
             if (larp == null) { status.Say(L.T("Coloca vespera.exe o larp.exe junto al launcher o en la carpeta bin."), Tone.Warn); return; }
-            if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { PickGame(); if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) return; }
+            if (!File.Exists(Settings.SelectedPath(store, "game_exe"))) { PickGame(); if (store.SaveFailed || !File.Exists(Settings.SelectedPath(store, "game_exe"))) return; }
+            if (!SaveBeforeRun()) return;
             Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             try
             {
                 Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
                 Directory.CreateDirectory(env["LARP_DATA_DIR"]);
                 Directory.CreateDirectory(Store.LogDir);
-                Push();
                 string arguments = Settings.Arguments(store, opts, env["LARP_CACHE_DIR"]);
                 if (Settings.Value(store, opts, "close_on_play") == "on")
                 {
                     int pid = Detached.Start(Start(larp, arguments, env), Path.Combine(Store.LogDir, "play.log"), Settings.Value(store, opts, "priority"));
                     // The launcher shows the start until the game's window is there (at most CloseWait), then closes.
+                    Busy(true);
                     ShowProgress(pid, true);
                     return;
                 }
@@ -1601,11 +1815,7 @@ namespace Larp
         readonly System.Windows.Forms.Timer progressWatch = new System.Windows.Forms.Timer();
         DateTime progressFrom;
         public static double CloseWait = 10;   // the tests' launcher closes sooner
-        const double ShadersAfter = 8;
-
-        // Over the window: the start's phases (starting, the shaders, opening the game) until the game's window
-        // shows. `closing`: the launcher closes then, or after CloseWait seconds (it is not needed by the game);
-        // else it stays and the progress goes when the window shows.
+        // Signal indeterminate activity only until a window exists.
         void ShowProgress(int pid, bool closing)
         {
             if (progress == null)
@@ -1614,7 +1824,10 @@ namespace Larp
                 progress.Bounds = ClientRectangle;
                 Controls.Add(progress);
             }
-            progress.Phase = 0;
+            progress.Dock = DockStyle.Fill;
+            progress.LogPath = closing ? Path.Combine(Store.LogDir, "play.log") : logPath;
+            progress.Advance(0);
+            Taskbar.Activity(Handle, true);
             progress.Visible = true;
             progress.BringToFront();
             progressFrom = DateTime.Now;
@@ -1629,7 +1842,7 @@ namespace Larp
 
         int progressPid;
         bool progressCloses;
-        DateTime windowAt = DateTime.MinValue;
+
 
         void OnProgressTick(object sender, EventArgs e)
         {
@@ -1645,48 +1858,56 @@ namespace Larp
             }
             catch (ArgumentException) { gone = true; }
             catch (InvalidOperationException) { gone = true; }
-            if (shown && progress.Phase < 2) { progress.Phase = 2; windowAt = DateTime.Now; }
-            else if (!shown && progress.Phase == 0 && since >= ShadersAfter) progress.Phase = 1;
-            bool done = gone || (shown && (DateTime.Now - windowAt).TotalSeconds >= 1.5);
-            if (progressCloses && (done || since >= CloseWait)) { progressWatch.Stop(); Close(); return; }
-            if (!progressCloses && done) { progressWatch.Stop(); progress.Visible = false; }
+            if (gone || shown || (progressCloses && since >= CloseWait))
+            {
+                progressWatch.Stop();
+                Taskbar.Activity(Handle, false);
+                if (progressCloses) Close();
+                else progress.Visible = false;
+            }
+            else if (Visible && WindowState != FormWindowState.Minimized) progress.Advance(since);
         }
 
         void Ended(string text, Tone tone)
         {
             watch.Stop();
             progressWatch.Stop();
-            if (progress != null) progress.Visible = false;
+            if (progress != null) { Taskbar.Activity(Handle, false); progress.Visible = false; }
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;
             if (quitting) { Application.Exit(); return; }
+            if (session != null) text = session.Summary;
+            store.ForgetChoice();
             // What the F10 menu changed in this run shows in the rows.
             Pull();
             store.Save();
             Fill();
             Busy(false);
             status.Say(text, tone);
-            WindowState = FormWindowState.Normal;
-            Activate();
+            if (autoMinimized && WindowState == FormWindowState.Minimized)
+            {
+                if (Form.ActiveForm != null) WindowState = priorState;
+                else Instance.Signal(Handle);
+            }
+            autoMinimized = false;
         }
 
-        // The last "Error: ..." line larp wrote, with a space in front; "" if none.
-        string LastError()
+        SessionResult session;
+
+        protected override void WndProc(ref Message m)
         {
-            try
+            if (Instance.IsRequest(m.Msg))
             {
-                string found = "";
-                using (FileStream f = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader r = new StreamReader(f))
+                if (game != null && !game.HasExited)
                 {
-                    string line;
-                    while ((line = r.ReadLine()) != null)
-                        if (line.StartsWith("Error: ", StringComparison.Ordinal)) found = line.Substring(7);
+                    if (Instance.Foreground(game.Id)) Instance.Signal(Handle);
+                    else Instance.OfferReturn(Settings.LarpExe());
                 }
-                return found.Length > 0 ? " " + found : "";
+                else Instance.ShowDialogOrOwner(this);
+                return;
             }
-            catch (Exception) { return ""; }
+            base.WndProc(ref m);
         }
 
         // ---- while the game runs (every 250 ms) ----
@@ -1699,7 +1920,8 @@ namespace Larp
                 game.WaitForExit(); // Drain both redirected streams before closing the log.
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
-                Ended(L.F("Vespera terminó (código {0}).", code) + (code != 0 ? LastError() : "") + L.T(" Registro: ") + Path.GetFileName(logPath), code == 0 ? Tone.Info : Tone.Warn);
+                if (!quitting) session = new SessionResult(logPath, code);
+                Ended("", code == 0 ? Tone.Info : Tone.Warn);
                 return;
             }
             if (window == IntPtr.Zero)
@@ -1708,7 +1930,12 @@ namespace Larp
                 if (game.MainWindowHandle == IntPtr.Zero) return;
                 window = game.MainWindowHandle;
                 windowSeen = DateTime.Now;
-                WindowState = FormWindowState.Minimized;
+                autoMinimized = Visible && WindowState != FormWindowState.Minimized;
+                if (autoMinimized)
+                {
+                    priorState = WindowState;
+                    WindowState = FormWindowState.Minimized;
+                }
                 return;
             }
             // Move a supervised window to the selected display once it is ready.
@@ -1758,14 +1985,24 @@ namespace Larp
             OptionsPanel panel = new OptionsPanel(store, help, innerW, 240, Settings.In(opts, Group.Advanced), main.Push);
             panel.Location = new Point(4, 2);
             rowsScroll.Controls.Add(panel);
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyData != (Keys.Control | Keys.Z) || extraBox.Focused || ActiveControl is TextBoxBase || !store.UndoChoice()) return;
+                e.SuppressKeyPress = true;
+                store.Save();
+                main.Push();
+                panel.Fill();
+            };
             rows.Controls.Add(rowsScroll);
+            SettingsSearch.Attach(this, store, panel);
             rows.SetBounds(m, top, leftW, rowsH);
 
             Section folders = new Section(L.T("Carpetas y archivos"), Theme.FolderMark);
-            cacheBox = MainForm.PathRow(folders, L.T("Caché"), pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", L.T("Carpeta de cachés de Vespera (shaders y pipelines compilados). Cancela para volver al valor por defecto.")); });
-            dataBox = MainForm.PathRow(folders, L.T("Datos"), pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", L.T("Carpeta de partidas y settings.ini (también usada por F10). Cancela para volver al valor por defecto.")); });
-            streamlineBox = MainForm.PathRow(folders, L.T("SDK de Streamline"), pad, 38 + 68, w, pathLabelW, PickStreamline);
-            bindingsBox = MainForm.PathRow(folders, L.T("Controles (.ini)"), pad, 38 + 102, w, pathLabelW, PickBindings);
+            cacheBox = MainForm.PathRow(folders, L.T("Caché"), pad, 38, w, pathLabelW, delegate { PickFolder("cache_dir", L.T("Carpeta de cachés de Vespera (shaders y pipelines compilados).")); }, delegate { SetPath("cache_dir", DialogResult.OK, ""); });
+            dataBox = MainForm.PathRow(folders, L.T("Datos"), pad, 38 + 34, w, pathLabelW, delegate { PickFolder("data_dir", L.T("Carpeta de partidas y settings.ini (también usada por F10).")); }, delegate { SetPath("data_dir", DialogResult.OK, ""); });
+            streamlineBox = MainForm.PathRow(folders, L.T("SDK de Streamline"), pad, 38 + 68, w, pathLabelW, PickStreamline, delegate { SetPath("streamline_dir", DialogResult.OK, ""); });
+            bindingsBox = MainForm.PathRow(folders, L.T("Controles (.ini)"), pad, 38 + 102, w, pathLabelW, PickBindings, delegate { SetPath("bindings", DialogResult.OK, ""); });
             folders.SetBounds(m, rows.Bottom + gap, leftW, foldersH);
 
             help.Place(m + leftW + gap, top, helpW, rowsH);
@@ -1797,6 +2034,16 @@ namespace Larp
             ClientSize = new Size(leftW + gap + helpW + 2 * m, y + 32 + 18);
             CancelButton = close;
             ActiveControl = close;
+            PathActions.Menu(cacheBox, delegate { return PathActions.Resolve(store, "cache_dir"); });
+            PathActions.Menu(dataBox, delegate { return PathActions.Resolve(store, "data_dir"); });
+            PathActions.Menu(streamlineBox, delegate { return PathActions.Resolve(store, "streamline_dir"); });
+            PathActions.Menu(bindingsBox, delegate { return PathActions.Resolve(store, "bindings"); });
+            PathActions.Drop(bindingsBox, true, delegate { return true; }, delegate(string path)
+            {
+                Settings.SelectPath(store, "bindings", path);
+                store.Save();
+                ShowPaths();
+            });
             FormClosing += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
             ShowPaths();
         }
@@ -1825,16 +2072,27 @@ namespace Larp
             bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : L.T("(controles predeterminados)");
         }
 
-        // Cancel: back to the default.
+        // Only the explicit default button passes an empty path. Cancelling preserves the previous selection.
+        internal static bool SavePath(Store store, string key, DialogResult result, string path)
+        {
+            if (result != DialogResult.OK) return false;
+            Settings.SelectPath(store, key, path);
+            store.Save();
+            return true;
+        }
+
+        void SetPath(string key, DialogResult result, string path)
+        {
+            if (SavePath(store, key, result, path)) ShowPaths();
+        }
+
         void PickFolder(string key, string about)
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
                 d.Description = about;
                 d.ShowNewFolderButton = true;
-                Settings.SelectPath(store, key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
-                store.Save();
-                ShowPaths();
+                SetPath(key, d.ShowDialog(this), d.SelectedPath);
             }
         }
 
@@ -1863,10 +2121,11 @@ namespace Larp
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = L.T("Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL. Si cancelas, se usará la carpeta streamline junto al ejecutable de Vespera.");
+                d.Description = L.T("Selecciona la carpeta del SDK de NVIDIA Streamline que contiene bin\\x64\\sl.interposer.dll, o la carpeta de la DLL.");
                 d.ShowNewFolderButton = false;
-                string found = "";
-                if (d.ShowDialog(this) == DialogResult.OK)
+                DialogResult result = d.ShowDialog(this);
+                string found = null;
+                if (result == DialogResult.OK)
                 {
                     found = InterposerFolder(d.SelectedPath, 3);
                     if (found == null)
@@ -1875,22 +2134,18 @@ namespace Larp
                         return;
                     }
                 }
-                Settings.SelectPath(store, "streamline_dir", found);
-                store.Save();
-                ShowPaths();
+                SetPath("streamline_dir", result, found);
             }
         }
 
-        // larp's controls.ini (keys and mouse as a pad; mouse sensitivity and inverted Y are lines of it). Cancel: none.
+        // larp's controls.ini (keys and mouse as a pad; mouse sensitivity and inverted Y are lines of it).
         void PickBindings()
         {
             using (OpenFileDialog d = new OpenFileDialog())
             {
-                d.Title = L.T("Selecciona el archivo de controles de teclado y ratón (controls.ini). Si cancelas, se usarán los controles predeterminados.");
+                d.Title = L.T("Selecciona el archivo de controles de teclado y ratón (controls.ini).");
                 d.Filter = L.T("Archivos de controles (*.ini)|*.ini|Todos los archivos (*.*)|*.*");
-                Settings.SelectPath(store, "bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
-                store.Save();
-                ShowPaths();
+                SetPath("bindings", d.ShowDialog(this), d.FileName);
             }
         }
     }
@@ -1913,7 +2168,6 @@ namespace Larp
                 Console.Write(Settings.Describe(Store.Load(), Settings.Options(), larp));
                 return;
             }
-            Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             // A copy in the temporary folder that puts an update in place (Updater.Begin), before the one-launcher
@@ -1929,9 +2183,10 @@ namespace Larp
             {
                 if (!first)
                 {
-                    MessageBox.Show(L.T("Vespera Launcher ya está abierto."), "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Instance.Request();
                     return;
                 }
+                if (Instance.OfferReturn(Settings.LarpExe())) return;
                 // The first start: the language, the game and the essentials, before the main window.
                 if (Setup.Needed(Store.Load()))
                 {

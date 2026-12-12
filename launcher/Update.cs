@@ -112,13 +112,15 @@ namespace Larp
         }
 
         // A URL's bytes, at most `most`; `progress` (may be null) is told the bytes read and the length.
-        static byte[] Get(string url, long most, Action<long, long> progress)
+        static byte[] Get(string url, long most, Action<long, long> progress, System.Threading.CancellationToken token = default(System.Threading.CancellationToken))
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;   // TLS 1.2
+            token.ThrowIfCancellationRequested();
             WebRequest request = WebRequest.Create(url);
             request.Timeout = 30000;
             HttpWebRequest http = request as HttpWebRequest;
             if (http != null) { http.UserAgent = "Vespera-Launcher"; http.ReadWriteTimeout = 60000; }
+            using (token.Register(request.Abort))
             using (WebResponse response = request.GetResponse())
             using (Stream s = response.GetResponseStream())
             using (MemoryStream m = new MemoryStream())
@@ -139,11 +141,11 @@ namespace Larp
 
         // The latest release when it is newer than `installed` and its text is signed (null: none newer). Throws
         // when it cannot be read or its signature is not the project's.
-        public static Release Latest(string installed)
+        public static Release Latest(string installed, System.Threading.CancellationToken token = default(System.Threading.CancellationToken))
         {
             string at = Base + "/latest/download/" + Manifest;
-            byte[] text = Get(at, MostText, null);
-            byte[] signature = Convert.FromBase64String(Encoding.ASCII.GetString(Get(at + ".sig", MostText, null)).Trim());
+            byte[] text = Get(at, MostText, null, token);
+            byte[] signature = Convert.FromBase64String(Encoding.ASCII.GetString(Get(at + ".sig", MostText, null, token)).Trim());
             if (!Signed(text, signature, PublicKey)) throw new InvalidDataException("the update's signature is not the project's");
             Release r = Parse(Encoding.UTF8.GetString(text));
             if (r == null) throw new InvalidDataException("the update's description is not readable");

@@ -71,6 +71,12 @@ namespace Larp
         int most;
         public bool Again;   // the language changed: the window is shown again in it
 
+        protected override void WndProc(ref Message m)
+        {
+            if (Instance.IsRequest(m.Msg)) { Instance.ShowDialogOrOwner(this); return; }
+            base.WndProc(ref m);
+        }
+
         public SetupForm(Store store)
         {
             this.store = store;
@@ -85,7 +91,7 @@ namespace Larp
             Setup.Fps(store);
             store.Save();
 
-            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
+            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 340, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
             Theme.Header(this, m, 24, L.T("PRIMER INICIO"), L.T("Elige lo esencial. Todo se puede cambiar después en el launcher."), MainForm.Author, full - 50);
             HelpPane help = new HelpPane();
 
@@ -143,7 +149,9 @@ namespace Larp
             int pw = helpW - 2 * pad;
             double vram;
             string card = Machine.Card(out vram);
-            Label facts = Note(pc, Facts(), Theme.Text, pad, 38, pw);
+            var facts = new SetupHardware(card,vram,DriverCacheGB);
+            facts.SetBounds(pad,38,pw,facts.DesignHeight);
+            pc.Controls.Add(facts);
             int below = facts.Bottom + 10;
             if (!Machine.RayTracing(card)) below = Note(pc, Machine.NoRayTracing, Theme.Accent, pad, below, pw).Bottom + 10;
             if (Machine.Nvidia(card) && Settings.LarpExe() != null)
@@ -180,7 +188,7 @@ namespace Larp
                 pc.Controls.Add(mfgButton);
                 below = mfgButton.Bottom + 10;
             }
-            int pcH = Math.Max(below + 4, 300);
+            int pcH = Math.Max(below + 4, 282);
             pc.SetBounds(m + leftW + gap, top, helpW, pcH);
             help.Place(m + leftW + gap, top + pcH + gap, helpW, Math.Max(controls.Bottom - top - pcH - gap, 160));
 
@@ -229,9 +237,9 @@ namespace Larp
         void Done()
         {
             store.Set("setup_done", "1");
-            store.Save();
+            if (!store.Save()) return;
             string larp = Settings.LarpExe();
-            if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp));   // a settings.ini from before takes these
+            if (larp != null && !Settings.Push(store, opts, Settings.IniFile(store, larp), true)) return;
             Close();
         }
 
@@ -258,15 +266,9 @@ namespace Larp
             int.TryParse(Settings.Value(store, opts, "fps"), out fps);
             string fg = Settings.Value(store, opts, "framegen");
             int times = fg == "off" ? 1 : Math.Min(fg[0] - '0', Math.Max(most, 1));
-            string text = generator == "dlss" ? L.F("Tu tarjeta admite la generación de fotogramas DLSS (hasta {0}x). Con un límite de {1} fps verás unos {2} fps.", most, fps, fps * times)
-                : generator == "fsr" ? L.F("Tu tarjeta usa la generación de fotogramas FSR (2x). Con un límite de {0} fps verás unos {1} fps.", fps, fps * times)
-                : L.T("No se encontró una tarjeta con generación de fotogramas.");
-            double vram;
-            Machine.Card(out vram);
-            if (generator != null && vram > 0 && vram < 8) text += L.T(" Usa algo más de memoria de vídeo: si notas tirones, desactívala.");
-            string upscaler = Settings.Value(store, opts, "upscaler");
-            fgNote.Text = (upscaler == "dlss" && generator == "dlss" ? L.T("DLSS en tu NVIDIA RTX: imagen nítida dibujando menos píxeles.") + " "
-                : upscaler == "fsr" ? L.T("FSR en tu tarjeta: imagen nítida dibujando menos píxeles.") + " " : "") + text;
+            fgNote.Text = times > 1 && generator != null
+                ? L.F("{0}  ·  {1} FPS base × {2}  ·  hasta {3} FPS teóricos. Si notas tirones, prueba sin generación.",generator.ToUpperInvariant(),fps,times,fps*times)
+                : L.F("{0} FPS base  ·  Sin generación de fotogramas.",fps);
         }
 
         // A wrapped note of `text` at (x, y), `width` wide and as tall as its lines (the layout's units are 96 DPI's;
@@ -322,29 +324,5 @@ namespace Larp
         // What NVIDIA's shader cache may take on the system drive (measured on the 6 GB card's PC, 2026-12-10).
         const double DriverCacheGB = 25;
 
-        // The PC's card, memory and threads; its RAM plus page file and the free space where a run writes,
-        // against what a run needs.
-        static string Facts()
-        {
-            double vram, ram = Machine.RamGB(), commit = Machine.CommitLimitGB();
-            string card = Machine.Card(out vram) ?? L.T("GPU sin detectar");
-            List<string> lines = new List<string>();
-            lines.Add(L.F("Tarjeta: {0} ({1:0} GB) · RAM: {2:0} GB · Hilos: {3}", card, vram, Math.Ceiling(ram), Environment.ProcessorCount));
-            if (commit > 0)
-                lines.Add(commit + 0.5 < Machine.CommitNeeded
-                    ? L.F("RAM más paginación: {0:0} GB. Se necesitan al menos 36 GB: aumenta el archivo de paginación de Windows (en un SSD) a {1:0} GB o más.", commit, Math.Ceiling(Machine.CommitNeeded - ram))
-                    : L.F("RAM más paginación: {0:0} GB (se necesitan 36 GB).", commit));
-            string system = Path.GetPathRoot(Environment.SystemDirectory);
-            double free = Machine.FreeGB(system);
-            if (free >= 0)
-                lines.Add(free < DriverCacheGB
-                    ? L.F("Espacio libre en {0} {1:0} GB. Libera al menos {2:0} GB: la caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free, Math.Ceiling(DriverCacheGB - free))
-                    : L.F("Espacio libre en {0} {1:0} GB. La caché de shaders del controlador puede ocupar hasta 25 GB ahí.", system.TrimEnd('\\'), free));
-            string here = Path.GetPathRoot(Path.GetFullPath(Application.ExecutablePath));
-            double freeHere = Machine.FreeGB(here);
-            if (freeHere >= 0 && !string.Equals(here, system, StringComparison.OrdinalIgnoreCase))
-                lines.Add(L.F("Espacio libre en {0} {1:0} GB.", here.TrimEnd('\\'), freeHere));
-            return string.Join("\n\n", lines.ToArray());
-        }
     }
 }

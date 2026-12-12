@@ -95,6 +95,64 @@ namespace Larp
                 Same("resolution: larp takes " + v, settings.Contains("c(\"" + v + "\"").ToString(), "True");
         }
 
+        static void SaveFailures(Opt[] opts, string dir)
+        {
+            var prompt = SaveFile.Prompt;
+            string lang = L.Code;
+            Store s = Stored("upscaler", "fsr");
+            string local = Path.Combine(Store.Dir, "launcher.ini");
+            string ini = Path.Combine(dir, "readonly.ini");
+            string warning = "";
+            try
+            {
+                SaveFile.Prompt = text => { warning = text; return System.Windows.Forms.DialogResult.Cancel; };
+                s.Save();
+                s.Set("upscaler", "dlss");
+                using (File.Open(local, FileMode.Open, FileAccess.Read, FileShare.None))
+                    Same("locked launcher file", s.Save().ToString(), "False");
+                Same("launcher error is visible", (warning.Contains(local) && s.SaveFailed).ToString(), "True");
+                Same("old file intact", Store.Load().Get("upscaler", ""), "fsr");
+                Same("pending choice retries", (s.Save() && !s.SaveFailed).ToString(), "True");
+                File.WriteAllText(ini, "[picture]");
+                File.SetAttributes(ini, FileAttributes.ReadOnly);
+                Same("read-only game file", Settings.Push(s, opts, ini, true).ToString(), "False");
+                Same("partial save identified", (s.PendingIni && warning.Contains("Se guardó launcher.ini") && warning.Contains(ini)).ToString(), "True");
+                Same("launcher file succeeded", Store.Load().Get("upscaler", ""), "dlss");
+                L.Code = "en";
+                int attempts = 0;
+                SaveFile.Prompt = delegate(string text)
+                {
+                    attempts++;
+                    Same("retry in English", text.StartsWith("Saved launcher.ini").ToString(), "True");
+                    File.SetAttributes(ini, FileAttributes.Normal);
+                    return attempts == 1 ? System.Windows.Forms.DialogResult.Retry : System.Windows.Forms.DialogResult.Cancel;
+                };
+                Same("retry both states", (Settings.Push(s, opts, ini, true) && !s.PendingIni && attempts == 1).ToString(), "True");
+                Same("retry persisted", GameIni.Read(ini)["upscaler"], "dlss");
+            }
+            finally
+            {
+                SaveFile.Prompt = prompt;
+                L.Code = lang;
+                if (File.Exists(ini)) File.SetAttributes(ini, FileAttributes.Normal);
+            }
+
+            using (Slider slider = new Slider(opts.First(o => o.Kind == Kind.Slider)))
+            {
+                slider.Width = Theme.S(500);
+                int changes = 0;
+                slider.PickedChanged += delegate { changes++; };
+                Action<string, int> mouse = (name, x) => typeof(Slider).GetMethod(name,
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(slider,
+                    new object[] { new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, Theme.S(x), 8, 0) });
+                mouse("OnMouseDown", 10);
+                for (int x = 10; x <= 360; x += 5) mouse("OnMouseMove", x);
+                Same("no intermediate writes", changes.ToString(), "0");
+                mouse("OnMouseUp", 360);
+                Same("one save for one drag", changes.ToString(), "1");
+            }
+        }
+
         static void VesperaPackage(Opt[] options, string dir)
         {
             string bin = Directory.CreateDirectory(Path.Combine(dir, "bin")).FullName;
@@ -208,6 +266,29 @@ namespace Larp
             Same("supervised log", (tracked.Length == 1 && File.ReadAllText(tracked[0]).Contains("child-stderr")).ToString(), "True");
         }
 
+        static void ReleaseArt(string repo)
+        {
+            string path = Path.Combine(Store.Dir, "backdrop.jpg");
+            File.Copy(Path.Combine(repo, @"launcher\backdrop.jpg"), path);
+            try
+            {
+                Theme.ReleaseArt();
+                var old = Theme.Backdrop();
+                if (old == null) throw new Exception("test backdrop missing");
+                var size = old.Size;
+                Theme.ReleaseArt();
+                Theme.ReleaseArt();
+                bool disposed = false;
+                try { GC.KeepAlive(old.Width); }
+                catch (ArgumentException) { disposed = true; }
+                Same("hidden backdrop disposed", disposed.ToString(), "True");
+                var again = Theme.Backdrop();
+                Same("restore reloads backdrop", (again != old && again.Size == size).ToString(), "True");
+                Same("visible paints reuse image", (again == Theme.Backdrop()).ToString(), "True");
+            }
+            finally { Theme.ReleaseArt(); File.Delete(path); }
+        }
+
         // In English no row keeps a Spanish text (a text missing from Lang.cs's table shows as written).
         static void English()
         {
@@ -230,6 +311,44 @@ namespace Larp
             }
             finally { L.Code = was; }
             Same("Spanish stays as written", L.T("Nitidez"), "Nitidez");
+        }
+
+        static void RowMenu(Opt row)
+        {
+            int reset = Array.IndexOf(row.Values, row.Otherwise);
+            int other = (reset + 1) % row.Values.Length;
+            int suggested = (reset + 2) % row.Values.Length;
+            row.Recommended = row.Values[suggested];
+            Store store = Stored(row.Key, row.Values[other]);
+            int writes = 0;
+            using (HelpPane help = new HelpPane())
+            using (OptionsPanel panel = new OptionsPanel(store, help, 550, new Opt[] { row }, delegate { writes++; }))
+            {
+                var label = panel.Controls[0];
+                var control = panel.Controls[1];
+                var menu = control.ContextMenuStrip;
+                var up = typeof(System.Windows.Forms.Control).GetMethod("OnMouseUp",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                foreach (var source in new[] { label, control })
+                {
+                    up.Invoke(source, new object[] { new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Right, 1, 1, 1, 0) });
+                    Same("row menu available", (menu != null && source.ContextMenuStrip == menu && panel.BuildMenu(source)).ToString(), "True");
+                    Same("recommendation label", menu.Items[0].Text, "Usar valor recomendado · " + row.Names[suggested]);
+                    menu.Items[menu.Items.Count - 1].PerformClick();
+                }
+                Same("opening and help preserve selection", row.Of(store), row.Values[other]);
+                Same("no implicit save", writes.ToString(), "0");
+                menu.Items[0].PerformClick();
+                Same("explicit recommendation", row.Of(Store.Load()), row.Recommended);
+                row.Recommended = row.Otherwise;
+                panel.BuildMenu(label);
+                Same("no duplicate recommendation", menu.Items.Count.ToString(), "3");
+                menu.Items[0].PerformClick();
+                Same("explicit reset", row.Of(Store.Load()), row.Otherwise);
+                Same("one change per command", writes.ToString(), "2");
+                control.Enabled = false;
+                Same("disabled row", panel.BuildMenu(label).ToString(), "False");
+            }
         }
 
         // Frame generation by card, and the FPS limit a PC holds.
@@ -283,6 +402,38 @@ namespace Larp
 
         // Updates: versions, the signed text, the download from a release folder (file://, as GitHub's) and the
         // unpacking, which no entry may leave.
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+        static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        static void ScrollRows(Opt[] opts)
+        {
+            Opt[] rows = new[] { Kind.Slider, Kind.Segments, Kind.List }
+                .Select(kind => opts.First(o => o.Kind == kind)).ToArray();
+            int changes = 0;
+            using (GlassScroll scroll = new GlassScroll())
+            using (HelpPane help = new HelpPane())
+            using (OptionsPanel panel = new OptionsPanel(new Store(), help, 500, rows, delegate { changes++; }))
+            {
+                scroll.SetBounds(0, 0, 550, 120);
+                scroll.AutoScrollMinSize = new System.Drawing.Size(500, 1000);
+                scroll.Controls.Add(panel);
+                scroll.CreateControl();
+                foreach (System.Windows.Forms.Control c in panel.Controls)
+                {
+                    if (!(c is IPick)) continue;
+                    int before = ((IPick)c).Picked;
+                    scroll.AutoScrollPosition = System.Drawing.Point.Empty;
+                    foreach (int delta in new[] { -120, 120 })
+                    {
+                        SendMessage(c.Handle, 0x020A, new IntPtr(delta << 16), IntPtr.Zero);
+                        Same(c.GetType().Name + " wheel preserves selection", ((IPick)c).Picked.ToString(), before.ToString());
+                        if (delta < 0) Same("wheel reaches parent " + c.GetType().Name, (scroll.AutoScrollPosition.Y < 0).ToString(), "True");
+                    }
+                }
+                Same("scrolling never saves", changes.ToString(), "0");
+            }
+        }
+
         static void Updates(string dir)
         {
             Same("versions", string.Join(",", new string[] { Updater.Compare("1.0.10", "1.0.9").ToString(), Updater.Compare("v1.2", "1.2.0").ToString(),
@@ -372,6 +523,94 @@ namespace Larp
             Same("installed", Updater.Installed(root), "1.3.0");
         }
 
+        static void HardwareThresholds()
+        {
+            Same("round required space up",SetupHardware.Shortfall(15.99,25).ToString(),"10");
+            Same("unknown space is not zero",SetupHardware.Shortfall(-1,25).ToString(),"0");
+            Same("missing memory cannot be classified",SetupHardware.LowCommit(0).ToString(),"False");
+            Same("under commit threshold",SetupHardware.LowCommit(Machine.CommitNeeded-1).ToString(),"True");
+        }
+
+        static void DesktopShell()
+        {
+            Same("development has no upgrade", MainForm.CanUpdate(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"))).ToString(),"False");
+            Same("signature stays clear of tabs",Wordmark.SignatureSpace(300,290).ToString(),"0");
+            Same("menu surface",new ShellTheme.Palette().ToolStripDropDownBackground.ToArgb().ToString(),Theme.Surface.ToArgb().ToString());
+        }
+
+        static void ImageHints()
+        {
+            var rows = Settings.Options();
+            var textures = rows.First(o => o.Key == "textures");
+            Same("textures explain memory", ImageGuide.Info(textures,new Store()).Contains("VRAM").ToString(), "True");
+            Same("sharpness under scaling",rows.First(o => o.Key == "sharpening").Group.ToString(),Group.Main.ToString());
+            Same("framegen sits beside fps", ImageGuide.Block("framegen").ToString(), ImageGuide.Block("fps").ToString());
+        }
+
+        sealed class ScrollProbe : GlassScroll
+        {
+            public int StyleBits { get { return CreateParams.ExStyle; } }
+        }
+
+        static void OpaqueScrolling()
+        {
+            using (var view = new ScrollProbe())
+            using (var pane = new HelpPane())
+            {
+                Same("scroll subtree composition", ((view.StyleBits & 0x02000000) != 0).ToString(), "True");
+                pane.Size = new System.Drawing.Size(280, 235);
+                view.Controls.Add(pane);
+                pane.Set("Zoom", "Description\n\nRecommendation · DLSS\n\nImpact\nText");
+                pane.PerformLayout();
+                var scroll = pane.Controls.OfType<GlassScroll>().Single();
+                var body = scroll.Controls.OfType<GuideCopy>().Single();
+                Same("help wraps inside the viewport", (body.Width <= scroll.Width && body.Height>0).ToString(),"True");
+                foreach (System.Windows.Forms.Control c in pane.Controls)
+                    Same("help contents fit after resize", (c.Right <= pane.Width && c.Bottom <= pane.Height).ToString(), "True");
+            }
+        }
+
+        static void OfflinePractice()
+        {
+            StickKeys sample = StickKeys.Practice();
+            var both = new HashSet<int> { 'W','A','L','K' };
+            Same("practice sticks independent", (sample.Vector("",both).X < 0 && sample.Vector("rs_",both).Y > 0).ToString(),"True");
+            Same("exercise has no configuration path",string.IsNullOrEmpty(sample.FileName).ToString(),"True");
+            both.Clear();
+            Same("release centers right", sample.Vector("rs_",both).IsEmpty.ToString(),"True");
+        }
+
+        static void PersonalProfiles()
+        {
+            Same("reject control characters", SavedProfiles.Valid("A\nB").ToString(), "False");
+            var s = Stored("visual_profiles_v1", "VmVzcGVyYQ==:fps=MzA=;game_exe=YQ==;extra=YQ==;textures=%%%","fps","60");
+            var lib = new SavedProfiles(s,Settings.Options());
+            Same("only safe keys in preview",lib.Preview(0).Count.ToString(),"1");
+            Same("personal preview never applies",s.Get("fps",""),"60");
+            Same("profile name case insensitive",lib.Find("vespera").ToString(),"0");
+        }
+
+        static void SaveNotice()
+        {
+            Same("failed saves never signal success",MainForm.SaveMessage(false,true),L.T("Cambios pendientes de guardar."));
+            Same("local only",MainForm.SaveMessage(true,false),L.T("Ajustes locales guardados. Falta instalar el motor."));
+        }
+
+        static void CancelPaths()
+        {
+            Store store = Store.Load();
+            foreach (string key in new string[] { "data_dir", "cache_dir", "streamline_dir", "bindings" })
+            {
+                string path = Path.Combine(Store.Dir, key);
+                AdvancedForm.SavePath(store, key, System.Windows.Forms.DialogResult.OK, path);
+                Same(key + " cancel", AdvancedForm.SavePath(store, key, System.Windows.Forms.DialogResult.Cancel, "").ToString(), "False");
+                Same(key + " still selected", Settings.SelectedPath(store, key), path);
+                Same(key + " persisted", Settings.SelectedPath(Store.Load(), key), path);
+                AdvancedForm.SavePath(store, key, System.Windows.Forms.DialogResult.OK, "");
+                Same(key + " explicit default", Settings.SelectedPath(Store.Load(), key), "");
+            }
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -420,25 +659,76 @@ namespace Larp
             // The rows' texts as written (Spanish); English() checks the other language.
             L.Code = "es";
             English();
+            HardwareThresholds();
+            DesktopShell();
+            ImageHints();
+            OpaqueScrolling();
+            OfflinePractice();
+            PersonalProfiles();
+            SaveNotice();
+            CancelPaths();
             FrameGeneration();
+            foreach (var endpoint in new[] { FlatButton.PlayFrom, FlatButton.PlayTo })
+            {
+                Func<byte, double> linear = c => Math.Pow((c / 255.0 + 0.055) / 1.055, 2.4);
+                var hover = Theme.Mix(endpoint, System.Drawing.Color.White, 0.035);
+                double lum = 0.2126 * linear(hover.R) + 0.7152 * linear(hover.G) + 0.0722 * linear(hover.B);
+                Same("white on Play, including hover", (1.05 / (0.05 + lum) >= 4.5).ToString(), "True");
+            }
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");
             Check("AMD Radeon RX 6600", 8, 15.8, 6, 1440, "console=series-s resolution=1920x1080 upscaler=fsr upscaler_mode=performance textures=1 level down framegen=off fps=30");
             Check("NVIDIA GeForce RTX 5080", 15.9, 31.6, 16, 1440, "resolution=2560x1440 upscaler=dlss upscaler_mode=balanced framegen=off fps=60");
             Check("NVIDIA GeForce RTX 4090", 24, 64, 32, 2160, "resolution=2560x1440 upscaler=dlss upscaler_mode=quality framegen=off fps=60");
+            {
+                var box = new System.Drawing.Rectangle(13, 37, 91, 23);
+                var right = new System.Drawing.Rectangle(box.Right, 37, 100, 23);
+                foreach (int dpi in new[] { 96, 120, 144, 192, 96 })
+                    Same("DPI adjacent edges", Scaling.AtDpi(box, dpi).Right.ToString(), Scaling.AtDpi(right, dpi).Left.ToString());
+                Same("100% design", Scaling.AtDpi(box, 96).ToString(), box.ToString());
+            }
             // No RTX: FSR.
+            Same("a delay does not prove compilation", LaunchProgress.Waiting(91.9), "Esperando la ventana del juego · 91 s");
             Check("NVIDIA GeForce GTX 1080 Ti", 11, 32, 12, 1440, "resolution=2560x1440 upscaler=fsr upscaler_mode=balanced framegen=off fps=60");
             Check(null, 0, 16, 8, 0, "resolution=1920x1080 framegen=off fps=30");
 
             Opt[] opts = Settings.Options();
             Rows(opts, args.Length > 0 ? args[0] : ".");
+            Same("home missing executable", HomeView.Headline(true, false), "Elige tu copia del juego");
+            Same("home missing runtime", HomeView.Headline(false, true), "Falta el motor de Vespera");
+            Same("no Play without engine", HomeView.Primary(false, true), "Revisar instalación");
+            Same("unknown memory", DesktopFacts.Amount(0), "—");
+            using (var d = new ImageDeck(new System.Windows.Forms.Panel(),new System.Windows.Forms.Panel()))
+            {
+                d.Height = 180;
+                d.Fit(360, 500);
+                d.MoveTo(1000);
+                Same("single sheet lower limit", d.Offset.ToString(), "320");
+                d.MoveTo(-2);
+                Same("single sheet upper limit", d.Offset.ToString(), "0");
+            }
+            Same("home configured", HomeView.Headline(true, true), "Listo para jugar");
+            using (var chat = NavigationArt.Channel(true))
+            using (var channel = NavigationArt.Channel(false))
+                Same("community icons share scale",chat.Size.ToString(),channel.Size.ToString());
+            Same("narrow layout", HomeView.Stacked(600, 96).ToString(), "True");
+            RowMenu(Array.Find(Settings.Options(), o => o.Key == "upscaler_mode"));
             // The executable the launcher asks for is the one the batch profiles run.
             Same("expected executable", File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", @"docs\launchers\3-Play-SeriesS-KBM.bat")).Contains("\\" + GameExe.Name + "\"").ToString(), "True");
+            Same("installation identity", Instance.SameFile(@"C:\one\bin\vespera.exe", @"C:\two\bin\vespera.exe").ToString(), "False");
+            Same("installation casing", Instance.SameFile(@"C:\ONE\bin\vespera.exe", @"c:\one\bin\vespera.exe").ToString(), "True");
             // The channels' buttons open the links the READMEs give.
             foreach (string readme in new string[] { "README.md", "README.es.md" })
             {
                 string text = File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", readme));
                 Same(readme + " has the launcher's Fluxer and Telegram links", (text.Contains("(" + MainForm.FluxerUrl + ")") && text.Contains("(" + MainForm.TelegramUrl + ")")).ToString(), "True");
+            }
+            {
+                Same("unsupported runtime", (StickKeys.Read("") == null).ToString(), "True");
+                var layout = StickKeys.Read("sticks-v1=custom\nup=87:W\nleft=\ndown=\nright=\nrs_up=73:I\nrs_left=\nrs_down=\nrs_right=76:L\nwalk=\nleft_drag=\nright_drag=6:Mouse5\nmouse=18:Alt");
+                var held = new HashSet<int> { 87, 73, 76 };
+                Same("unbound", layout.Labels["left"], "—");
+                Same("two sticks", (layout.Vector("", held).Y == -1 && Math.Abs(layout.Vector("rs_", held).X - 0.707) < 0.001).ToString(), "True");
             }
             // What Recommended sets is in the rows' lists.
             foreach (KeyValuePair<string, string> p in Recommended.For("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080))
@@ -446,10 +736,23 @@ namespace Larp
 
             // The variables: nothing chosen, every row changed, a stored value no list has (the default runs, as
             // the list shows), Further switches.
+            ScrollRows(opts);
             const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_RESOLUTION=1920x1080";
             Same("env defaults", Env(new Store(), opts), defaults);
             Same("unsupported stored choices fall back", Env(Stored("kept_mips", "invalid", "audio_lock", "bad"), opts), defaults);
             Same("decoded UI text", Array.Find(opts, o => o.Key == "heap_block").Label, "Tama\u00f1o de bloques VRAM");
+            Opt languageRow = Array.Find(opts, o => o.Key == "language");
+            using (var segment = new Segmented(languageRow))
+            using (var range = new Slider(languageRow))
+            {
+                var group = segment.AccessibilityObject;
+                group.GetChild(1).DoDefaultAction();
+                Same("spoken selection", group.Value, languageRow.Names[1]);
+                segment.Enabled = false;
+                group.GetChild(0).DoDefaultAction();
+                Same("disabled selection", segment.Picked.ToString(), "1");
+                Same("range role", range.AccessibilityObject.Role.ToString(), "Slider");
+            }
             Same("Spanish name", Array.Find(opts, o => o.Key == "language").Names[1], "Espa\u00f1ol");
             Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=My Games\\x\n# c=1\nreflex=boost")),
                 "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=My Games\\x|reflex=boost");
@@ -459,13 +762,27 @@ namespace Larp
                 "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=1920x1080");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "Native 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
+            {
+                var work = new System.Drawing.Rectangle(-1280, 0, 1280, 720);
+                var gone = new System.Drawing.Rectangle(5000, 700, 2300, 1500);
+                Same("restore on available display", WindowPlacement.Clamp(gone, work, System.Drawing.Size.Empty).ToString(), work.ToString());
+            }
             Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "Native 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
             Same("shapes", Settings.Shape("2560x1440") + "," + Settings.Shape("3440x1440") + "," + Settings.Shape("2560x1080") + "," + Settings.Shape("5120x1440"), ",21:9,21:9,32:9");
+            Same("search by symptom", SettingsSearch.Match(opts.First(o => o.Key == "fps"), "TIRONES").ToString(), "True");
+            Same("accent-independent search", SettingsSearch.Match(opts.First(o => o.Key == "resolution"), "resolucion").ToString(), "True");
+            Same("controller alias", SettingsSearch.Match(opts.First(o => o.Key == "prompts"), "mando").ToString(), "True");
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "native", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
                 defaults);
             Same("arguments: the intro played at each start", Settings.Arguments(Stored("game_exe", @"game folder\game.exe", "console", "series-s"), opts), "run \"game folder\\game.exe\" --console series-s --execute");
             Same("arguments, straight to the menu", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "skip"), opts), "run \"g.exe\" --console series-s --execute -- -skipToIIS");
+            {
+                bool stopped = false;
+                try { Updater.Latest("0", new System.Threading.CancellationToken(true)); }
+                catch (OperationCanceledException) { stopped = true; }
+                Same("cancelled check exits before any request", stopped.ToString(), "True");
+            }
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-s --execute");
             // The intro on auto (only the first start): played on a first run, until larp marks the pipelines made.
             string cache = Path.Combine(Path.GetTempPath(), "vespera-first-run-" + Guid.NewGuid().ToString("N"));
@@ -491,6 +808,20 @@ namespace Larp
             {
                 VesperaPackage(opts, dir);
                 Updates(dir);
+                {
+                    Store original = Stored("audio_lock", "off", "keyboard_driving", "off", "prompts", "pad", "fps", "40");
+                    string file = Path.Combine(Store.Dir, "launcher.ini");
+                    string before = File.Exists(file) ? File.ReadAllText(file) : null;
+                    var diff = ProfileDialog.Plan(original, opts, true);
+                    Same("6 GB includes audio and controls", (diff.ContainsKey("audio_lock") && diff.ContainsKey("keyboard_driving") && diff.ContainsKey("prompts")).ToString(), "True");
+                    Same("preview leaves store alone", original.Get("fps", ""), "40");
+                    Same("preview leaves launcher.ini alone", File.Exists(file) ? File.ReadAllText(file) : null, before);
+                    Same("preview creates no game settings", File.Exists(ini).ToString(), "False");
+                    original.ApplyChoices(diff, opts);
+                    Same("undo profile once", (original.UndoChoice() && !original.UndoChoice()).ToString(), "True");
+                    Same("restored FPS", original.Get("fps", ""), "40");
+                }
+                SaveFailures(opts, dir);
                 // No file yet: one is made with the rows.
                 Settings.Push(Stored("synced", "1", "upscaler", "fsr"), opts, ini);
                 Same("a new settings.ini", File.ReadAllText(ini).Replace("\r\n", "|"),
@@ -574,11 +905,22 @@ namespace Larp
                         Same(o.Key + " picked, window closed and opened / launcher restarted", o.Values[again.Picked(o.Key)] + " / " + o.Of(restarted), o.Values[at] + " / " + o.Values[at]);
                     }
                 }
+                ReleaseArt(args.Length > 0 ? args[0] : ".");
                 File.Delete(Path.Combine(testStore, "launcher.ini"));
                 Directory.Delete(testStore);
 
+                string tailFile = Path.Combine(dir, "session-tail.txt");
+                File.WriteAllText(tailFile, "Error: stale\n" + new string('x', 70000));
+                Same("tail is bounded", SessionResult.LastError(tailFile), "");
+                File.AppendAllText(tailFile, "\nError: earlier\nError: final\n");
+                Same("last complete error", SessionResult.LastError(tailFile), "final");
                 // The logs button's folder: made if missing; a log file's own folder.
                 string logs = Path.Combine(dir, "logs");
+                string dropped = Path.Combine(logs, "controls.ini");
+                File.WriteAllText(dropped, "");
+                Same("accept controls", PathActions.Valid(new[] { dropped }, true).ToString(), "True");
+                Same("reject multiple", PathActions.Valid(new[] { dropped, dropped }, true).ToString(), "False");
+                Same("reject ini as executable", PathActions.Valid(new[] { dropped }, false).ToString(), "False");
                 Same("logs folder, missing", Settings.LogFolder(logs) + "," + Directory.Exists(logs), logs + ",True");
                 File.WriteAllText(Path.Combine(logs, "larp-1.log"), "");
                 Same("logs folder, of a file", Settings.LogFolder(Path.Combine(logs, "larp-1.log")), logs);
