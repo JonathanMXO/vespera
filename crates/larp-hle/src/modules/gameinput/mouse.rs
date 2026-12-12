@@ -2022,7 +2022,12 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
 /// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// the mouse and are left out, so their prompts keep the stick's picture: an
+/// R, which the Classic PC layout makes a key to press, since R drags the
+/// stick in puzzles (`right_stick_drag`). A layout that drags it with other
+/// keys only (R bound to something else) names the stick's own keys
+/// instead (`rs_up` ... `rs_right`), which move it anywhere: pressing R there
+/// would do R's other action.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -2070,7 +2075,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             then(first, &[vk])
         }
     };
-    vec![
+    let mut bound = vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
         (C::A, keys(A)),
@@ -2092,7 +2097,16 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
-    ]
+    ];
+    if !cfg.right_drag_vks.is_empty() && !cfg.right_drag_vks.contains(&b'R') {
+        bound.extend([
+            (C::RightStickUp, cfg.rs_up.clone()),
+            (C::RightStickDown, cfg.rs_down.clone()),
+            (C::RightStickLeft, cfg.rs_left.clone()),
+            (C::RightStickRight, cfg.rs_right.clone()),
+        ]);
+    }
+    bound
 }
 
 pub fn mouse_captured() -> bool {
@@ -3996,6 +4010,26 @@ mod tests {
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
         // The mouse still drives the right stick, so its prompt keeps the stick icon.
         assert!(keys_of(&bound, C::RightStickUp).is_empty());
+    }
+
+    /// Test #26: a Custom layout with R on reload and the puzzle drag on
+    /// Mouse5 only showed the stick's R in a two-stick puzzle, and R did not
+    /// move it. Such a layout names the stick's keys; Classic PC, whose R
+    /// drags it, keeps the picture.
+    #[test]
+    fn the_right_stick_prompt_names_its_keys_when_r_does_not_drag_it() {
+        use larp_core::pad::PadControl as C;
+        let mut entries = preset_entries(Profile::Classic);
+        entries.insert("reload".into(), "R".into());
+        entries.insert("right_stick_drag".into(), "MOUSE5".into());
+        let custom = build_bindings(&entries);
+        let bound = bound_keys_of(&custom);
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
+        let classic = bound_keys_of(&build_bindings(&preset_entries(Profile::Classic)));
+        assert!(keys_of(&classic, C::RightStickUp).is_empty(), "R drags it: the picture stays");
     }
 
     #[test]
