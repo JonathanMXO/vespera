@@ -24,7 +24,8 @@ namespace Larp
             model=gpu ?? L.T("GPU sin detectar");
             vram=memory;
             target=driverCache;
-            system=Path.GetPathRoot(Environment.SystemDirectory);
+            // The drive the driver's shader cache is really on (a junction may move it off C:).
+            system=Path.GetPathRoot(Machine.DriverCacheFolder(gpu));
             here=Path.GetPathRoot(Path.GetFullPath(Application.ExecutablePath));
             drive=Machine.FreeGB(system);
             separate=!string.Equals(here,system,StringComparison.OrdinalIgnoreCase);

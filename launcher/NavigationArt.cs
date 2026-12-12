@@ -37,12 +37,12 @@ namespace Larp
                 g.FillPath(wash,path);
                 g.DrawPath(rim,path);
             }
-            int icon=S(special ? 19 : 21);
-            int gap=S(8), reserve=special ? S(16):0;
+            int icon=index<0 && tab.Mark==null ? 0 : S(special ? 19 : 21);
+            int gap=icon==0 ? 0 : S(8), reserve=special ? S(16):0;
             Font face=Theme.Strong;
             int w = Measure(g,tab.Text,face);
             if (w+icon+gap+reserve+S(12)>box.Width)
-            { face=Theme.Body; w=Measure(g,tab.Text,face); icon=S(16); gap=S(4); }
+            { face=Theme.Body; w=Measure(g,tab.Text,face); if (icon>0) { icon=S(16); gap=S(4); } }
             if (w+icon+gap+reserve+S(4)>box.Width) { icon=0; gap=0; }
             int x=Math.Max(S(4),(box.Width-w-icon-gap-reserve)/2);
             int middle=box.Height/2+(down ? S(1) : 0);

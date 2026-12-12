@@ -49,7 +49,7 @@ namespace Larp
             while (true)
             {
                 Store store = Store.Load();
-                if (!store.Has("language")) store.Set("language", "en");
+                if (!store.Has("language")) store.Set("language", L.For("auto"));
                 L.Code = L.For(store.Get("language", ""));
                 using (SetupForm f = new SetupForm(store))
                 {

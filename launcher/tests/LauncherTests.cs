@@ -309,7 +309,8 @@ namespace Larp
                 Same("English format", L.F("Actualizar a {0}", "1.3.0"), "Update to 1.3.0");
                 // Advanced's card and an empty executable box.
                 Same("English card and empty path", L.T("Opciones técnicas") + "|" + L.T("Sin elegir"), "Technical options|Not chosen");
-                Same("language for a row value", L.For("es") + L.For("auto") + L.For("") + L.For("de"), "esenenen");
+                Same("language for a row value", L.For("es", "fr") + L.For("auto", "fr") + L.For("", "fr") + L.For("de", "es"), "esenenen");
+                Same("Windows' language until one is picked", L.For("auto", "es") + L.For("", "es") + L.For("en", "es"), "esesen");
             }
             finally { L.Code = was; }
             Same("Spanish stays as written", L.T("Nitidez"), "Nitidez");
@@ -724,6 +725,47 @@ namespace Larp
             Same("banner still in another window", Panorama.Moves(true, false, false, true, false, true, false).ToString(), "False");
             Same("banner still on Picture", Panorama.Moves(true, false, true, false, false, true, false).ToString(), "False");
             Same("banner still without animations", Panorama.Moves(true, false, true, true, false, false, false).ToString(), "False");
+            // The controls window: larp's preview read whole, the game's actions by place, the pads' names.
+            {
+                StickKeys k = StickKeys.Read("sticks-v1=custom\nup=87:W\nleft=65:A\ndown=83:S\nright=68:D\nrs_up=73:I\nrs_left=74:J\nrs_down=75:K\nrs_right=76:L\n" +
+                    "walk=90:Z\nleft_drag=5:Mouse4\nright_drag=6:Mouse5\nmouse=18:Alt\nfoot.a=13:Enter|32:Space\nfoot.ls=16:Shift\ncar.a=32:Space\nlt=2:Mouse2\n" +
+                    "driving=1\nfile=C:\\x\\controls.ini\n");
+                Same("preview: driving and a button's keys", k.Driving + "|" + string.Join(",", k.NamesOf("foot.a").ToArray()) + "|" + k.NameOf(32), "True|Enter,Space|Space");
+                Same("preview: generic Shift held lights a side's", ControlActions.KeyHeld(0xA0, new HashSet<int> { 0x10 }) + "|" + ControlActions.KeyHeld(16, new HashSet<int> { 0x10 }), "True|True");
+                Same("preview: WASD one chip", string.Join(",", ControlActions.Chips(new List<string> { "W", "A", "S", "D" }).ToArray()), "WASD");
+                var foot = ControlActions.Of(0, true);
+                Same("on foot: twenty actions, each with a pad control", foot.Count + "|" + foot.TrueForAll(x => x.Pad.Length > 0), "20|True");
+                Same("at the wheel with keyboard driving", ControlActions.Of(1, true)[0].Keys + "|" + ControlActions.Of(1, true)[4].Keys, "up|car.a");
+                Same("at the wheel without it", ControlActions.Of(1, false)[0].Keys + "|" + ControlActions.Of(1, false)[4].Keys, "rt|foot.a");
+                Same("pad names", ControlActions.PadText("lb", false) + ControlActions.PadText("lb", true) + ControlActions.PadText("rt", true) + ControlActions.PadText("rs", true), "LBL1R2R3");
+                Same("pad device from the prompt icons", KeyPreviewForm.DeviceFor("playstation") + "" + KeyPreviewForm.DeviceFor("xbox") + KeyPreviewForm.DeviceFor("auto") + KeyPreviewForm.DeviceFor("keys"), "2100");
+                var pad = new Gamepad.State { Buttons = 0x1000 | 0x0040 | 0x0080, LY = 20000 };
+                Same("pad lights", ControlActions.PadLit("a", pad) + "|" + ControlActions.PadLit("focus", pad) + "|" + ControlActions.PadLit("lup", pad) + "|" + ControlActions.PadLit("b", pad), "True|True|True|False");
+            }
+            // Further switches: a stray comma, a line without =, a name twice.
+            {
+                var found = Settings.ExtraProblems("OWNED=1\nPRELOAD_THREADS=6, \nCARD_TIMES=1\nnot a switch\nLARP_OWNED=0\n# a note\n");
+                Same("extra problems", found.Count.ToString(), "3");
+                Same("extra: the comma", found[0].Contains("PRELOAD_THREADS") && found[0].Contains("2") ? "ok" : found[0], "ok");
+                Func<string, bool> fits = s => s.Length <= 24;
+                Same("path cut in its middle", GameExe.Fit(@"(por defecto: C:\Users\someone\AppData\Local\Vespera\cache)", s => s.Length <= 34), @"(por defecto: C:\…\Vespera\cache)");
+                Same("text cut at its end", GameExe.Fit("(controles predeterminados)", fits), "(controles predetermina…");
+                Same("extra: none in a clean list", Settings.ExtraProblems("OWNED=1\nCARD_TIMES=1\nA=0 B=1\n").Count.ToString(), "0");
+            }
+            // The driver cache's drive, through a junction.
+            {
+                string root = Path.Combine(Path.GetTempPath(), "vespera-junction-" + Guid.NewGuid().ToString("N"));
+                string target = Path.Combine(root, "target"), link = Path.Combine(root, "link");
+                Directory.CreateDirectory(target);
+                try
+                {
+                    var mk = Process.Start(new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"") { CreateNoWindow = true, UseShellExecute = false });
+                    mk.WaitForExit(5000);
+                    Same("real path through a junction", string.Equals(Machine.RealPath(link), Machine.RealPath(target), StringComparison.OrdinalIgnoreCase) && Machine.RealPath(link).EndsWith("target") ? "target" : Machine.RealPath(link), "target");
+                    Same("real path of nothing", Machine.RealPath(Path.Combine(root, "none")), "");
+                }
+                finally { try { Directory.Delete(link); Directory.Delete(root, true); } catch (Exception) { } }
+            }
             Same("banner rests after a minute without input", Panorama.Rests(59999).ToString() + Panorama.Rests(60000).ToString(), "FalseTrue");
             Same("banner frame rate", (1000 / Panorama.FrameMs).ToString(), "10");
             Same("banner still in high contrast", Panorama.Moves(true, false, true, true, false, true, true).ToString(), "False");

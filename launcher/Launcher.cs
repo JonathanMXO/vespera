@@ -99,6 +99,43 @@ namespace Larp
         // What a run needs of RAM and page file together, in GB.
         public const double CommitNeeded = 36;
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint size, uint flags);
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr handle);
+
+        // The folder `path` is, through junctions and links ("" when it cannot be opened).
+        public static string RealPath(string path)
+        {
+            // No access asked, any sharing, an existing folder (FILE_FLAG_BACKUP_SEMANTICS opens one).
+            IntPtr h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return "";
+            try
+            {
+                var found = new StringBuilder(1024);
+                uint n = GetFinalPathNameByHandleW(h, found, (uint)found.Capacity, 0);
+                if (n == 0 || n >= found.Capacity) return "";
+                string s = found.ToString();
+                if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) return @"\\" + s.Substring(8);
+                return s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s.Substring(4) : s;
+            }
+            finally { CloseHandle(h); }
+        }
+
+        // The folder where the card's driver keeps its shader cache, through a junction (one often
+        // moves it off C:); the local application data folder when it is not there yet.
+        public static string DriverCacheFolder(string card)
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string c = (card ?? "").ToUpperInvariant();
+            string sub = c.Contains("NVIDIA") || c.Contains("GEFORCE") ? @"NVIDIA\DXCache"
+                : c.Contains("AMD") || c.Contains("RADEON") ? @"AMD\DxcCache" : "D3DSCache";
+            string real = RealPath(Path.Combine(local, sub));
+            return real.Length > 0 ? real : local;
+        }
+
         // Free space on the drive of `path`, in GB (-1: not told).
         public static double FreeGB(string path)
         {
@@ -523,12 +560,12 @@ namespace Larp
 
             // ---- the Advanced window ----
             list.Add(new Opt(Group.Advanced, "keyboard_driving", "Conducción con teclado (W/S)", "auto",
-                new string[] { "auto", "on", "off" }, new string[] { "controls.ini", "Activada", "Desactivada" },
+                new string[] { "auto", "on", "off" }, new string[] { "Según controls.ini", "Activada", "Desactivada" },
                 "W/S aceleran y frenan, A/D giran y Espacio activa el freno de mano en el asiento del conductor. Si controls.ini define keyboard_driving, se usa el valor del archivo.")
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
             string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
-                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, la mitad de la memoria en las de 8 GB, un tercio en las de 4 GB y el de la consola en las de 10 GB o más."));
+                budgets, new string[] { "Auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" }, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, la mitad de la memoria en las de 8 GB, un tercio en las de 4 GB y el de la consola en las de 10 GB o más."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
                 "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
@@ -920,6 +957,36 @@ namespace Larp
         // Further switches: one NAME=value a line, or several on one line separated by spaces
         // ("LARP_A=0 LARP_B=0" was read as one value in 1.2) when every word of it is NAME=value;
         // a line with a value holding spaces (a folder) stays one switch.
+        // What is wrong in Further switches, one line each: a line without NAME=value, a name that is not
+        // letters, digits and _, a value empty or ending in a comma or semicolon, a name given twice.
+        public static List<string> ExtraProblems(string text)
+        {
+            var problems = new List<string>();
+            var seen = new Dictionary<string, int>();
+            string[] lines = text.Replace("\r", "").Split('\n');
+            for (int n = 0; n < lines.Length; n++)
+            {
+                string line = lines[n].Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                if (line.IndexOf('=') <= 0) { problems.Add(L.F("Línea {0}: falta NOMBRE=valor.", n + 1)); continue; }
+                foreach (string item in ExtraItems(line))
+                {
+                    int eq = item.IndexOf('=');
+                    string name = item.Substring(0, eq).Trim().ToUpperInvariant(), value = item.Substring(eq + 1).Trim();
+                    if (name.StartsWith("LARP_")) name = name.Substring(5);
+                    bool clean = name.Length > 0;
+                    foreach (char c in name) if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) clean = false;
+                    int first;
+                    if (!clean) problems.Add(L.F("Línea {0}: «{1}» no es un nombre válido.", n + 1, name));
+                    else if (value.Length == 0) problems.Add(L.F("Línea {0}: {1} no tiene valor.", n + 1, name));
+                    else if (value.EndsWith(",") || value.EndsWith(";")) problems.Add(L.F("Línea {0}: {1} termina en «{2}».", n + 1, name, value.Substring(value.Length - 1)));
+                    if (clean && seen.TryGetValue(name, out first)) problems.Add(L.F("Línea {0}: {1} ya está en la línea {2}; vale la última.", n + 1, name, first));
+                    else if (clean) seen[name] = n + 1;
+                }
+            }
+            return problems;
+        }
+
         public static List<string> ExtraItems(string text)
         {
             List<string> items = new List<string>();
@@ -1016,14 +1083,43 @@ namespace Larp
         public static void Show(TextBox box, string path)
         {
             if (path.Length == 0) { box.Text = L.T("Sin elegir"); return; }
-            string shown = string.Copy(path);
+            box.Text = Fit(box, path);
+        }
+
+        // `text` (a path, or a line holding one) cut in its middle to fit `box`: the drive and the last
+        // folders stay. Cut before its file's name and still too wide: the name alone.
+        public static string Fit(TextBox box, string text)
+        {
             int room = Math.Max(40, box.ClientSize.Width - Theme.S(8));
-            TextRenderer.MeasureText(shown, box.Font, new Size(room, box.Height), TextFormatFlags.PathEllipsis | TextFormatFlags.ModifyString);
-            int end = shown.IndexOf('\0');
-            shown = end >= 0 ? shown.Substring(0, end) : shown;
-            // The path cut before its file's name still wider than the box: the name alone.
-            if (TextRenderer.MeasureText(shown, box.Font).Width > room) shown = Path.GetFileName(path);
-            box.Text = shown;
+            Font font = box.Font;
+            return Fit(text, delegate(string s) { return TextRenderer.MeasureText(s, font).Width <= room; });
+        }
+
+        // As above, with `fits` saying whether a text fits.
+        public static string Fit(string text, Func<string, bool> fits)
+        {
+            if (fits(text)) return text;
+            int drive = text.IndexOf(":\\", StringComparison.Ordinal) - 1;
+            if (drive >= 0)
+            {
+                // What comes before the path, its drive, "…" and as many of its last folders as fit.
+                string head = text.Substring(0, drive + 3);
+                string[] parts = text.Substring(drive + 3).Split('\\');
+                for (int keep = parts.Length - 1; keep >= 1; keep--)
+                {
+                    string s = head + "…\\" + string.Join("\\", parts, parts.Length - keep, keep);
+                    if (fits(s)) return s;
+                }
+                // A bare path: its file's name alone.
+                if (drive == 0 && fits(parts[parts.Length - 1])) return parts[parts.Length - 1];
+            }
+            // Not a path, or still too wide: cut at the end.
+            for (int n = text.Length - 1; n > 0; n--)
+            {
+                string s = text.Substring(0, n).TrimEnd() + "…";
+                if (fits(s)) return s;
+            }
+            return text;
         }
 
         // Asks for the executable, from the folder of `now`: the path picked, or null. `warn` is told when the file
@@ -1275,7 +1371,7 @@ namespace Larp
                 if (game != null || precompiling != null || !play.Enabled) return;
                 string runtime = Settings.LarpExe();
                 var start = runtime == null || GameRuns() ? null : Start(runtime, "controls-preview \"" + Settings.IniFile(store, runtime) + "\"", Settings.Environment_(store, opts, runtime));
-                using (var preview = new KeyPreviewForm(start)) preview.ShowDialog(this);
+                using (var preview = new KeyPreviewForm(start, store.Get("prompts", "auto"))) preview.ShowDialog(this);
             };
             Controls.Add(controlsTab);
             help.Place(m + leftW + gap, top, helpW, controlsTab.Top - gap - top);
@@ -2012,10 +2108,29 @@ namespace Larp
             extraBox = extraField.Box;
             extraBox.ScrollBars = ScrollBars.Vertical;
             extraBox.Font = Theme.Mono;
-            extraField.SetBounds(pad, 38, helpW - 2 * pad, foldersH - 54);
+            extraField.SetBounds(pad, 38, helpW - 2 * pad, foldersH - 54 - 24);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { help.Set(L.T("Variables extra"), L.T("Una línea CLAVE=valor (se añade LARP_ delante), por ejemplo REFLEX=boost. Tienen prioridad sobre las listas y bloquean esa opción en F10.")); };
+            // A slip (a stray comma, a line without =) is shown as typed, before Play passes it on.
+            Label extraWarn = Theme.Label("", Theme.Small, Theme.Caution);
+            extraWarn.AutoSize = false;
+            extraWarn.AutoEllipsis = true;
+            extraWarn.SetBounds(pad, foldersH - 54 - 24 + 42, helpW - 2 * pad, 20);
+            Func<List<string>> problems = delegate { return Settings.ExtraProblems(extraBox.Text); };
+            Action sayExtra = delegate
+            {
+                List<string> found = problems();
+                extraWarn.Text = found.Count == 0 ? "" : found.Count == 1 ? found[0] : L.F("{0} (y {1} más)", found[0], found.Count - 1);
+            };
+            extraBox.TextChanged += delegate { sayExtra(); };
+            sayExtra();
+            extraBox.Enter += delegate
+            {
+                List<string> found = problems();
+                help.Set(L.T("Variables extra"), L.T("Una línea CLAVE=valor (se añade LARP_ delante), por ejemplo REFLEX=boost. Tienen prioridad sobre las listas y bloquean esa opción en F10.") +
+                    (found.Count == 0 ? "" : "\n\n" + L.T("Revisa:") + "\n" + string.Join("\n", found.ToArray())));
+            };
             extraCard.Controls.Add(extraField);
+            extraCard.Controls.Add(extraWarn);
             extraCard.SetBounds(m + leftW + gap, rows.Bottom + gap, helpW, foldersH);
 
             int y = folders.Bottom + 14;
@@ -2046,6 +2161,8 @@ namespace Larp
             });
             FormClosing += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
             ShowPaths();
+            // Again once the window has its size at this DPI: the paths are cut to fit their boxes.
+            Shown += delegate { ShowPaths(); };
         }
 
         // A button at x (moved on past it): its text in the help card while the mouse or the keyboard is on it.
@@ -2065,11 +2182,12 @@ namespace Larp
         {
             string larp = Settings.LarpExe();
             string root = larp != null ? Settings.Root(larp) : Path.GetDirectoryName(Application.ExecutablePath);
-            cacheBox.Text = Settings.Folder(store, "cache_dir", L.F("(por defecto: {0})", Path.Combine(root, "cache")));
-            dataBox.Text = Settings.Folder(store, "data_dir", L.F("(por defecto: {0})", Path.Combine(root, "data")));
-            streamlineBox.Text = Settings.Folder(store, "streamline_dir", L.T("(carpeta streamline junto al ejecutable de Vespera)"));
+            // Long paths are cut in the middle; the box's menu (right click) copies or opens the whole one.
+            cacheBox.Text = GameExe.Fit(cacheBox, Settings.Folder(store, "cache_dir", L.F("(por defecto: {0})", Path.Combine(root, "cache"))));
+            dataBox.Text = GameExe.Fit(dataBox, Settings.Folder(store, "data_dir", L.F("(por defecto: {0})", Path.Combine(root, "data"))));
+            streamlineBox.Text = GameExe.Fit(streamlineBox, Settings.Folder(store, "streamline_dir", L.T("(carpeta streamline junto al ejecutable de Vespera)")));
             string bindings = Settings.SelectedPath(store, "bindings");
-            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : L.T("(controles predeterminados)");
+            bindingsBox.Text = GameExe.Fit(bindingsBox, bindings.Length > 0 && File.Exists(bindings) ? bindings : L.T("(controles predeterminados)"));
         }
 
         // Only the explicit default button passes an empty path. Cancelling preserves the previous selection.

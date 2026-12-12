@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The launcher's language: English unless the player picked Spanish (the "language" row, which is also the
-// language of larp's F9 and F10 menus). The texts are written in Spanish in the code; each one shown goes
+// The launcher's language: Spanish when the player picked it (the "language" row, which is also the
+// language of larp's F9 and F10 menus) or, with none picked, when Windows is in Spanish; else English. The texts are written in Spanish in the code; each one shown goes
 // through L.T, which gives its English text from the table below when the launcher is in English. A text the
 // table lacks shows as written (launcher\tests checks that no row is left in Spanish).
 using System;
@@ -13,8 +13,18 @@ namespace Larp
         // "en" or "es".
         public static string Code = "en";
 
-        // The launcher's language for a value of the "language" row: Spanish only when Spanish was picked.
-        public static string For(string language) { return language == "es" ? "es" : "en"; }
+        // The launcher's language for a value of the "language" row: Spanish when Spanish was picked, or
+        // when none was ("auto", or not yet asked) and Windows is in Spanish; English otherwise.
+        public static string For(string language)
+        {
+            return For(language, System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName);
+        }
+
+        public static string For(string language, string windows)
+        {
+            if (language == "es") return "es";
+            return (language == "auto" || string.IsNullOrEmpty(language)) && windows == "es" ? "es" : "en";
+        }
 
         public static string T(string es)
         {
@@ -298,7 +308,96 @@ namespace Larp
             { "Generación", "Generation" },
             { "Revisa la carpeta del motor antes de jugar.", "Check the runtime folder before playing." },
             { "Revisar instalación", "Check installation" },
-            { "Instalación incompleta", "Install incomplete" }, { "Opciones técnicas", "Technical options" }, { "Sin elegir", "Not chosen" }, { "Un paso más", "One more step" }, { "Todo listo", "All set" },
+            { "Instalación incompleta", "Install incomplete" }, { "Opciones técnicas", "Technical options" }, { "Según controls.ini", "As in controls.ini" }, { "Sin elegir", "Not chosen" }, { "Un paso más", "One more step" }, { "Todo listo", "All set" },
+            { "A pie", "On foot" },
+            { "Vehículo", "Vehicle" },
+            { "Vuelo", "Flight" },
+            { "Menús y mapa", "Menus and map" },
+            { "Sticks", "Sticks" },
+            { "Moverse", "Move" },
+            { "Cámara", "Camera" },
+            { "Caminar (mantener)", "Walk (hold)" },
+            { "Correr", "Sprint" },
+            { "Saltar · Confirmar", "Jump · Confirm" },
+            { "Agacharse · Recargar · Volver", "Crouch · Reload · Back" },
+            { "Cuerpo a cuerpo", "Melee" },
+            { "Entrar en un vehículo", "Enter a vehicle" },
+            { "Cubrirse", "Take cover" },
+            { "Rueda de armas", "Weapon wheel" },
+            { "Apuntar", "Aim" },
+            { "Disparar", "Shoot" },
+            { "Mirar atrás", "Look behind" },
+            { "Enfoque", "Focus" },
+            { "Cambiar vista", "Change view" },
+            { "Pausa · Mapa", "Pause · Map" },
+            { "Teléfono", "Phone" },
+            { "Cambiar de personaje", "Switch character" },
+            { "Radio · Acción", "Radio · Action" },
+            { "Interactuar", "Interact" },
+            { "Acelerar", "Accelerate" },
+            { "Frenar · Marcha atrás", "Brake · Reverse" },
+            { "Girar", "Steer" },
+            { "Freno de mano", "Handbrake" },
+            { "Luces · Volver", "Lights · Back" },
+            { "Luces", "Lights" },
+            { "Bocina", "Horn" },
+            { "Radio · Menú del vehículo", "Radio · Vehicle menu" },
+            { "Salir del vehículo", "Exit the vehicle" },
+            { "Crucero (con Acelerar)", "Cruise (with Accelerate)" },
+            { "Potencia · Subir", "Throttle · Climb" },
+            { "Reducir · Bajar", "Throttle down · Descend" },
+            { "Morro abajo", "Nose down" },
+            { "Morro arriba", "Nose up" },
+            { "Alabeo a la izquierda", "Roll left" },
+            { "Alabeo a la derecha", "Roll right" },
+            { "Timón a la izquierda", "Rudder left" },
+            { "Timón a la derecha", "Rudder right" },
+            { "Tren de aterrizaje", "Landing gear" },
+            { "Confirmar", "Confirm" },
+            { "Volver", "Back" },
+            { "Pausa", "Pause" },
+            { "Mapa", "Map" },
+            { "Pestaña anterior", "Previous tab" },
+            { "Pestaña siguiente", "Next tab" },
+            { "Moverse por el menú", "Move through the menu" },
+            { "Conducción con teclado: W y S son los pedales. Mantén la tecla de crucero con Acelerar para ir suave.", "Keyboard driving: W and S are the pedals. Hold the cruise key with Accelerate to drive smoothly." },
+            { "Conducción con teclado desactivada: aceleras con clic izquierdo y frenas con clic derecho. Actívala en Avanzado.", "Keyboard driving off: left click accelerates and right click brakes. Turn it on in Advanced." },
+            { "Solo en el asiento del piloto. Activa Bloq Num para usar el teclado numérico.", "Pilot seat only. Turn Num Lock on to use the number pad." },
+            { "En el mapa: clic izquierdo marca, arrastrar desplaza y la rueda acerca o aleja.", "On the map: left click marks, dragging pans and the wheel zooms." },
+            { "Espacio", "Space" },
+            { "Intro", "Enter" },
+            { "Retroceso", "Backspace" },
+            { "Mayús", "Shift" },
+            { "Mayús izq.", "L Shift" },
+            { "Mayús der.", "R Shift" },
+            { "Bloq Mayús", "Caps Lock" },
+            { "Clic izq.", "LMB" },
+            { "Clic der.", "RMB" },
+            { "Clic rueda", "MMB" },
+            { "Ratón 4", "Mouse 4" },
+            { "Ratón 5", "Mouse 5" },
+            { "Ratón", "Mouse" },
+            { "MENÚ", "MENU" },
+            { "VISTA", "VIEW" },
+            { "Stick izquierdo", "Left stick" },
+            { "Vespera · Controles", "Vespera · Controls" },
+            { "CONTROLES", "CONTROLS" },
+            { "Lo que hace cada tecla y cada botón del ratón o del mando en el juego", "What each key, mouse button and pad button does in the game" },
+            { "Acciones del juego", "Game actions" },
+            { "Paso suave · {0}     Arrastre izquierdo · {1}     Arrastre derecho · {2}     Ratón al stick derecho · {3}", "Walk · {0}     Left drag · {1}     Right drag · {2}     Mouse to right stick · {3}" },
+            { "{0}: sin acción aquí", "{0}: no action here" },
+            { "Conecta un mando para probar sus botones. Uno de PlayStation funciona con Steam Input o DS4Windows.", "Connect a controller to try its buttons. A PlayStation one works through Steam Input or DS4Windows." },
+            { "Pulsa un botón del mando para ver qué hace.", "Press a controller button to see what it does." },
+            { "Pulsa una tecla, o un botón del ratón sobre la lista, para ver qué hace.", "Press a key, or a mouse button over the list, to see what it does." },
+            { "Usa WASD e IJKL a la vez. Suelta las teclas para volver al centro.", "Use WASD and IJKL together. Let go of the keys to return to the centre." },
+            { "No se han leído tus asignaciones: para verlas necesitas el motor de Vespera.", "Your bindings were not read: the Vespera engine is needed to show them." },
+            { "Línea {0}: falta NOMBRE=valor.", "Line {0}: NAME=value is missing." },
+            { "Línea {0}: «{1}» no es un nombre válido.", "Line {0}: \"{1}\" is not a valid name." },
+            { "Línea {0}: {1} no tiene valor.", "Line {0}: {1} has no value." },
+            { "Línea {0}: {1} termina en «{2}».", "Line {0}: {1} ends in \"{2}\"." },
+            { "Línea {0}: {1} ya está en la línea {2}; vale la última.", "Line {0}: {1} is already on line {2}; the last one counts." },
+            { "{0} (y {1} más)", "{0} (and {1} more)" },
+            { "Revisa:", "Check:" },
             { "¿Abrir esta carpeta?", "Open this folder?" },
             { "Procesador sin detectar", "Processor not detected" },
             { "Generación sin confirmar", "Frame generation unconfirmed" },
