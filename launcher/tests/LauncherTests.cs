@@ -713,6 +713,25 @@ namespace Larp
                 Same("community icons share scale",chat.Size.ToString(),channel.Size.ToString());
             Same("narrow layout", HomeView.Stacked(600, 96).ToString(), "True");
             RowMenu(Array.Find(Settings.Options(), o => o.Key == "upscaler_mode"));
+            // The banner moves only on Home, seen and active, with no game starting or running, and Windows'
+            // animations on: never while the game plays (the launcher is then hidden and busy).
+            Same("banner moves on Home", Panorama.Moves(true, false, true, true, false, true, false).ToString(), "True");
+            Same("banner still while a game runs", Panorama.Moves(true, false, true, true, true, true, false).ToString(), "False");
+            Same("banner still when hidden", Panorama.Moves(false, false, false, true, true, true, false).ToString(), "False");
+            Same("banner still when minimized", Panorama.Moves(true, true, false, true, false, true, false).ToString(), "False");
+            Same("banner still in another window", Panorama.Moves(true, false, false, true, false, true, false).ToString(), "False");
+            Same("banner still on Picture", Panorama.Moves(true, false, true, false, false, true, false).ToString(), "False");
+            Same("banner still without animations", Panorama.Moves(true, false, true, true, false, false, false).ToString(), "False");
+            Same("banner still in high contrast", Panorama.Moves(true, false, true, true, false, true, true).ToString(), "False");
+            Same("glint starts at the left", Panorama.Glint(0).ToString(), "0");
+            Same("glint ends at the right", (Panorama.Glint(Panorama.Travel - 1e-9) > 0.999).ToString(), "True");
+            Same("glint rests", Panorama.Glint(Panorama.Travel + 1).ToString(), "-1");
+            Same("glint repeats", Panorama.Glint(Panorama.Cycle + 1).ToString(), Panorama.Glint(1).ToString());
+            using (var still = new Panorama())
+            {
+                still.Animate(true, false, true, true, true);
+                Same("no clock while busy", still.Moving.ToString(), "False");
+            }
             // The executable the launcher asks for is the one the batch profiles run.
             Same("expected executable", File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", @"docs\launchers\3-Play-SeriesS-KBM.bat")).Contains("\\" + GameExe.Name + "\"").ToString(), "True");
             Same("installation identity", Instance.SameFile(@"C:\one\bin\vespera.exe", @"C:\two\bin\vespera.exe").ToString(), "False");

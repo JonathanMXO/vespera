@@ -153,7 +153,7 @@ namespace Larp
                     if (tabs[i] != null) tabs[i].Text = visible ? "Alt+" + (i+1) : titles[i];
             };
             host.KeyUp += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Menu) shortcuts(false); };
-            host.Deactivate += delegate { shortcuts(false); };
+            host.Deactivate += delegate { shortcuts(false); Motion(); };
             host.KeyPreview = true;
             host.KeyDown += delegate(object sender, KeyEventArgs e)
             {
@@ -166,9 +166,10 @@ namespace Larp
             };
             host.Activated += delegate {
                 if (!working && host.Visible) RefreshValues(Settings.LarpExe() != null, System.IO.File.Exists(Settings.SelectedPath(store,"game_exe")));
+                Motion();
             };
-            host.VisibleChanged += delegate { if (!host.Visible) banner.Release(); };
-            host.SizeChanged += delegate { if (host.WindowState == FormWindowState.Minimized) banner.Release(); };
+            host.VisibleChanged += delegate { if (!host.Visible) banner.Release(); Motion(); };
+            host.SizeChanged += delegate { if (host.WindowState == FormWindowState.Minimized) banner.Release(); Motion(); };
             SelectPage(false);
         }
 
@@ -232,6 +233,13 @@ namespace Larp
             host.AcceptButton = show ? null : play;
             Arrange();
             if (host.Visible) (show ? image : play).Focus();
+            Motion();
+        }
+
+        // The banner moves only while Home is seen in the active window and no game starts or runs.
+        void Motion()
+        {
+            banner.Animate(host.Visible, host.WindowState == FormWindowState.Minimized, Form.ActiveForm == host, !editing, working);
         }
 
         public void SetBusy(bool busy)
@@ -243,6 +251,7 @@ namespace Larp
             if (library != null) library.Enabled = !busy;
             if (light != null) light.Enabled = !busy;
             if (controls != null) controls.Enabled = !busy;
+            Motion();
         }
 
         // Keep the value column and file picker in view on small displays.
