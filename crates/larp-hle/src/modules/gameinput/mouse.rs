@@ -2916,9 +2916,11 @@ static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    /// The right stick while the weapon / equipment wheel is open.
+    wheel: Option<(f32, f32)>,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, wheel: None });
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -2949,6 +2951,21 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Whether the mouse places the right stick on the open weapon / equipment
+/// wheel: only on foot (in a vehicle the wheel is the radio's), while the
+/// mouse is captured, and not on the map, while the right-stick key (Alt)
+/// is held or while the mouse flies.
+fn wheel_aims(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    rs_mouse_held: bool,
+    flight_mouse: bool,
+    in_vehicle: bool,
+) -> bool {
+    wheel_open && captured && !map_open && !rs_mouse_held && !flight_mouse && !in_vehicle
 }
 
 fn drag_range() -> f32 {
@@ -3344,12 +3361,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
-    let (left_drag, right_drag) = {
+    // With the weapon / equipment wheel open (Tab) the mouse places the
+    // right stick, as the puzzle drag does: the pick stays on the slot the
+    // mouse points at. The look curve gave the stick the mouse's speed, so
+    // the pick followed each stroke's direction and fell back on a stop.
+    // On foot only, as VODKA 0.6.3 leaves the radio out (`mnk.rs`
+    // `positional_mode`).
+    // In a vehicle the same wheel is the radio's: it keeps the look curve.
+    let in_vehicle = wheel_open && crate::vehicle::seat() != crate::vehicle::Seat::None;
+    let wheel_aim_on = wheel_aims(wheel_open, captured, map_open, rs_mouse_held, flight_mouse, in_vehicle);
+    let (left_drag, right_drag, wheel_aim) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
         (
             advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
+            advance_drag(&mut d.wheel, wheel_aim_on, dx, dy, range, invert_y),
         )
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
@@ -3364,6 +3391,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
+    } else if let Some(w) = wheel_aim {
+        w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
@@ -4418,6 +4447,37 @@ mod tests {
         assert_eq!(slot, None);
         let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
         assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    /// Test #28: on the Tab wheel the pick did not stay on the slot the
+    /// mouse pointed at. Now a stroke places the stick, a stop keeps it, a
+    /// stroke the other way turns it round the rim, and closing recenters.
+    #[test]
+    fn the_open_wheel_keeps_the_pick_where_the_mouse_points() {
+        assert!(wheel_aims(true, true, false, false, false, false));
+        assert!(!wheel_aims(false, true, false, false, false, false));
+        assert!(!wheel_aims(true, false, false, false, false, false));
+        assert!(!wheel_aims(true, true, true, false, false, false));
+        assert!(!wheel_aims(true, true, false, true, false, false));
+        assert!(!wheel_aims(true, true, false, false, true, false));
+        // In a vehicle the wheel is the radio's: it keeps the look curve.
+        assert!(!wheel_aims(true, true, false, false, false, true));
+
+        let mut slot = None;
+        // Up and right, then the mouse rests for many polls.
+        advance_drag(&mut slot, true, 300.0, -300.0, 400.0, false);
+        let mut stick = (0.0, 0.0);
+        for _ in 0..30 {
+            stick = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false).unwrap();
+        }
+        let angle = stick.1.atan2(stick.0).to_degrees();
+        assert!((angle - 45.0).abs() < 0.5 && stick.0.hypot(stick.1) > 0.99, "{stick:?}");
+        // A stroke to the left goes round the rim to the top-left.
+        let left = advance_drag(&mut slot, true, -600.0, 0.0, 400.0, false).unwrap();
+        assert!(left.0 < 0.0 && left.1 > 0.0 && left.0.hypot(left.1) > 0.99, "{left:?}");
+        // Closed: centered, and the next opening starts from the center.
+        assert_eq!(advance_drag(&mut slot, false, 10.0, 0.0, 400.0, false), None);
+        assert_eq!(advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false), Some((0.0, 0.0)));
     }
 
     #[test]
