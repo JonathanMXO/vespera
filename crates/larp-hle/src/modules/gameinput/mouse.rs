@@ -888,6 +888,130 @@ fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<Str
     (None, tried)
 }
 
+fn search_paths(settings: &std::path::Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(root.join("controls.ini"));
+            candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+        }
+        if let Some(bin) = exe.parent() {
+            candidates.push(bin.join("controls.ini"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("controls.ini"));
+    }
+    controls_candidates(candidates, settings)
+}
+
+/// Use the live INI reader and profile inference, without installing hooks or writing the normalized file.
+pub fn controls_preview(settings: &std::path::Path) -> String {
+    let (found, _) = first_controls(&search_paths(settings));
+    let (path, text) = found.unwrap_or_default();
+    let mut output = preview_text(text);
+    output.push_str(&format!("file={}\n", path.display()));
+    output
+}
+
+fn preview_text(mut raw: String) -> String {
+    let mut entries = parse_ini_text(&raw);
+    let profile = load_profile(&mut raw, &mut entries);
+    let b = build_bindings(&entries);
+    let mut output = format!("sticks-v1={}\n", profile.as_str());
+    let line = |name: &str, keys: &[u8]| -> String {
+        let values: Vec<_> = keys.iter().filter(|k| **k != 0).map(|&k| format!("{}:{}", k, vk_name(k))).collect();
+        format!("{}={}\n", name, values.join("|"))
+    };
+    // For the launcher's controls page: each pad button's keys as the game's own evaluator
+    // presses them, on foot and at the wheel, and the keys pressed outside the buttons.
+    let driving = match entries.get("keyboard_driving") {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => match std::env::var("LARP_KEYBOARD_DRIVING") {
+            Ok(v) => v.trim() == "1",
+            Err(_) => profile == Profile::Classic,
+        },
+    };
+    let mut pads = String::new();
+    for (place, at_wheel) in [("foot", false), ("car", true)] {
+        for (name, keys) in preview_pads(&b, at_wheel) {
+            pads.push_str(&line(&format!("{place}.{name}"), &keys));
+        }
+    }
+    let pads_of = bound_keys_of(&b);
+    let pad = |c: larp_core::pad::PadControl| pads_of.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
+    pads.push_str(&line("lt", &pad(larp_core::pad::PadControl::LeftTrigger)));
+    pads.push_str(&line("rt", &pad(larp_core::pad::PadControl::RightTrigger)));
+    for (name, keys) in [
+        ("focus", &b.focus_vks), ("map", &b.map_vks), ("cruise", &b.cruise_vks),
+        ("fly.throttle_up", &b.flight.throttle_up), ("fly.throttle_down", &b.flight.throttle_down),
+        ("fly.yaw_left", &b.flight.yaw_left), ("fly.yaw_right", &b.flight.yaw_right),
+        ("fly.pitch_down", &b.flight.pitch_down), ("fly.pitch_up", &b.flight.pitch_up),
+        ("fly.roll_left", &b.flight.roll_left), ("fly.roll_right", &b.flight.roll_right),
+        ("fly.fire", &b.flight.fire), ("fly.gear", &b.flight.gear),
+    ] {
+        pads.push_str(&line(name, keys));
+    }
+    pads.push_str(&format!("driving={}\n", u8::from(driving)));
+    for (name, keys) in [
+        ("up", b.move_up), ("left", b.move_left), ("down", b.move_down), ("right", b.move_right),
+        ("rs_up", b.rs_up), ("rs_left", b.rs_left), ("rs_down", b.rs_down), ("rs_right", b.rs_right),
+        ("walk", b.walk_vks), ("left_drag", b.left_drag_vks), ("right_drag", b.right_drag_vks),
+        ("mouse", vec![b.right_stick_mouse_vk]),
+    ] {
+        let values: Vec<_> = keys.into_iter().filter(|k| *k != 0)
+            .map(|k| format!("{}:{}", k, vk_name(k))).collect();
+        output.push_str(&format!("{}={}\n", name, values.join("|")));
+    }
+    output.push_str(&pads);
+    output
+}
+
+/// The keys that press each pad button, by `eval_buttons` (the game's own), on foot or at
+/// the wheel (`driving`). Focus (LS + RS together) is left out: `focus` lists it. A left and a
+/// right Shift, Ctrl or Alt are one key.
+fn preview_pads(b: &Bindings, driving: bool) -> Vec<(&'static str, Vec<u8>)> {
+    const BUTTONS: [(&str, u32); 14] = [
+        ("a", A), ("b", B), ("x", X), ("y", Y), ("lb", LEFT_SHOULDER), ("rb", RIGHT_SHOULDER),
+        ("ls", LEFT_STICK), ("rs", RIGHT_STICK), ("up", UP), ("down", DOWN), ("left", LEFT),
+        ("right", RIGHT), ("menu", MENU), ("view", VIEW),
+    ];
+    let plain = Bindings { focus_vks: Vec::new(), ..b.clone() };
+    let mut out: Vec<(&'static str, Vec<u8>)> = BUTTONS.iter().map(|&(n, _)| (n, Vec::new())).collect();
+    // The host reports left and right modifiers, never the generic 0x10..=0x12.
+    for vk in (1..=255u8).filter(|v| !(0x10..=0x12).contains(v)) {
+        let (keys, mb) = match vk {
+            0x01 => (Vec::new(), MB_LEFT),
+            0x02 => (Vec::new(), MB_RIGHT),
+            0x04 => (Vec::new(), MB_MIDDLE),
+            0x05 => (Vec::new(), MB_X1),
+            0x06 => (Vec::new(), MB_X2),
+            _ => (vec![KeyState { virtual_key: vk, ..Default::default() }], 0),
+        };
+        let bits = eval_buttons(&plain, &keys, mb, driving, false, false);
+        for (i, &(_, bit)) in BUTTONS.iter().enumerate() {
+            if bits & bit != 0 {
+                out[i].1.push(vk);
+            }
+        }
+    }
+    for (_, keys) in &mut out {
+        for (l, r, both) in [(0xA0, 0xA1, 0x10), (0xA2, 0xA3, 0x11), (0xA4, 0xA5, 0x12)] {
+            if let (Some(i), Some(j)) = (keys.iter().position(|&k| k == l), keys.iter().position(|&k| k == r)) {
+                keys[i] = both;
+                keys.remove(j);
+            }
+        }
+    }
+    out
+}
+
 fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
     if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
         searched.push(dir.join("controls.ini"));
@@ -1189,26 +1313,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("controls.ini"));
-                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
-            }
-            if let Some(bin) = exe.parent() {
-                candidates.push(bin.join("controls.ini"));
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("controls.ini"));
-        }
-        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
+        let candidates = search_paths(&crate::runtime::title().settings_file());
         let (found, tried) = first_controls(&candidates);
         if let Some((path, text)) = found {
             custom = parse_ini_text(&text);
@@ -3456,6 +3561,42 @@ mod tests {
                      Some([-960, 540, -958, 541]), Some([-960, 540, -959, 540])] {
             assert!(clip_needs_repair(lost, center));
         }
+    }
+
+    #[test]
+    fn launcher_preview_resolves_live_profiles() {
+        let classic = preview_text("profile=classic".into());
+        assert!(classic.starts_with("sticks-v1=classic\n"));
+        assert!(classic.contains("right_drag=82:R|6:Mouse5\n"));
+        let modern = preview_text("profile=modern".into());
+        assert!(modern.starts_with("sticks-v1=modern\n"));
+        assert!(modern.contains("rs_up=73:I\n"));
+        assert!(modern.contains("right_drag=\n"));
+        let custom = preview_text("profile=classic\nmoveup=T\nrs_up=none\nright_stick_drag=Mouse5".into());
+        assert!(custom.starts_with("sticks-v1=custom\nup=84:T\n"));
+        assert!(custom.contains("rs_up=\n"));
+        assert!(custom.contains("right_drag=6:Mouse5\n"));
+    }
+
+    #[test]
+    fn launcher_preview_lists_each_pad_buttons_keys() {
+        let text = include_str!("../../../../../docs/vespera/controls.ini").to_owned();
+        let out = preview_text(text);
+        // On foot: Space jumps (A), Shift sprints (LS), F enters (Y), Q covers (RB), M and Esc pause.
+        assert!(out.contains("foot.a=13:Enter|32:Space\n"), "{out}");
+        assert!(out.contains("foot.ls=16:Shift\n"), "{out}");
+        assert!(out.contains("foot.y=70:F\n"), "{out}");
+        assert!(out.contains("foot.rb=4:Mouse3|81:Q\n"), "{out}");
+        assert!(out.contains("foot.menu=27:Esc|77:M|80:P\n"), "{out}");
+        // At the wheel: Space is the handbrake (A), G the horn (LS), H the lights (B), Q the radio.
+        assert!(out.contains("car.a=13:Enter|32:Space\n"), "{out}");
+        assert!(out.contains("car.ls=71:G\n"), "{out}");
+        assert!(out.contains("car.left=37:Left|51:3|81:Q\n"), "{out}");
+        assert!(out.contains("lt=2:Mouse2\n") && out.contains("rt=1:Mouse1|88:X\n"), "{out}");
+        assert!(out.contains("focus=20:CapsLock\n") && out.contains("fly.gear=71:G\n"), "{out}");
+        assert!(out.contains("driving=1\n"), "{out}");
+        // A modern profile without keyboard_driving does not drive with the keyboard.
+        assert!(preview_text("profile=modern".into()).contains("driving=0\n"));
     }
 
     #[test]
