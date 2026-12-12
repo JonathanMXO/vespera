@@ -724,6 +724,8 @@ namespace Larp
             Same("banner still in another window", Panorama.Moves(true, false, false, true, false, true, false).ToString(), "False");
             Same("banner still on Picture", Panorama.Moves(true, false, true, false, false, true, false).ToString(), "False");
             Same("banner still without animations", Panorama.Moves(true, false, true, true, false, false, false).ToString(), "False");
+            Same("banner rests after a minute without input", Panorama.Rests(59999).ToString() + Panorama.Rests(60000).ToString(), "FalseTrue");
+            Same("banner frame rate", (1000 / Panorama.FrameMs).ToString(), "10");
             Same("banner still in high contrast", Panorama.Moves(true, false, true, true, false, true, true).ToString(), "False");
             Same("glint starts at the left", Panorama.Glint(0).ToString(), "0");
             Same("glint ends at the right", (Panorama.Glint(Panorama.Travel - 1e-9) > 0.999).ToString(), "True");

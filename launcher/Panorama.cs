@@ -16,15 +16,19 @@ namespace Larp
         // plays, and the still picture is the one without motion.
         readonly Timer clock = new Timer();
         readonly Stopwatch since = Stopwatch.StartNew();
-        public const int FrameMs = 66;   // 15 frames a second: the motion is slow
+        public const int FrameMs = 100;   // 10 frames a second: the motion is slow
+        // With no mouse or key for a minute the banner holds still and the clock only looks, once a
+        // second, for the player's return.
+        public const int RestMs = 60000, LookMs = 1000;
         public const double Travel = 6, Cycle = 9;   // the glint crosses in 6 s, then rests 3 s
-        public bool Moving { get { return clock.Enabled; } }
+        bool resting;
+        public bool Moving { get { return clock.Enabled && !resting; } }
 
         public Panorama()
         {
             DoubleBuffered = true; BackColor = Theme.Back;
             clock.Interval = FrameMs;
-            clock.Tick += delegate { if (Visible && FindForm() != null) InvalidateMotion(); else Stop(); };
+            clock.Tick += delegate { if (Visible && FindForm() != null) Tick(); else Stop(); };
         }
         public void Release() { if (cached != null) { cached.Dispose(); cached = null; } }
         protected override void OnSizeChanged(EventArgs e) { Release(); base.OnSizeChanged(e); }
@@ -53,11 +57,43 @@ namespace Larp
             bool on = Visible && Width > 1 && Height > 1 &&
                 Moves(shown, minimized, active, home, busy, motion, SystemInformation.HighContrast);
             if (on == clock.Enabled) return;
+            if (on) Wake();
             clock.Enabled = on;
             InvalidateMotion();   // the first frame, or back to the still picture
         }
 
-        void Stop() { if (clock.Enabled) { clock.Stop(); InvalidateMotion(); } }
+        void Stop() { if (clock.Enabled) { clock.Stop(); Wake(); InvalidateMotion(); } }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LastInput { public uint Size, Time; }
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LastInput info);
+
+        // Whether the banner rests: no mouse or key for RestMs.
+        public static bool Rests(uint idleMs) { return idleMs >= RestMs; }
+
+        static uint Idle()
+        {
+            LastInput info = new LastInput();
+            info.Size = (uint)Marshal.SizeOf(typeof(LastInput));
+            if (!GetLastInputInfo(ref info)) return 0;
+            return unchecked((uint)Environment.TickCount - info.Time);
+        }
+
+        void Tick()
+        {
+            bool rest = Rests(Idle());
+            if (rest != resting)
+            {
+                resting = rest;
+                clock.Interval = rest ? LookMs : FrameMs;
+                InvalidateMotion();   // to the still picture, or the first frame back
+                return;
+            }
+            if (!resting) InvalidateMotion();
+        }
+
+        void Wake() { resting = false; clock.Interval = FrameMs; }
 
         // Where the glint is along the horizon at `seconds`, 0 to 1 eased, or -1 while it rests.
         public static double Glint(double seconds)
