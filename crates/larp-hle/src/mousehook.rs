@@ -46,8 +46,13 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
+/// The camera counts as live while the title asked for it this recently, or
+/// within [`FRAMES_LIVE`] of its recent frames when they are slower.
 const LIVE_US: u64 = 100_000;
+/// Frames the camera may go without asking and still count as live.
+const FRAMES_LIVE: u64 = 4;
+/// The most the live window grows to, and the longest gap taken as a frame.
+const MAX_LIVE_US: u64 = 1_000_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -65,6 +70,8 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The title's recent time between its frames' camera calls (µs; 0: none yet).
+static FRAME_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -166,7 +173,29 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0
+        && now_us().saturating_sub(last) < live_window(FRAME_US.load(Ordering::Relaxed))
+        && !cached_radial_wheel_active()
+}
+
+/// How long the camera stays live after the title last asked for it, by its
+/// recent frame time: at 10 fps a frame alone takes [`LIVE_US`], and the
+/// motion of each would be dropped as if a menu had been open.
+fn live_window(frame_us: u64) -> u64 {
+    frame_us.saturating_mul(FRAMES_LIVE).clamp(LIVE_US, MAX_LIVE_US)
+}
+
+/// The recent frame time after a `gap` between two camera calls: the second
+/// camera of one frame (within [`BLEND_US`]) and stops longer than
+/// [`MAX_LIVE_US`] (menus, the map, loading) leave it as it was.
+fn next_frame_us(frame_us: u64, gap: u64) -> u64 {
+    if gap <= BLEND_US || gap > MAX_LIVE_US {
+        frame_us
+    } else if frame_us == 0 {
+        gap
+    } else {
+        (frame_us * 3 + gap) / 4
+    }
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -175,6 +204,11 @@ pub fn camera_live() -> bool {
 fn take_motion(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    let gap = now.saturating_sub(last);
+    let frame_us = FRAME_US.load(Ordering::Relaxed);
+    if last != 0 {
+        FRAME_US.store(next_frame_us(frame_us, gap), Ordering::Relaxed);
+    }
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
@@ -182,7 +216,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if last == 0 || gap >= live_window(frame_us) { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -374,7 +408,33 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{BLEND_US, LIVE_US, MAX_LIVE_US, live_window, next_frame_us, parse_direct_camera};
+
+    /// At 8 to 10 fps (the fights of Test #28) each frame's motion reached
+    /// the camera: a frame of 110 ms is no longer taken for a menu.
+    #[test]
+    fn slow_frames_keep_the_camera_live_and_menus_still_drop_motion() {
+        assert_eq!(live_window(0), LIVE_US);
+        assert_eq!(live_window(16_000), LIVE_US);
+        assert_eq!(live_window(5_000_000), MAX_LIVE_US);
+        // From 60 fps to 9 fps: at most two frames' motion is dropped.
+        let mut frame = 16_667;
+        let mut dropped = 0;
+        for _ in 0..20 {
+            if 110_000 >= live_window(frame) {
+                dropped += 1;
+            }
+            frame = next_frame_us(frame, 110_000);
+        }
+        assert!(dropped <= 2, "dropped {dropped}");
+        assert!(110_000 < live_window(frame));
+        // A hitch of nearly four frames at 10 fps keeps its motion.
+        assert!(390_000 < live_window(100_000));
+        // The second camera of a frame and a menu leave the frame time.
+        assert_eq!(next_frame_us(frame, BLEND_US), frame);
+        assert_eq!(next_frame_us(frame, 3_000_000), frame);
+        assert!(3_000_000 >= live_window(frame));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
