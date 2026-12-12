@@ -1943,6 +1943,7 @@ namespace Larp
     {
         readonly bool hasTitle;
         readonly Action<Graphics, Rectangle, Color> mark;
+        Label titleLabel;
 
         public Section(string title) : this(title, null) { }
 
@@ -1957,6 +1958,7 @@ namespace Larp
             Label l = Theme.Label(Theme.Spaced(title.ToUpperInvariant()), Theme.Caption, Theme.AccentSoft);
             l.Location = new Point(mark != null ? 38 : 26, 13);
             Controls.Add(l);
+            titleLabel = l;
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -1974,6 +1976,9 @@ namespace Larp
                     g.DrawLine(sheen, inset, 1, Width - inset, 1);
             }
             if (!hasTitle) return;
+            // The title ends in a neon rule that fades out to the right.
+            if (titleLabel != null && titleLabel.Visible)
+                Neon.Rule(g, titleLabel.Right + Theme.S(12), Width - Theme.S(18), titleLabel.Top + titleLabel.Height / 2);
             if (mark != null)
             {
                 SmoothingMode was = g.SmoothingMode;
@@ -2028,7 +2033,7 @@ namespace Larp
 
         public HelpPane() : base(L.T("Ayuda"), Theme.InfoMark)
         {
-            heading = Theme.Label("", Theme.Strong, Theme.Text);
+            heading = new NeonLabel { Text = "", Font = Theme.Head, ForeColor = Theme.Text, BackColor = Color.Transparent, AutoSize = false };
             heading.UseMnemonic = false;
             heading.AutoSize = false; heading.AutoEllipsis = true;
             body = new GuideCopy();

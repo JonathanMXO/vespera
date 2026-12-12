@@ -307,6 +307,8 @@ namespace Larp
                 Same("English language row", Array.Find(Settings.Options(), o => o.Key == "language").Names[1], "Spanish");
                 Same("English suffix", L.T("Nitidez") + "|" + L.T("Elige cómo ampliar la imagen a la resolución de salida. DLSS requiere una NVIDIA RTX. Si eliges DLSS en una GPU AMD o Intel, Vespera usa FSR. También puedes cambiarlo en F10.").EndsWith(" You can also change it in F10.").ToString(), "Sharpening|True");
                 Same("English format", L.F("Actualizar a {0}", "1.3.0"), "Update to 1.3.0");
+                // Advanced's card and an empty executable box.
+                Same("English card and empty path", L.T("Opciones técnicas") + "|" + L.T("Sin elegir"), "Technical options|Not chosen");
                 Same("language for a row value", L.For("es") + L.For("auto") + L.For("") + L.For("de"), "esenenen");
             }
             finally { L.Code = was; }

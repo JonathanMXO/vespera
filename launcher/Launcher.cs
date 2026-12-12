@@ -1015,7 +1015,7 @@ namespace Larp
         // A path field's text: the path shortened from the left so the file's name shows, or what to select.
         public static void Show(TextBox box, string path)
         {
-            if (path.Length == 0) { box.Text = L.F("Selecciona {0}", Name); return; }
+            if (path.Length == 0) { box.Text = L.T("Sin elegir"); return; }
             string shown = string.Copy(path);
             int room = Math.Max(40, box.ClientSize.Width - Theme.S(8));
             TextRenderer.MeasureText(shown, box.Font, new Size(room, box.Height), TextFormatFlags.PathEllipsis | TextFormatFlags.ModifyString);
@@ -1978,7 +1978,7 @@ namespace Larp
             Theme.Header(this, m, 20, L.T("AJUSTES AVANZADOS"), L.T("Opciones técnicas de memoria, vídeo, entrada y rutas de Vespera"));
 
             HelpPane help = new HelpPane();
-            Section rows = new Section(L.T("Ajustes avanzados"), Theme.GearMark);
+            Section rows = new Section(L.T("Opciones técnicas"), Theme.GearMark);
             GlassScroll rowsScroll = new GlassScroll();
             rowsScroll.SetBounds(pad - 4, 38, w + 8, rowsH - 52);
             int innerW = w - 18;

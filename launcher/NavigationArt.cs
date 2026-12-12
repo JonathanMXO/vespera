@@ -22,7 +22,9 @@ namespace Larp
         public static void Paint(Graphics g,FlatButton tab,Rectangle box,int index,bool hover,bool down,bool active)
         {
             bool special = index == 4;
-            Color accent = ink[index];
+            // -1: a button of the footer, with its own mark and colour.
+            Color brand = tab.Brand;
+            Color accent = index >= 0 && index < ink.Length ? ink[index] : brand.IsEmpty ? ink[3] : brand;
             Color stroke = active || hover ? accent : special ? Theme.Mix(Theme.Border,accent,.50) : Theme.Border;
             var state=g.Save();
             g.SmoothingMode=SmoothingMode.AntiAlias;
@@ -44,7 +46,12 @@ namespace Larp
             if (w+icon+gap+reserve+S(4)>box.Width) { icon=0; gap=0; }
             int x=Math.Max(S(4),(box.Width-w-icon-gap-reserve)/2);
             int middle=box.Height/2+(down ? S(1) : 0);
-            if (icon>0) Glyph(g,new Rectangle(x,middle-icon/2,icon,icon),index,tab.Enabled ? accent : Theme.Faint);
+            if (icon>0)
+            {
+                Rectangle mark = new Rectangle(x,middle-icon/2,icon,icon);
+                if (index < 0 && tab.Mark != null) { mark.Inflate(-S(2),-S(2)); tab.Mark(g,mark,tab.Enabled ? accent : Theme.Faint); }
+                else if (index >= 0) Glyph(g,mark,index,tab.Enabled ? accent : Theme.Faint);
+            }
             int left=x+icon+gap;
             TextRenderer.DrawText(g,tab.Text,face,new Rectangle(left,middle-box.Height/2,Math.Max(1,box.Width-left-reserve),box.Height),
                 !tab.Enabled ? Theme.Faint : active || hover || special ? Theme.Text : Color.FromArgb(218,211,236),

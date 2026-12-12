@@ -6,34 +6,6 @@ using System.Windows.Forms;
 
 namespace Larp
 {
-    // A card of Home: its title is followed by a neon rule that fades out to the right.
-    sealed class HomeSection : Section
-    {
-        public HomeSection(string title, Action<Graphics, Rectangle, Color> mark) : base(title, mark) { }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            base.OnPaintBackground(e);
-            if (SystemInformation.HighContrast) return;
-            foreach (Control c in Controls)
-            {
-                Label title = c as Label;
-                if (title == null) continue;
-                int from = title.Right + Theme.S(12), to = Width - Theme.S(18), y = title.Top + title.Height / 2;
-                if (to - from < Theme.S(24)) return;
-                Graphics g = e.Graphics;
-                SmoothingMode was = g.SmoothingMode;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                Neon.Diamond(g, Theme.Accent, from + Theme.S(3), y, Theme.S(5));
-                using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(from + Theme.S(9), y - 1, to - from - Theme.S(9), 2),
-                    Color.FromArgb(150, Theme.Accent), Color.FromArgb(0, Theme.AccentPurple), 0f))
-                    g.FillRectangle(b, from + Theme.S(9), y, to - from - Theme.S(9), 1);
-                g.SmoothingMode = was;
-                return;
-            }
-        }
-    }
-
     sealed class HomeView
     {
         readonly Form host;
@@ -50,8 +22,8 @@ namespace Larp
         readonly Control[] tabs;
         bool working;
         readonly Button tips = Theme.Button(L.T("Ayuda"), ButtonKind.Ghost);
-        readonly Section profile = new HomeSection(L.T("Perfil actual"), Theme.PictureMark);
-        readonly Section machine = new HomeSection(L.T("Tu equipo"), Theme.ChipMark);
+        readonly Section profile = new Section(L.T("Perfil actual"), Theme.PictureMark);
+        readonly Section machine = new Section(L.T("Tu equipo"), Theme.ChipMark);
         readonly HeroText heading = new HeroText(true), mode = new HeroText(false);
         readonly Button start = Theme.Button(L.T("Inicio"), ButtonKind.Ghost);
         readonly Button image = Theme.Button(L.T("Imagen"), ButtonKind.Ghost);
@@ -109,6 +81,17 @@ namespace Larp
                 tab.Navigation = true;
                 tab.NavIcon = i;
                 tab.Cursor = Cursors.Hand;
+            }
+            // The footer's buttons as the navigation draws its own, each in its colour.
+            Color[] dock = { Color.FromArgb(255,138,200), Color.FromArgb(184,153,255), Color.FromArgb(113,226,226) };
+            Button[] footer = { captures, logs, report };
+            for (int i = 0; i < footer.Length; i++)
+            {
+                var b = footer[i] as FlatButton;
+                if (b == null) continue;
+                b.Navigation = true;
+                b.NavIcon = -1;
+                b.Brand = dock[i];
             }
             links.Name = "Community";
             links.AccessibleRole = AccessibleRole.ButtonMenu;

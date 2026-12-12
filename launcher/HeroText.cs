@@ -23,6 +23,31 @@ namespace Larp
         // than `room` (the type shrinks to fit). Returns its width.
         public static float Title(Graphics g, string text, Font font, float x, float y, float room, bool glow)
         {
+            return Draw(g, text, font, x, y, room, glow, false);
+        }
+
+        // As Title, the words centred on cy.
+        public static float TitleAt(Graphics g, string text, Font font, float x, float cy, float room, bool glow)
+        {
+            return Draw(g, text, font, x, cy, room, glow, true);
+        }
+
+        // After a title: a small diamond and a neon line that fades out to the right, from `from` to `to`.
+        public static void Rule(Graphics g, float from, float to, float y)
+        {
+            if (SystemInformation.HighContrast || to - from < Theme.S(24)) return;
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Diamond(g, Theme.Accent, from + Theme.S(3), y, Theme.S(5));
+            float start = from + Theme.S(9);
+            using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(start, y - 1, to - start, 2),
+                Color.FromArgb(150, Theme.Accent), Color.FromArgb(0, Theme.AccentPurple), 0f))
+                g.FillRectangle(b, start, y, to - start, 1);
+            g.SmoothingMode = was;
+        }
+
+        static float Draw(Graphics g, string text, Font font, float x, float y, float room, bool glow, bool centre)
+        {
             if (string.IsNullOrEmpty(text) || room < 1) return 0;
             float em = font.SizeInPoints * g.DpiY / 72f;
             using (GraphicsPath path = new GraphicsPath())
@@ -31,7 +56,8 @@ namespace Larp
                 RectangleF box = path.GetBounds();
                 if (box.Width <= 0) return 0;
                 float k = Math.Min(1f, room / box.Width);
-                using (Matrix m = new Matrix(k, 0, 0, k, x - box.X * k, y - box.Y * k + (1 - k) * box.Height / 2))
+                float top = centre ? y - box.Height * k / 2 : y + (1 - k) * box.Height / 2;
+                using (Matrix m = new Matrix(k, 0, 0, k, x - box.X * k, top - box.Y * k))
                     path.Transform(m);
                 box = path.GetBounds();
                 bool plain = SystemInformation.HighContrast;
@@ -74,6 +100,19 @@ namespace Larp
                 Diamond(g, diamond, x + Theme.S(9), cy, d);
                 x += Theme.S(18);
             }
+        }
+    }
+
+    // A label in the neon type (a help card's heading): plain text in high contrast.
+    sealed class NeonLabel : Label
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (SystemInformation.HighContrast) { base.OnPaint(e); return; }
+            SmoothingMode was = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Neon.TitleAt(e.Graphics, Text, Font, 1, Height / 2f, Width - 2, false);
+            e.Graphics.SmoothingMode = was;
         }
     }
 

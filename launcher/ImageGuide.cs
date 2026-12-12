@@ -67,8 +67,11 @@ namespace Larp
                 case 4: Theme.ChipMark(g,r,color); break;
                 default: Theme.GamepadMark(g,r,color); break;
             }
-            System.Windows.Forms.TextRenderer.DrawText(g,L.T(names[index]),Theme.Strong,
-                new Point(Theme.S(34),y+Theme.S(5)),color);
+            string name = L.T(names[index]);
+            System.Windows.Forms.TextRenderer.DrawText(g,name,Theme.Strong,new Point(Theme.S(34),y+Theme.S(5)),color);
+            int end = Theme.S(34) + System.Windows.Forms.TextRenderer.MeasureText(g,name,Theme.Strong,new Size(4000,400),
+                System.Windows.Forms.TextFormatFlags.NoPadding).Width;
+            Neon.Rule(g, end + Theme.S(12), width - Theme.S(12), r.Top + r.Height / 2f);
         }
     }
 }
