@@ -298,6 +298,7 @@ namespace Larp
             { "Generación", "Generation" },
             { "Revisa la carpeta del motor antes de jugar.", "Check the runtime folder before playing." },
             { "Revisar instalación", "Check installation" },
+            { "Instalación incompleta", "Install incomplete" }, { "Un paso más", "One more step" }, { "Todo listo", "All set" },
             { "¿Abrir esta carpeta?", "Open this folder?" },
             { "Procesador sin detectar", "Processor not detected" },
             { "Generación sin confirmar", "Frame generation unconfirmed" },

@@ -89,17 +89,25 @@ namespace Larp
                 Color key = hardware ? Sky : Theme.AccentSoft;
                 Rectangle box = new Rectangle(x,S(y), Math.Max(1,col-S(6)),S(57));
                 Theme.FillRound(g, box, S(6), active ? Theme.Raised : Theme.Panel, active ? key : Theme.Border);
-                int offset = x + S(10);
-                string number = fields[i] ?? "";
-                bool memory = hardware && number.EndsWith(" GB",StringComparison.Ordinal);
-                if (memory) number = number.Substring(0,number.Length-3);
-                Font font = TextRenderer.MeasureText(number,Theme.Head).Width < col - S(18) ? Theme.Head : Theme.Strong;
-                LabelAt(g, number, font, Theme.Text, offset,y+1,col-S(20),32);
-                if (memory)
+                // A neon strip down the tile's left edge, in its card's colour.
+                if (!SystemInformation.HighContrast)
                 {
-                    int size=TextRenderer.MeasureText(g,number,font,new Size(2000,2000),TextFormatFlags.NoPadding).Width;
-                    LabelAt(g,"GB",Theme.Strong,Sky,offset+size+S(4),y+6,col-size-S(18),25);
+                    Rectangle strip = new Rectangle(box.X + S(1), box.Y + S(11), Math.Max(2, S(2)), box.Height - S(22));
+                    using (LinearGradientBrush b = new LinearGradientBrush(strip, key, Color.FromArgb(60, hardware ? key : Theme.AccentPurple), 90f))
+                        g.FillRectangle(b, strip);
                 }
+                int offset = x + S(12);
+                string number = fields[i] ?? "";
+                // The unit after the figure in its card's colour: "GB" of memory, "×" of frame generation.
+                string unit = hardware && number.EndsWith(" GB",StringComparison.Ordinal) ? "GB" : number.EndsWith("×",StringComparison.Ordinal) ? "×" : null;
+                bool memory = unit != null;
+                if (memory) number = number.Substring(0,number.Length-(unit == "GB" ? 3 : 1));
+                // The figure in the neon type (as the window's name), shrunk to fit its tile.
+                var was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                int size = (int)Math.Ceiling(Neon.Title(g, number, Theme.Head, offset, S(y + 9), col - S(24) - (memory ? S(30) : 0), false));
+                g.SmoothingMode = was;
+                if (memory) LabelAt(g,unit,Theme.Strong,key,offset+size+S(unit == "GB" ? 5 : 3),y+5,col-size-S(18),25);
                 if (hardware && i > 0)
                 {
                     var mark = new Rectangle(offset,S(y+35),S(13),S(13));
@@ -111,18 +119,29 @@ namespace Larp
                     }
                     offset += S(19);
                 }
-                LabelAt(g, tags[i], Theme.Help, key, offset,y+31,col-S(24),20);
+                LabelAt(g, Theme.Spaced(tags[i].ToUpperInvariant()), Theme.Caption, key, offset,y+32,col-S(26),20);
             }
-            if (hardware) LabelAt(g,fields[4],Theme.Help,Sky,0,111,Width,23);
+            if (hardware) Neon.Line(g,fields[4],Theme.Help,Sky,Theme.Accent,0,S(122),Width);
             else
             {
-                LabelAt(g,fields[3],Theme.Body,selected==3 ? Theme.AccentSoft : Theme.Text,S(4),69,Width-S(4),27);
+                Neon.Line(g,fields[3],Theme.Body,selected==3 ? Theme.AccentSoft : Theme.Text,Theme.Accent,S(4),S(82),Width-S(4));
                 if (selected >= 4) g.FillRectangle(SystemBrushes.ControlDark,selected==4 ? 0 : Width/2,S(129),Width/2,1);
                 string[] lines = (fields[4] ?? "").Split('\n');
-                LabelAt(g,lines[0],Theme.Help,selected==4 ? Theme.AccentSoft : Theme.Dim,S(4),97,Width/2-S(6),26);
-                if (lines.Length>1) LabelAt(g,lines[1],Theme.Help,selected==5 ? Theme.AccentSoft : Theme.Dim,Width/2,97,Width/2,26);
+                Detail(g,lines[0],selected==4,S(4),Width/2-S(10));
+                if (lines.Length>1) Detail(g,lines[1],selected==5,Width/2,Width/2-S(4));
                 if (Focused && selected>=3) ControlPaint.DrawFocusRectangle(g, new Rectangle(0,S(selected==3 ? 69 : 97),Width,S(28)));
             }
+        }
+
+        // "Texturas  −1 nivel": the name in spaced capitals in the accent, then the value.
+        void Detail(Graphics g, string line, bool hot, int x, int w)
+        {
+            int cut = line.IndexOf("  ", StringComparison.Ordinal);
+            if (cut <= 0) { LabelAt(g,line,Theme.Help,hot ? Theme.AccentSoft : Theme.Dim,x,97,w,26); return; }
+            string name = Theme.Spaced(line.Substring(0,cut).ToUpperInvariant());
+            int nw = TextRenderer.MeasureText(g,name,Theme.Caption,new Size(2000,200),TextFormatFlags.NoPadding).Width;
+            LabelAt(g,name,Theme.Caption,hot ? Theme.AccentSoft : Theme.Mix(Theme.AccentSoft,Theme.Dim,0.45),x,97,Math.Min(nw,w),26);
+            LabelAt(g,line.Substring(cut).Trim(),Theme.Help,hot ? Theme.AccentSoft : Theme.Text,x+nw+S(8),97,w-nw-S(8),26);
         }
 
         int At(Point p) { return p.Y < S(65) ? Math.Min(2, 3*p.X/Math.Max(1,Width)) : p.Y < S(96) ? 3 : p.X < Width/2 ? 4 : 5; }

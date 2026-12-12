@@ -6,6 +6,34 @@ using System.Windows.Forms;
 
 namespace Larp
 {
+    // A card of Home: its title is followed by a neon rule that fades out to the right.
+    sealed class HomeSection : Section
+    {
+        public HomeSection(string title, Action<Graphics, Rectangle, Color> mark) : base(title, mark) { }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (SystemInformation.HighContrast) return;
+            foreach (Control c in Controls)
+            {
+                Label title = c as Label;
+                if (title == null) continue;
+                int from = title.Right + Theme.S(12), to = Width - Theme.S(18), y = title.Top + title.Height / 2;
+                if (to - from < Theme.S(24)) return;
+                Graphics g = e.Graphics;
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Neon.Diamond(g, Theme.Accent, from + Theme.S(3), y, Theme.S(5));
+                using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(from + Theme.S(9), y - 1, to - from - Theme.S(9), 2),
+                    Color.FromArgb(150, Theme.Accent), Color.FromArgb(0, Theme.AccentPurple), 0f))
+                    g.FillRectangle(b, from + Theme.S(9), y, to - from - Theme.S(9), 1);
+                g.SmoothingMode = was;
+                return;
+            }
+        }
+    }
+
     sealed class HomeView
     {
         readonly Form host;
@@ -22,9 +50,9 @@ namespace Larp
         readonly Control[] tabs;
         bool working;
         readonly Button tips = Theme.Button(L.T("Ayuda"), ButtonKind.Ghost);
-        readonly Section profile = new Section(L.T("Perfil actual"), Theme.PictureMark);
-        readonly Section machine = new Section(L.T("Tu equipo"), Theme.ChipMark);
-        readonly Label heading = Line(Theme.Display), mode = Line(Theme.Body);
+        readonly Section profile = new HomeSection(L.T("Perfil actual"), Theme.PictureMark);
+        readonly Section machine = new HomeSection(L.T("Tu equipo"), Theme.ChipMark);
+        readonly HeroText heading = new HeroText(true), mode = new HeroText(false);
         readonly Button start = Theme.Button(L.T("Inicio"), ButtonKind.Ghost);
         readonly Button image = Theme.Button(L.T("Imagen"), ButtonKind.Ghost);
         readonly Button edit = Theme.Button(L.T("Editar perfil"), false);
@@ -34,13 +62,10 @@ namespace Larp
         readonly Button play, preset, advanced, captures, logs, check, update, report;
         bool editing, arranging;
 
-        static Label Line(Font font)
+        // The state over the headline, in the colour of what it asks for.
+        public static string Kicker(bool runtime, bool selected)
         {
-            Label l = Theme.Label("", font, Theme.Text);
-            l.AutoSize = false;
-            l.AutoEllipsis = true;
-            l.UseMnemonic = false;
-            return l;
+            return !runtime ? L.T("Instalación incompleta") : !selected ? L.T("Un paso más") : L.T("Todo listo");
         }
 
         public static string Headline(bool runtime, bool selected)
@@ -183,6 +208,7 @@ namespace Larp
         public void RefreshValues(bool runtime, bool selected)
         {
             heading.Text = Headline(runtime, selected);
+            heading.Kicker(Kicker(runtime, selected), runtime && selected ? Theme.Good : Theme.Caution);
             play.Text = Primary(runtime, selected);
             play.Font = runtime && selected ? Theme.Head : Theme.Strong;
             ((FlatButton)play).PlayMark = runtime && selected;
@@ -337,8 +363,10 @@ namespace Larp
                     int high = Math.Max(S(190), h - S(239));
                     banner.SetBounds(0, 0, inner, high);
                     int mid = high / 2;
-                    heading.SetBounds(S(30), mid - S(83), inner - S(43), S(45));
-                    mode.SetBounds(S(32), mid - S(38), inner - S(44), S(25));
+                    // The words keep to the left: the water on the right moves (Panorama).
+                    int words = Math.Min(inner - S(43), Math.Max(S(320), inner * 23 / 50 - S(34)));
+                    heading.SetBounds(S(28), Math.Max(S(6), mid - S(104)), words, S(66));
+                    mode.SetBounds(S(30), mid - S(42), words, S(26));
                     play.SetBounds(S(32), mid + S(7), Math.Min(S(292), inner - S(64)), S(63));
                     edit.SetBounds(play.Right + gap, play.Top + S(12), S(137), S(39));
                     edit.Visible = edit.Right < inner;

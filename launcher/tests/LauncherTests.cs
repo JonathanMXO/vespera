@@ -732,6 +732,13 @@ namespace Larp
                 still.Animate(true, false, true, true, true);
                 Same("no clock while busy", still.Moving.ToString(), "False");
             }
+            // Home's headline names its state over the words, and lines split on their dots.
+            Same("kicker ready", HomeView.Kicker(true, true), "Todo listo");
+            Same("kicker without executable", HomeView.Kicker(true, false), "Un paso más");
+            Same("kicker without engine", HomeView.Kicker(false, true), "Instalación incompleta");
+            Same("line parts", string.Join("|", Neon.Parts("1920x1080   ·   Sin bordes · Series S")), "1920x1080|Sin bordes|Series S");
+            Same("line without dots", string.Join("|", Neon.Parts("Revisa la carpeta del motor antes de jugar.")), "Revisa la carpeta del motor antes de jugar.");
+            Same("empty line", Neon.Parts("").Length.ToString(), "0");
             // The executable the launcher asks for is the one the batch profiles run.
             Same("expected executable", File.ReadAllText(Path.Combine(args.Length > 0 ? args[0] : ".", @"docs\launchers\3-Play-SeriesS-KBM.bat")).Contains("\\" + GameExe.Name + "\"").ToString(), "True");
             Same("installation identity", Instance.SameFile(@"C:\one\bin\vespera.exe", @"C:\two\bin\vespera.exe").ToString(), "False");
