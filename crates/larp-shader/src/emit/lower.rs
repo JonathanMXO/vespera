@@ -10391,6 +10391,17 @@ impl<'a> Lower<'a> {
             // Discard the three low bits once per base. A multiple of 32
             // cannot carry from those bits. Mask out the two slot bits
             // and the wrapping carry, including at the 4 GiB boundary.
+            // One hot slot shared across sibling lighting paths. Only
+            // move wrapping arithmetic on an entry value. The table load
+            // stays under its original control flow in table_slot().
+            let c = if offset == 544 && matches!(super::by_hash::current_hash(),
+                0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+                && self.s.m.body_defines(self.s.entry, addr)
+            {
+                self.s.entry
+            } else {
+                c
+            };
             let three = self.s.m.i32(3);
             let base = self.s.m.bin(c, Bin::LShr, addr, three);
             let bias = self.s.m.i32(offset >> 3);

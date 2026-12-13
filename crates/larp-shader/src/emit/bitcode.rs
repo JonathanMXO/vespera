@@ -568,6 +568,10 @@ impl Module {
         V::Inst(i)
     }
 
+    pub(super) fn body_defines(&self, block: usize, v: V) -> bool {
+        matches!(v, V::Inst(i) if self.blocks[block].body.contains(&i))
+    }
+
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
@@ -1446,6 +1450,23 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_addresses_reject_later_definitions_and_phis() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let arm = m.new_block();
+        let t = m.int(32);
+        let zero = m.i32(0);
+        let input = m.undef(t);
+        let root = m.bin(entry, Bin::Add, input, zero);
+        let local = m.bin(arm, Bin::Add, root, zero);
+        let phi = m.phi(arm, t);
+        assert!(m.body_defines(entry, root));
+        for v in [zero, input, local, phi] {
+            assert!(!m.body_defines(entry, v));
+        }
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {
