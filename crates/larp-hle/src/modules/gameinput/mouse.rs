@@ -2220,7 +2220,7 @@ pub fn mouse_captured() -> bool {
 
 pub(super) fn discard_motion() {
     super::taps::set_pedals(false, false);
-    *DRIVE_RAMPS.lock().unwrap_or_else(|e| e.into_inner()) = DriveRamps::default();
+    *KEY_RAMPS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
@@ -2812,14 +2812,64 @@ fn keyboard_right_stick(cfg: &Bindings, on: impl Fn(&[u8]) -> f32) -> (f32, f32)
     normalize_unit_circle(on(&cfg.rs_right) - on(&cfg.rs_left), on(&cfg.rs_up) - on(&cfg.rs_down))
 }
 
-// Keyboard-only fine control for two-stick prompts. The modifier alone
-// still operates the mouse. Releasing it restores the full circle at once.
-fn fine_sticks(enabled: bool, left: (f32, f32), right: (f32, f32)) -> Option<((f32, f32), (f32, f32))> {
-    if !enabled || right == (0.0, 0.0) {
-        return None;
+// This state shares the drive ramp lock. Only keyboard directions enter
+// it. The mouse, radial picker and physical controller keep their own input.
+type Stick = (f32, f32);
+
+#[derive(Default)]
+struct KeySticks {
+    last: Option<Instant>,
+    left: Stick,
+    right: Stick,
+}
+
+impl KeySticks {
+    fn approach(pos: Stick, keys: Stick, dt: f32, fine: bool) -> Stick {
+        let (x, y) = normalize_unit_circle(keys.0, keys.1);
+        let limit = if fine { 0.50 } else { 1.0 };
+        let dx = limit * x - pos.0;
+        let dy = limit * y - pos.1;
+        let distance = dx.hypot(dy);
+        let rest = keys == (0.0, 0.0);
+        let step = if rest {
+            dt * 8.0
+        } else if pos == (0.0, 0.0) {
+            // A short tap starts close to the centre, independent of FPS.
+            if fine { 0.16 } else { 0.22 }
+        } else {
+            let reversing = pos.0 * x + pos.1 * y < 0.0;
+            dt * if reversing { 6.0 } else if fine { 1.0 } else { 2.6 }
+        };
+        if distance <= step {
+            (limit * x, limit * y)
+        } else {
+            let scale = step / distance;
+            (pos.0 + dx * scale, pos.1 + dy * scale)
+        }
     }
-    let half = |(x, y): (f32, f32)| (x * 0.5, y * 0.5);
-    Some((half(left), half(right)))
+
+    fn poll(&mut self, now: Instant, enabled: bool, fine: bool, left: Stick, right: Stick) -> Option<(Stick, Stick)> {
+        let elapsed = self.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        if !enabled || elapsed > 0.25 {
+            *self = Self::default();
+        }
+        // Left alone never changes ordinary movement. In a two-stick
+        // prompt it can continue independently until both keys are up.
+        if !enabled || (self.last.is_none() && right == (0.0, 0.0) && !(fine && left != (0.0, 0.0))) {
+            return None;
+        }
+        let dt = elapsed.min(0.08);
+        self.left = Self::approach(self.left, left, dt, fine);
+        self.right = Self::approach(self.right, right, dt, fine);
+        if self.left == (0.0, 0.0) && self.right == (0.0, 0.0)
+            && left == (0.0, 0.0) && right == (0.0, 0.0)
+        {
+            self.last = None;
+            return None;
+        }
+        self.last = Some(now);
+        Some((self.left, self.right))
+    }
 }
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
@@ -2954,7 +3004,10 @@ struct DriveRamps {
     direction: i8,
 }
 
-static DRIVE_RAMPS: Mutex<DriveRamps> = Mutex::new(DriveRamps { gas: None, brake: None, turn: None, direction: 0 });
+static KEY_RAMPS: Mutex<(DriveRamps, KeySticks)> = Mutex::new((
+    DriveRamps { gas: None, brake: None, turn: None, direction: 0 },
+    KeySticks { last: None, left: (0.0, 0.0), right: (0.0, 0.0) },
+));
 
 fn held_ramp(start: &mut Option<Instant>, held: bool, now: Instant, ms: u32, floor: f32, target: f32) -> f32 {
     if !held {
@@ -3422,10 +3475,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let mut pad = movement_pad(&cfg, keys, mb, buttons);
-    DRIVE_RAMPS.lock().unwrap_or_else(|e| e.into_inner()).apply(
-        &cfg, *DRIVE_TUNING.get().unwrap_or(&DriveTuning::DEFAULT), keys, mb, now,
-        driving, wheel_open, cinematic, &mut pad,
-    );
+    let rs_keys = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
+    let rs_keys_active = rs_keys != (0.0, 0.0);
+    let keyboard = {
+        let mut ramps = KEY_RAMPS.lock().unwrap_or_else(|e| e.into_inner());
+        let sticks = ramps.1.poll(
+            now,
+            captured && !map_open && !pause_open && !wheel_open && !flying && !flight_mouse
+                && !left_drag_held && !right_drag_held && (!driving || rs_keys_active),
+            rs_mouse_held,
+            (pad.left_x, pad.left_y),
+            rs_keys,
+        );
+        ramps.0.apply(
+            &cfg, *DRIVE_TUNING.get().unwrap_or(&DriveTuning::DEFAULT), keys, mb, now,
+            driving, wheel_open, cinematic, &mut pad,
+        );
+        sticks
+    };
     let PadState { mut left_trigger, mut right_trigger, mut left_x, mut left_y, mut buttons, .. } = pad;
     if flying {
         apply_flight_overrides(
@@ -3517,18 +3584,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
-    let rs_keys = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
-    let rs_keys_active = rs_keys.0 != 0.0 || rs_keys.1 != 0.0;
-    let fine = fine_sticks(
-        rs_mouse_held && !map_open && !wheel_open && !flying && !driving && left_drag.is_none() && right_drag.is_none(),
-        (left_x, left_y),
-        rs_keys,
-    );
-    if let Some((left, right)) = fine {
+    // Fine mode gives the right keys precedence over residual mouse
+    // smoothing. With no right key the mouse still owns its stick.
+    let analog = keyboard.filter(|_| left_drag.is_none() && right_drag.is_none());
+    if let Some((left, right)) = analog {
         (left_x, left_y) = left;
-        (rx, ry) = right;
+        if (rs_mouse_held && rs_keys_active) || (rx == 0.0 && ry == 0.0) {
+            (rx, ry) = right;
+        }
     } else if rx == 0.0 && ry == 0.0 {
         (rx, ry) = rs_keys;
     }
@@ -3536,7 +3599,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // In-car dual-stick minigames (e.g. hotwire / carjacking showing WASD + Right Stick):
     // while the player steers the Right Stick (Alt+Mouse, Mouse5 drag, or I/J/K/L) inside a
     // vehicle, let WASD drive the full 360-degree Left Stick instead of DriveRamps zeroing left_y.
-    if driving && (rs_mouse_held || right_drag.is_some() || rs_keys_active) {
+    if analog.is_none() && driving && (rs_mouse_held || right_drag.is_some() || rs_keys_active) {
         let kx = f32::from(any_bound_vk_held(keys, mb, &cfg.move_right))
             - f32::from(any_bound_vk_held(keys, mb, &cfg.move_left));
         let ky = f32::from(any_bound_vk_held(keys, mb, &cfg.move_up))
@@ -3544,7 +3607,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (left_x, left_y) = normalize_unit_circle(kx, ky);
     }
 
-    if fine.is_none() && !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+    if analog.is_none() && !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
         let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_WALK_SCALE,
             bits => f32::from_bits(bits),
@@ -4036,14 +4099,44 @@ mod tests {
     }
 
     #[test]
-    fn fine_sticks_are_momentary_and_need_a_keyboard_direction() {
-        let left = normalize_unit_circle(1.0, -1.0);
-        assert!(fine_sticks(false, left, (1.0, 0.0)).is_none());
-        assert!(fine_sticks(true, left, (0.0, 0.0)).is_none());
-        let (l, r) = fine_sticks(true, left, (-1.0, 0.0)).unwrap();
-        assert!((l.0.hypot(l.1) - 0.5).abs() < 1e-6);
-        assert_eq!(r, (-0.5, 0.0));
-        assert_eq!(fine_sticks(true, (0.0, 0.0), left).unwrap().1, l);
+    fn stick_taps_build_travel_by_time_and_return_to_center() {
+        let start = Instant::now();
+        let mut keys = KeySticks::default();
+        let rest = (0.0, 0.0);
+        let up = (0.0, 1.0);
+        assert!(keys.poll(start, true, false, up, rest).is_none());
+        let tap = keys.poll(start, true, false, (1.0, 1.0), up).unwrap();
+        assert!((tap.0.0.hypot(tap.0.1) - 0.22).abs() < 1e-5);
+        assert_eq!(tap.1, (0.0, 0.22));
+        assert_eq!(keys.poll(start, true, false, (1.0, 1.0), up), Some(tap));
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let partial = keys.poll(at(50), true, false, rest, up).unwrap();
+        assert_eq!(partial.0, rest);
+        assert!((partial.1.1 - 0.35).abs() < 1e-5);
+        assert!(keys.poll(at(66), true, false, rest, rest).unwrap().1.1 < 0.35);
+        assert!(keys.poll(at(100), true, false, rest, rest).is_none());
+        assert_eq!(keys.poll(at(120), true, true, up, rest).unwrap().0.1, 0.16);
+        assert!(keys.poll(at(150), false, true, up, up).is_none());
+        assert!(keys.poll(at(151), true, false, up, rest).is_none());
+    }
+
+    #[test]
+    fn keyboard_sticks_have_independent_precision_and_no_latched_turns() {
+        let mut keys = KeySticks::default();
+        let t = Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        for n in 0..=8 {
+            keys.poll(at(n * 50), true, true, (1.0, 1.0), (-1.0, 0.0));
+        }
+        assert_eq!(keys.right, (-0.5, 0.0));
+        assert!((keys.left.0.hypot(keys.left.1) - 0.5).abs() < 1e-5);
+        let turn = keys.poll(at(425), true, true, (0.0, 0.0), (1.0, 0.0)).unwrap();
+        assert!(turn.1.0 > -0.5 && turn.1.0 < 0.0);
+        for n in 9..=20 {
+            keys.poll(at(n * 50), true, false, (0.0, 0.0), (1.0, 0.0));
+        }
+        assert_eq!(keys.right, (1.0, 0.0));
+        assert!(keys.poll(at(1300), true, false, (0.0, 0.0), (0.0, 0.0)).is_none());
     }
 
     #[test]

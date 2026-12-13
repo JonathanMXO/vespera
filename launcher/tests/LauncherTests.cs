@@ -591,7 +591,17 @@ namespace Larp
             var fine = new HashSet<int> { 'W', 'L', 18 };
             Same("fine sticks", (sample.Vector("", fine).Y == -0.5f && sample.Vector("rs_", fine).X == 0.5f).ToString(), "True");
             fine.Remove('L');
-            Same("modifier alone", (sample.Vector("", fine).Y == -1).ToString(), "True");
+            Same("fine left alone", (sample.Vector("", fine).Y == -0.5f).ToString(), "True");
+            var sticks = new StickMotion();
+            Same("tap starts near center", (sticks.Update(sample, fine, 0) && sticks.Left.Y == -0.16f).ToString(), "True");
+            fine.Add('L');
+            sticks.Update(sample, fine, 50);
+            Same("independent onset", (Math.Abs(sticks.Left.Y + 0.21f) < 0.001 && sticks.Right.X == 0.16f).ToString(), "True");
+            for (int t = 100; t <= 450; t += 50) sticks.Update(sample, fine, t);
+            Same("hold reaches half", (sticks.Left.Y == -0.5f && sticks.Right.X == 0.5f).ToString(), "True");
+            fine.Clear();
+            Same("spring returning", sticks.Update(sample, fine, 500).ToString(), "True");
+            Same("stop at center", (!sticks.Update(sample, fine, 550) && sticks.Right.IsEmpty && sticks.Left.IsEmpty).ToString(), "True");
             Same("exercise has no configuration path",string.IsNullOrEmpty(sample.FileName).ToString(),"True");
             both.Clear();
             Same("release centers right", sample.Vector("rs_",both).IsEmpty.ToString(),"True");

@@ -104,18 +104,58 @@ namespace Larp
             return null;
         }
 
+        public bool Precision(HashSet<int> held)
+        {
+            return Codes["mouse"].Exists(c => ControlActions.KeyHeld(c, held)) &&
+                !held.Contains(9) && !held.Contains(13);
+        }
+
         public PointF Vector(string prefix, HashSet<int> held)
         {
             Func<string, int> on = k => Codes[prefix + k].Exists(c => ControlActions.KeyHeld(c, held)) ? 1 : 0;
             float x = on("right") - on("left"), y = on("down") - on("up");
-            float divisor = Math.Max(1, (float)Math.Sqrt(x*x + y*y));
-            if (Codes["mouse"].Exists(c => ControlActions.KeyHeld(c, held)) &&
-                !held.Contains(9) && !held.Contains(13))
-            {
-                Func<string, bool> down = k => Codes["rs_" + k].Exists(c => ControlActions.KeyHeld(c, held));
-                if (down("left") != down("right") || down("up") != down("down")) divisor *= 2;
-            }
+            float divisor = Math.Max(1, (float)Math.Sqrt(x*x + y*y)) * (Precision(held) ? 2 : 1);
             return new PointF(x / divisor, y / divisor);
+        }
+    }
+
+    // Same response as KeySticks in gameinput/mouse.rs. Only the active
+    // keyboard practice page advances this preview.
+    sealed class StickMotion
+    {
+        public PointF Left, Right;
+        int last;
+        bool active;
+
+        public void Reset()
+        {
+            Left = Right = PointF.Empty;
+            active = false;
+        }
+
+        static PointF Approach(PointF pos, PointF target, float dt, bool fine)
+        {
+            float dx = target.X - pos.X, dy = target.Y - pos.Y;
+            float d = (float)Math.Sqrt(dx*dx + dy*dy);
+            bool reversing = pos.X * target.X + pos.Y * target.Y < 0;
+            float step = target.IsEmpty ? dt * 8 : pos.IsEmpty ? (fine ? 0.16f : 0.22f)
+                : dt * (reversing ? 6 : fine ? 1 : 2.6f);
+            if (d <= step) return target;
+            return new PointF(pos.X + dx * step / d, pos.Y + dy * step / d);
+        }
+
+        public bool Update(StickKeys keys, HashSet<int> held, int now)
+        {
+            bool fine = keys.Precision(held);
+            PointF l = keys.Vector("", held), r = keys.Vector("rs_", held);
+            float dt = Math.Min(80, Math.Max(0, unchecked(now - last))) / 1000f;
+            last = now;
+            if (!active && r.IsEmpty && !fine) { Left = l; Right = r; return false; }
+            if (!active) Reset();
+            Left = Approach(Left, l, dt, fine);
+            Right = Approach(Right, r, dt, fine);
+            active = !l.IsEmpty || !r.IsEmpty || !Left.IsEmpty || !Right.IsEmpty;
+            return Left != l || Right != r;
         }
     }
 
@@ -378,6 +418,7 @@ namespace Larp
         public List<GameAction> Rows = new List<GameAction>();
         public int Device;   // 0 keyboard and mouse, 1 Xbox, 2 PlayStation
         public bool Sticks;
+        public readonly StickMotion Motion = new StickMotion();
         public HashSet<int> Held;
         public Gamepad.State Pad;
         public event EventHandler Changed;
@@ -520,7 +561,7 @@ namespace Larp
             Theme.FillRound(g, card, S(14), Theme.Panel, Theme.Border);
             Center(g, L.T(right ? "Stick derecho" : "Stick izquierdo").ToUpperInvariant(), Theme.Caption,
                 new Rectangle(card.X, card.Y + S(12), card.Width, S(20)), color);
-            PointF pos = Layout.Vector(prefix, Held);
+            PointF pos = Device == 0 ? (right ? Motion.Right : Motion.Left) : Layout.Vector(prefix, Held);
             // A pad, when one is read, moves the stick as it is.
             if (Pad != null && Device > 0)
             {
@@ -726,7 +767,7 @@ namespace Larp
             grid.Held = held;
             grid.SetBounds(18, 46, 856, ActionGrid.RowH * ActionGrid.PerColumn);
             grid.AccessibleName = L.T("Acciones del juego");
-            grid.Changed += delegate { Say(); };
+            grid.Changed += delegate { PreviewKeys(); Say(); };
             card.Controls.Add(grid);
             Controls.Add(card);
 
@@ -750,10 +791,10 @@ namespace Larp
             Controls.AddRange(new Control[] { info, note, edit, close });
             ClientSize = new Size(940, 700);
 
-            poll.Interval = 50;   // 20 a second, only while this window is active and shows a pad
-            poll.Tick += delegate { ReadPad(); };
+            poll.Interval = 50;
+            poll.Tick += delegate { if (grid.Device > 0) ReadPad(); else PreviewKeys(); };
             Activated += delegate { Poll(); };
-            Deactivate += delegate { held.Clear(); poll.Stop(); grid.Pad = null; grid.Invalidate(); Say(); };
+            Deactivate += delegate { held.Clear(); grid.Motion.Reset(); poll.Stop(); grid.Pad = null; grid.Invalidate(); Say(); };
             FormClosed += delegate { poll.Stop(); poll.Dispose(); };
 
             SetDevice(DeviceFor(prompts));
@@ -800,6 +841,7 @@ namespace Larp
 
         void SetDevice(int device)
         {
+            grid.Motion.Reset();
             grid.Device = device;
             for (int i = 0; i < devices.Length; i++) { devices[i].SelectTab(i == device, true); devices[i].Invalidate(); }
             grid.Invalidate();
@@ -813,16 +855,25 @@ namespace Larp
             for (int i = 0; i < places.Length; i++) { places[i].SelectTab(i == index, true); places[i].Invalidate(); }
             grid.Sticks = index == ControlActions.Places.Length - 1;
             grid.Rows = grid.Sticks ? new List<GameAction>() : ControlActions.Of(index, layout != null && layout.Driving);
+            grid.Motion.Reset();
             grid.Invalidate();
-            Say();
+            Poll();
         }
 
-        // Reads the pad only while this window is active and shows one.
+        void PreviewKeys()
+        {
+            if (grid.Device != 0 || !grid.Sticks || layout == null || Form.ActiveForm != this) return;
+            poll.Enabled = grid.Motion.Update(layout, held, Environment.TickCount);
+            grid.Invalidate();
+        }
+
+        // No idle timer for keyboard practice.
         void Poll()
         {
             bool on = grid.Device > 0 && Form.ActiveForm == this;
             if (on != poll.Enabled) poll.Enabled = on;
             if (!on && grid.Pad != null) { grid.Pad = null; grid.Invalidate(); }
+            if (!on) PreviewKeys();
             Say();
         }
 
@@ -871,8 +922,8 @@ namespace Larp
             string text;
             if (names.Count > 0) text = "→  " + string.Join("   ·   ", names.ToArray());
             else if (grid.Sticks)
-                text = layout.Profile == "practice" ? L.T("WASD + IJKL para equilibrar. Mantén Alt con IJKL para mover ambos sticks al 50 %.")
-                    : L.F("Paso · {0}    Arrastre I/D · {1}/{2}    {3} + ratón · stick D    {3} + teclas del stick D · 50 %",
+                text = layout.Profile == "practice" ? L.T("WASD + IJKL · Toque suave, mantén para ampliar el giro. Alt limita el recorrido al 50 %.")
+                    : L.F("Paso · {0}   Arrastre I/D · {1}/{2}   Ratón al stick D · {3}   Precisión · {3} + dirección",
                         layout.Labels["walk"], layout.Labels["left_drag"], layout.Labels["right_drag"], layout.Labels["mouse"]);
             else if (held.Count > 0) text = L.F("{0}: sin acción aquí", HeldName());
             else if (grid.Device > 0 && poll.Enabled && slot < 0) text = L.T("Conecta un mando para probar sus botones. Uno de PlayStation funciona con Steam Input o DS4Windows.");
@@ -900,7 +951,7 @@ namespace Larp
             // Over the list every key but Esc and Tab is tried, not typed.
             if (layout != null && grid.Focused && code != Keys.Escape && code != Keys.Tab)
             {
-                if (held.Add((int)code)) { grid.Invalidate(); Say(); }
+                if (held.Add((int)code)) { PreviewKeys(); grid.Invalidate(); Say(); }
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
@@ -908,7 +959,7 @@ namespace Larp
 
         protected override void OnKeyUp(KeyEventArgs e)
         {
-            if (held.Remove(e.KeyValue)) { grid.Invalidate(); Say(); }
+            if (held.Remove(e.KeyValue)) { PreviewKeys(); grid.Invalidate(); Say(); }
             base.OnKeyUp(e);
         }
     }
