@@ -650,6 +650,17 @@ impl<T> Pending<T> {
         view
     }
 
+    // A burst can arrive between the last drain and this frame's sweep.
+    // Read just enough of the uncounted suffix to detect a full frame.
+    // Do not mark it counted or change the drain's telemetry.
+    fn full_frame(&self, copies: impl Fn(&T) -> u64) -> bool {
+        let mut left = COPIES_A_FRAME.saturating_sub(self.waiting);
+        left == 0 || self.ops[self.counted..].iter().any(|op| {
+            left = left.saturating_sub(copies(op));
+            left == 0
+        })
+    }
+
     fn take(&mut self, copies: impl Fn(&T) -> u64, used: u64, most: u64) -> (Vec<T>, u64, u64) {
         let total = self.waiting + self.ops[self.counted..].iter().map(&copies).sum::<u64>();
         let (n, spent, waiting) = drain_plan(&self.ops, copies, total, used, most);
@@ -786,6 +797,19 @@ pub(crate) fn refreshed(first_view: Option<u64>, sent: u64, views: u64) {
 #[cfg(test)]
 mod copies_a_frame_tests {
     use super::ops_within;
+
+    #[test]
+    fn burst_before_drain_counts_only_new_copies_and_keeps_fifo() {
+        let mut q = super::Pending::new();
+        q.append([512u64, 250, 0]);
+        assert_eq!(q.take(|x| *x, 0, 512), (vec![512], 512, 250));
+        q.append([0, 261]);
+        assert!(!q.full_frame(|x| *x));
+        q.append([1, 8]);
+        assert!(q.full_frame(|x| *x));
+        assert_eq!(q.take(|x| *x, 0, 512), (vec![250, 0, 0, 261, 1], 512, 8));
+        assert!(!q.full_frame(|x| *x));
+    }
 
     #[test]
     fn plans_preserve_the_fifo_prefix_and_waiting_counts() {
@@ -2938,8 +2962,11 @@ fn evacuate(frame: u64) {
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
         let (mut pace, hurry) = pace(policy.compact, free, mover.hurrying, tight, wall);
-        if policy.adaptive && hurry {
-            pace = foreground_first(pace, LEFT_AFTER_DRAIN.load(Relaxed));
+        if over && policy.adaptive && hurry {
+            // Don't wait for producers or a drain. Only slow optional moves.
+            let last = LEFT_AFTER_DRAIN.load(Relaxed);
+            let burst = last < COPIES_A_FRAME && OPS.try_lock().is_ok_and(|q| q.full_frame(op_copies));
+            pace = foreground_first(pace, if burst { COPIES_A_FRAME } else { last });
         }
         if !over {
             // Nothing carried into the next stretch past the target.

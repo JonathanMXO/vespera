@@ -424,30 +424,44 @@ struct Small {
     used: u16,
 }
 
-/// The longest run of free slots in a small page's bitmap: its start and
-/// length.
-fn longest_free(used: u16) -> (u32, u32) {
-    let (mut best, mut at, mut run) = ((0, 0), 0, 0);
-    for slot in 0..16 {
-        if used >> slot & 1 == 0 {
-            if run == 0 {
-                at = slot;
-            }
-            run += 1;
-            if run > best.1 {
-                best = (at, run);
-            }
-        } else {
-            run = 0;
-        }
+/// Each intersection removes the last bit of every surviving free run.
+/// A page has only 16 slots. No table or mutable summary per page.
+fn longest_free(used: u16) -> usize {
+    let mut free = !used;
+    let mut n = 0;
+    while free != 0 {
+        n += 1;
+        free &= free >> 1;
     }
-    best
+    n
 }
 
-/// The first run of `n` free slots in a small page's bitmap.
+/// Start positions for runs of exactly the requested minimum width.
+/// Double the tested width up to n, overlapping the last pair as needed.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+    debug_assert!((1..=16).contains(&n));
+    let mut starts = !used;
+    let mut width = 1;
+    while width < n {
+        let step = width.min(n - width);
+        starts &= starts >> step;
+        width += step;
+    }
+    (starts != 0).then(|| starts.trailing_zeros())
+}
+
+#[test]
+fn bitmap_runs_match_first_fit_for_every_small_page() {
+    for used in 0..=u16::MAX {
+        let mut best = 0;
+        for n in 1..=16 {
+            let mask = ((1u32 << n) - 1) as u16;
+            let expected = (0..=16 - n).find(|&at| used & (mask << at) == 0);
+            assert_eq!(first_fit(used, n), expected);
+            if expected.is_some() { best = n as usize; }
+        }
+        assert_eq!(longest_free(used), best);
+    }
 }
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
@@ -724,7 +738,7 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let run = longest_free(s.used);
         if run == 0 {
             return;
         }
@@ -750,9 +764,16 @@ impl State {
 
     /// The lowest page with a contiguous run, just as in the normal hand-out.
     fn existing_page(&self, n: u32, gpu: bool) -> Option<u32> {
-        (n as usize..=16)
-            .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-            .min()
+        let class = usize::from(gpu);
+        let mut runs = self.populated[class] & (u32::MAX << n);
+        let mut first = None;
+        while runs != 0 {
+            let run = runs.trailing_zeros() as usize;
+            let page = *self.runs[class][run].first().expect("populated run");
+            first = Some(first.map_or(page, |p: u32| p.min(page)));
+            runs &= runs - 1;
+        }
+        first
     }
 
     /// For independent chunks, admission needs no page number. The real
