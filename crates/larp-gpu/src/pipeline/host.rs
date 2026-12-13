@@ -400,6 +400,8 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// One attempt per pipeline, after its first matching animation UAV bind.
+    pub(crate) animation_pending: std::sync::atomic::AtomicBool,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -450,7 +452,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    fn of(t: &Translated, animation: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -527,6 +529,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            animation_pending: std::sync::atomic::AtomicBool::new(animation),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -717,7 +720,13 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: Plan::of(
+                    translated,
+                    shader.stage == "compute" && shader.hash == "0e45e59e93b736e4"
+                        && crate::residency::animation_adapter(
+                            host.is_discrete_nvidia(), crate::host::on_wine(), host.adapter_memory(),
+                        ) && crate::residency::enabled(),
+                ),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {

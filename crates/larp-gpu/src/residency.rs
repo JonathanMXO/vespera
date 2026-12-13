@@ -140,6 +140,19 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Test 35: all 143421 sampled hair and pose dispatches shared the same
+/// output. Restrict the hint to the measured hardware class. A priority
+/// is not a guarantee that a resource stays resident.
+pub(crate) fn animation_adapter(nvidia: bool, wine: bool, dedicated: u64) -> bool {
+    cfg!(target_os = "windows") && nvidia && !wine && ((5 << 30)..=crate::texheap::SMALL_CARD).contains(&dedicated)
+}
+
+/// Only a full view of the observed committed workspace qualifies. In
+/// particular, a placed resource cannot take SetResidencyPriority.
+pub(crate) fn animation_view(committed: bool, span: (u64, u64), at: u64, bytes: u64) -> bool {
+    committed && bytes == 45 << 20 && span == (at, bytes)
+}
+
 /// The tier of a heap of the layer's own made for `pool` and holding what the
 /// frame reads or writes every frame, or `None` for the heaps no such rule
 /// covers:
@@ -241,6 +254,22 @@ mod tests {
     }
 
     #[test]
+    fn animation_hint_requires_native_small_nvidia_and_a_whole_committed_view() {
+        let size = 45 << 20;
+        let card = 5920 << 20;
+        assert_eq!(super::animation_adapter(true, false, card), cfg!(target_os = "windows"));
+        for (nv, wine, bytes) in [(false, false, card), (true, true, card), (true, false, 0),
+            (true, false, 4 << 30), (true, false, 8 << 30)] {
+            assert!(!super::animation_adapter(nv, wine, bytes));
+        }
+        assert!(super::animation_view(true, (32, size), 32, size));
+        assert!(!super::animation_view(false, (32, size), 32, size));
+        assert!(!super::animation_view(true, (32, size), 48, size));
+        assert!(!super::animation_view(true, (32, size + 16), 32, size));
+        assert!(!super::animation_view(true, (32, size - 1), 32, size - 1));
+    }
+
+    #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
         assert!(flag_on(None));
         assert!(flag_on(Some(OsStr::new(""))));
@@ -323,6 +352,7 @@ mod tests {
         }
         .expect("CreateCommittedResource (default) failed");
         set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Critical);
 
         // 2. Committed UPLOAD buffer -> Low.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
@@ -355,7 +385,7 @@ mod tests {
         set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
 
         let after = counts();
-        assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
+        assert_eq!(after[0] - before[0], 2, "Critical heap and committed UAV promotion should succeed");
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");

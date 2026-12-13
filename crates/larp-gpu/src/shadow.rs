@@ -141,6 +141,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Set ONLY by the committed, non-window path in owned_copy.
+    pub(crate) dedicated_uav: bool,
     /// Placed in a heap of the alias pool: counted as one of its holders
     /// while it lives (`crate::poolheap::holder`).
     #[allow(dead_code)]
@@ -2288,6 +2290,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            dedicated_uav: false,
             pool: None,
         }
     }
@@ -2347,6 +2350,7 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let dedicated_uav = !window && pooled.is_none();
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
@@ -2359,6 +2363,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.dedicated_uav = dedicated_uav;
         shadow.pool = crate::poolheap::holder(&shadow.buffer, 1, || format!("buffer {start:#x}+{len:#x}"));
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);

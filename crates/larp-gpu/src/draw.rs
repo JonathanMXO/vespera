@@ -5348,6 +5348,34 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
+            // PreSkinSimNodes writes the common hair/pose workspace. Check
+            // the final list word against its live staged view. No new view,
+            // barrier, buffer, or wait. Skip the lookup after the first hit.
+            if compute && slot == 0 && plan.animation_pending.load(std::sync::atomic::Ordering::Relaxed)
+                && staged_here && reads.has(36)
+                && let Some(placed) = starts.last()
+            {
+                let word = match placed.source {
+                    Source::Table(at) => self.built_ref(compute, at).words.get(36),
+                    Source::Own(start) => words[start..start + placed.len].get(36),
+                };
+                if let Some(&word) = word
+                    && let Some(index) = self.built_ref(compute, at).at.get(36).and_then(|&v| usize::from(v).checked_sub(1))
+                    && let Some(&e) = self.built_ref(compute, at).entries.get(index)
+                    && entry_kind(e) == ResourceType::Uav
+                    && let Some(handle) = first.checked_add(36).and_then(|n| heap.handle(n))
+                    && let Some(record) = crate::descriptor::staged_record(handle)
+                    && let Some(taken) = crate::descriptor::stage::find(&record, &self.live)
+                    && taken.index() == word
+                    && let Some(((copy, at, bytes), _, _)) = taken.answer()
+                    && crate::residency::animation_view(copy.dedicated_uav, copy.span(), at, bytes)
+                    && let Some(device) = crate::host::host_if_initialized()
+                    && plan.animation_pending.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    crate::residency::set_resource(&device.device, &copy.buffer, crate::residency::Priority::Critical);
+                    tracing::info!(copy = copy.id(), bytes, "residency: requested high priority for animation workspace");
+                }
+            }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
             #[cfg(feature = "diagnostics")]
