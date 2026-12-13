@@ -403,6 +403,7 @@ pub(crate) struct Plan {
     /// Immutable first-group word and the classification of a single
     /// indirect record. Never cache the record or its GPU-written counts.
     pub(crate) group: Option<(u32, Option<crate::indirect::Bound>)>,
+    pub(crate) pair_pending: std::sync::atomic::AtomicBool,
     pub(crate) gather_trace: Option<&'static crate::cardzones::irradiance::Trace>,
     /// One attempt per pipeline, after its first matching animation UAV bind.
     pub(crate) animation_pending: std::sync::atomic::AtomicBool,
@@ -538,6 +539,7 @@ impl Plan {
             group: host.user_data.iter()
                 .find(|u| u.root == RootType::Other(larp_shader::emit::USER_GROUP_BASE))
                 .map(|u| (u.index, crate::indirect::bounded(hash))),
+            pair_pending: std::sync::atomic::AtomicBool::new(priority && crate::residency::gather_pair(hash, &t.used)),
             gather_trace: crate::cardzones::irradiance::trace(hash),
             animation_pending: std::sync::atomic::AtomicBool::new(priority && hash == "0e45e59e93b736e4"),
             atlas_pending: std::sync::atomic::AtomicU16::new(
@@ -737,7 +739,7 @@ impl HostPipeline {
                     translated,
                     &shader.hash,
                     shader.stage == "compute"
-                        && matches!(shader.hash.as_str(), "0e45e59e93b736e4" | "a53a7977fe762268" | "d1644714f77a1cc1")
+                        && matches!(shader.hash.as_str(), "0e45e59e93b736e4" | "c519f7a7946e3702" | "a53a7977fe762268" | "d1644714f77a1cc1")
                         && crate::residency::animation_adapter(
                             host.is_discrete_nvidia(), crate::host::on_wine(), host.adapter_memory(),
                         ) && crate::residency::enabled(),

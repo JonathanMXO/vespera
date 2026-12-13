@@ -77,7 +77,7 @@ impl Priority {
     }
 }
 
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
+/// Objects with applied residency priority by tier (`[Critical, Elevated, Low]`) plus failures.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
@@ -138,6 +138,36 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
         set_pageable(device, &pageable, priority);
     }
+}
+
+// GatherCopy alternates the same two full buffers in the trace. These
+// are four-dword buffer descriptors, not the eight-dword atlas views.
+pub(crate) fn gather_pair(hash: &str, used: &[larp_shader::UsedResource]) -> bool {
+    use larp_shader::{ResourceType::{Srv, Uav}, RootType};
+    hash == "c519f7a7946e3702" && [(16, Srv, 382), (56, Uav, 43)].iter().all(|&(off, kind, reg)| {
+        used.iter().any(|u| u.root == RootType::Table && u.slot == 1 && u.kind == kind
+            && u.dwords == 4 && u.stride == 4 && u.table_offset_dwords == off && u.lower_bound == reg)
+    })
+}
+
+const GATHER_BYTES: u64 = 12 << 20;
+
+pub(crate) fn gather_view(committed: bool, span: (u64, u64), at: u64, bytes: u64) -> bool {
+    committed && bytes == GATHER_BYTES && span == (at, bytes)
+}
+
+// At most one pair per process, even across concurrent pipeline variants
+// or resource recreation. Never grow the budget on failure or retain COM refs.
+pub(crate) fn hint_pair(device: &ID3D12Device, a: &ID3D12Resource, b: &ID3D12Resource) -> bool {
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    if a == b || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (Ok(input), Ok(output)) = (a.cast::<ID3D12Pageable>(), b.cast::<ID3D12Pageable>()) else {
+        return false;
+    };
+    !ATTEMPTED.swap(true, Ordering::Relaxed)
+        && set_pages(device, [Some(input), Some(output)], Priority::Critical)
 }
 
 /// Only the two lighting programs' named texture slots in table 1.
@@ -240,19 +270,24 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 }
 
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
+    set_pages(device, [Some(pageable.clone())], priority)
+}
+
+fn set_pages<const N: usize>(
+    device: &ID3D12Device, objects: [Option<ID3D12Pageable>; N], priority: Priority,
+) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
         return false;
     };
-    let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
-    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let priorities = [priority.raw(); N];
+    // SAFETY: one or two live pageables, equal-length priorities, synchronous call.
+    let result = unsafe { device1.SetResidencyPriority(N as u32, objects.as_ptr(), priorities.as_ptr()) };
     match result {
         Ok(()) => {
-            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            COUNTS[priority.bucket()].fetch_add(N as u64, Ordering::Relaxed);
             return true;
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
@@ -308,6 +343,31 @@ mod tests {
         for pool in [Pool::Streamed, Pool::Copies, Pool::Geometry, Pool::Textures, Pool::Upload, Pool::ReadBack] {
             assert_eq!(for_heap_pool(pool), None, "{pool:?}");
         }
+    }
+
+    #[test]
+    fn gather_requires_both_typed_views_and_whole_dedicated_copies() {
+        use larp_shader::{ResourceType::{Srv, Uav}, RootType, UsedResource};
+        use super::{gather_pair, gather_view, GATHER_BYTES as size};
+        let hash = "c519f7a7946e3702";
+        let a = UsedResource {
+            kind: Srv, root: RootType::Table, table_offset_dwords: 16, lower_bound: 382,
+            stride: 4, dwords: 4, user_data: 0, slot: 1,
+        };
+        let b = UsedResource { kind: Uav, table_offset_dwords: 56, lower_bound: 43, ..a };
+        assert!(gather_pair(hash, &[b, a]));
+        assert!(!gather_pair("b58eb3ca6ee46427", &[a, b]));
+        assert!(!gather_pair(hash, &[a]));
+        for wrong in [UsedResource { slot: 0, ..b }, UsedResource { kind: Srv, ..b },
+            UsedResource { dwords: 8, ..b }, UsedResource { stride: 8, ..b },
+            UsedResource { table_offset_dwords: 57, ..b }, UsedResource { lower_bound: 36, ..b }] {
+            assert!(!gather_pair(hash, &[a, wrong]));
+        }
+        assert!(gather_view(true, (64, size), 64, size));
+        assert!(!gather_view(false, (64, size), 64, size));
+        assert!(!gather_view(true, (64, size), 68, size));
+        assert!(!gather_view(true, (64, size + 4), 64, size));
+        assert!(!gather_view(true, (64, size - 4), 64, size - 4));
     }
 
     #[test]
@@ -440,6 +500,45 @@ mod tests {
         drop(tex);
         super::release_atlas(bytes);
         assert_eq!(super::ATLAS_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn gather_priority_accepts_only_one_distinct_pair_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: super::GATHER_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let make = || {
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: committed UAV buffer, valid out pointer, no initial data.
+            unsafe {
+                device.CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &uav_desc,
+                    D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+            }.unwrap();
+            resource.unwrap()
+        };
+        let (a, b) = (make(), make());
+        let before = counts();
+        assert!(!super::hint_pair(&device, &a, &a));
+        assert!(super::hint_pair(&device, &a, &b));
+        assert!(!super::hint_pair(&device, &b, &a));
+        assert_eq!(counts()[0] - before[0], 2);
+        assert_eq!(counts()[3], before[3]);
     }
 
     #[test]

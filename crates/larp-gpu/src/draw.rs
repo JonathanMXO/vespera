@@ -5426,6 +5426,43 @@ impl State {
                     tracing::info!(entry = k, bytes, outcome, "residency: irradiance atlas");
                 }
             }
+            // Request a priority only after checking the actual final words
+            // of both views. No descriptor is created or rebound here.
+            if compute && slot == 1 && staged_here && plan.pair_pending.load(Ordering::Relaxed)
+                && let Some(placed) = starts.last()
+            {
+                let final_words = match placed.source {
+                    Source::Table(n) => &self.built_ref(compute, n).words[..],
+                    Source::Own(start) => &words[start..start + placed.len],
+                };
+                let built = self.built_ref(compute, at);
+                let resolve = |k: u32, kind: ResourceType| {
+                    let index = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
+                    if !reads.has(k) || entry_kind(*built.entries.get(index)?) != kind {
+                        return None;
+                    }
+                    let handle = heap.handle(first.checked_add(k)?)?;
+                    let record = crate::descriptor::staged_record(handle)?;
+                    let taken = crate::descriptor::stage::find(&record, &self.live)?;
+                    let ((copy, start, bytes), _, _) = taken.answer()?;
+                    if taken.index() != *final_words.get(k as usize)?
+                        || !crate::residency::gather_view(copy.dedicated_uav, copy.span(), start, bytes)
+                    {
+                        return None;
+                    }
+                    Some(copy.clone())
+                };
+                if let Some(input) = resolve(2, ResourceType::Srv)
+                    && let Some(output) = resolve(7, ResourceType::Uav)
+                    && input.buffer != output.buffer
+                    && let Some(device) = crate::host::host_if_initialized()
+                    && plan.pair_pending.swap(false, Ordering::Relaxed)
+                {
+                    let accepted = crate::residency::hint_pair(&device.device, &input.buffer, &output.buffer);
+                    tracing::info!(input = input.id(), output = output.id(), accepted,
+                        "residency: GatherCopy pair (2 x 12 MiB)");
+                }
+            }
             // PreSkinSimNodes writes the common hair/pose workspace. Check
             // the final list word against its live staged view. No new view,
             // barrier, buffer, or wait. Skip the lookup after the first hit.
