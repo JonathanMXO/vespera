@@ -1968,6 +1968,8 @@ struct Stored {
     bytes: u64,
     /// The frame it was kept at ([`in_grace`]).
     kept_frame: u64,
+    /// Last transition out of the kept set was a quick hit.
+    quick_hit: bool,
     /// Where its memory lies while it is kept, with the giving back
     /// (`crate::texheap::release_on`): the heap that goes back with it.
     piece: Option<crate::texheap::Piece>,
@@ -2029,6 +2031,7 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    prefer_reuse: bool,
 }
 
 impl Store {
@@ -2055,6 +2058,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            s.quick_hit = crate::frame::current().saturating_sub(s.kept_frame) <= GRACE_FRAMES;
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2085,6 +2089,7 @@ impl Store {
             since: 0,
             bytes: 0,
             kept_frame: 0,
+            quick_hit: false,
             piece: None,
             hashes,
         });
@@ -2136,11 +2141,15 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
+            self.prefer_reuse = false;
             self.limit = kept_limit(None, kept_cap());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = squeezed_limit(kept_limit(Some(f.target()), kept_cap()), f.squeeze());
+        let cap = kept_cap();
+        let squeeze = f.squeeze();
+        self.prefer_reuse = cap.is_none() && squeeze == 0 && crate::texheap::policy().adaptive;
+        self.limit = squeezed_limit(kept_limit(Some(f.target()), cap), squeeze);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2257,9 +2266,17 @@ impl Store {
 
     fn trim_to_limit(&mut self, frame: u64) {
         while (self.limit == 0 || self.kept_bytes > self.limit) && !self.graced(frame) {
-            if self.drop_oldest(frame).is_none() {
-                break;
+            let Some((&since, &name)) = self.kept.first_key_value() else { break };
+            let mut victim = (since, name);
+            if self.prefer_reuse && let Some(s) = self.by_name.get(&name) && s.quick_hit {
+                let candidates = self.kept.iter().skip(1).map(|(&at, &n)| {
+                    self.by_name.get(&n).map(|t| ((at, n), t.kept_frame, t.bytes, t.quick_hit))
+                });
+                if let Some(cold) = cold_peer(frame, s.kept_frame, s.bytes, candidates) {
+                    victim = cold;
+                }
             }
+            if self.drop_kept(victim.0, victim.1, frame, true).is_none() { break; }
         }
     }
 
@@ -2302,6 +2319,35 @@ impl Store {
 /// and asked for them back every few frames, and with nothing kept each came
 /// back as a new texture (`COPIES_A_FRAME`).
 const GRACE_FRAMES: u64 = 8;
+
+// Ordinary ceiling only. Trade an expired quick hit for an equally large,
+// expired cold neighbor. Never pin beyond one extra grace interval or
+// change which heaps are explicitly reclaimed under pressure.
+fn cold_peer<T>(
+    frame: u64, oldest: u64, bytes: u64,
+    peers: impl Iterator<Item = Option<(T, u64, u64, bool)>>,
+) -> Option<T> {
+    let age = frame.saturating_sub(oldest);
+    if age <= GRACE_FRAMES || age > 2 * GRACE_FRAMES { return None; }
+    for candidate in peers.take(7) {
+        let (key, at, size, quick) = candidate?;
+        if frame.saturating_sub(at) <= GRACE_FRAMES { break; }
+        if !quick && size == bytes { return Some(key); }
+    }
+    None
+}
+
+#[test]
+fn ceiling_reuse_never_changes_bytes_or_takes_a_graced_peer() {
+    let pick = |frame, count| cold_peer(frame, 10, 1024, (0..count).map(|index| {
+        Some((index, 11, if index == 0 { 512 } else { 1024 }, index == 1))
+    }));
+    assert_eq!(pick(19, 3), None);
+    assert_eq!(pick(20, 2), None);
+    assert_eq!(pick(20, 3), Some(2));
+    assert_eq!(pick(27, 3), None);
+    assert_eq!(cold_peer(20, 10, 1024, (0..8).map(|i| Some((i, 11, 1024, i < 7)))), None);
+}
 
 /// The most bytes the grace keeps: past them the ceiling holds as before.
 const GRACE_BYTES: u64 = 32 << 20;
