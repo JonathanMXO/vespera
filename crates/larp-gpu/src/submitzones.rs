@@ -1,5 +1,5 @@
 //! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
+//! `larp_tracy::ON`): the title's queue calls and
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -124,35 +124,79 @@ fn of(place: Place) -> Zone {
     })
 }
 
+// Under CARD_TIMES, report long CPU spans independently of Tracy. Split
+// an outer span around a nested submit so it cannot be charged twice.
+#[derive(Clone, Copy)]
+struct Span {
+    place: Place,
+    start: u64,
+}
+
+thread_local! {
+    static ACTIVE: std::cell::Cell<Option<Span>> = const { std::cell::Cell::new(None) };
+}
+
+impl Span {
+    fn slow(self, end: u64) -> Option<u64> {
+        let us = end.saturating_sub(self.start);
+        (us >= 16_000 && !matches!(self.place, Place::FrameWait)).then_some(us)
+    }
+}
+
+fn switch(next: Option<Place>) -> Option<Place> {
+    let now = crate::host::now_us();
+    let last = ACTIVE.with(|active| active.replace(next.map(|place| Span { place, start: now })))?;
+    if let Some(us) = last.slow(now) {
+        tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
+            stage = ?last.place, us, "long CPU span on submit path");
+    }
+    Some(last.place)
+}
+
+#[test]
+fn long_submit_spans_exclude_frame_pacing_and_short_calls() {
+    let s = Span { place: Place::TextureSend, start: 2_000 };
+    assert_eq!(s.slow(1_000), None);
+    assert_eq!(s.slow(17_999), None);
+    assert_eq!(s.slow(18_000), Some(16_000));
+    assert_eq!(Span { place: Place::FrameWait, ..s }.slow(500_000), None);
+}
+
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
+    resume: Option<Place>,
     zone: Option<Zone>,
     outer: Option<Zone>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let resume = if crate::cardzones::times() { switch(Some(place)) } else { None };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { resume, zone: None, outer: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { resume, zone: Some(zone), outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let resume = if crate::cardzones::times() { switch(Some(Place::Lock)) } else { None };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { resume, zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { resume, zone: Some(zone), outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if crate::cardzones::times() {
+            switch(self.resume);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +211,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::cardzones::times() {
+        switch(Some(place));
+    }
     if !larp_tracy::ON {
         return;
     }
