@@ -180,6 +180,7 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    history: crate::dlss::History,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -324,7 +325,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime {
+        library, context: Mutex::new(context), history: crate::dlss::History::default(),
+    })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -395,7 +398,7 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, dispatch: u64) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -422,14 +425,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
+        let host: [_; 7] = std::array::from_fn(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        });
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut reset = title.reset != 0;
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
@@ -451,9 +453,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            // Include skipped lists and missing inputs in the ordinal.
+            // Reproject only after a successful consecutive FSR dispatch.
+            if runtime.library == ffx::Library::Amd {
+                reset = runtime.history.needs_reset(dispatch, reset);
+                d.reset = u8::from(reset);
+            }
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let status = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            if runtime.library == ffx::Library::Amd {
+                runtime.history.record(dispatch, status == ffx::OK);
+            }
+            drop(context);
+            if status == ffx::OK && crate::cardzones::times() {
+                crate::dlss::note_evaluation(crate::dlss::Evaluation {
+                    backend: runtime.library.name(), token: crate::frame::current(), dispatch,
+                    reset, requested: title.reset != 0, render: d.render, jitter: d.jitter,
+                    motion: d.vectors_scale, exposure: d.pre_exposure, texture: host[3].is_some(),
+                });
+            }
+            result = Some(status);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -492,7 +512,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -528,6 +548,21 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn fsr_history_recovers_once_after_missing_inputs_or_failed_evaluation() {
+        let h = crate::dlss::History::default();
+        assert!(h.needs_reset(1, false));
+        h.record(1, true);
+        assert!(!h.needs_reset(2, false));
+        // Nothing recorded for dispatch 2.
+        assert!(h.needs_reset(3, false));
+        h.record(3, false);
+        assert!(h.needs_reset(4, false));
+        h.record(4, true);
+        assert!(!h.needs_reset(5, false));
+        assert!(h.needs_reset(5, true));
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

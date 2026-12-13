@@ -1076,14 +1076,14 @@ struct Feature {
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
 #[derive(Default)]
-struct History {
+pub(crate) struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
 }
 
 impl History {
-    /// Called under the NGX lock, together with the evaluation.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+    /// Called under the backend lock, together with the evaluation.
+    pub(crate) fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
     }
 
@@ -1095,7 +1095,11 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
-        self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        self.record(dispatch, succeeded(result));
+    }
+
+    pub(crate) fn record(&self, dispatch: u64, success: bool) {
+        self.next_dispatch.store(if success { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
 }
 
@@ -1149,16 +1153,17 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 // evaluations at screenshot time. CPU frame tokens are not present IDs.
 // No GPU readback, resource references or waits on the submission path.
 #[derive(Clone, Copy, Default, Debug)]
-struct Evaluation {
-    token: u64,
-    dispatch: u64,
-    reset: bool,
-    requested: bool,
-    render: [u32; 2],
-    jitter: [f32; 2],
-    motion: [f32; 2],
-    exposure: f32,
-    texture: bool,
+pub(crate) struct Evaluation {
+    pub(crate) backend: &'static str,
+    pub(crate) token: u64,
+    pub(crate) dispatch: u64,
+    pub(crate) reset: bool,
+    pub(crate) requested: bool,
+    pub(crate) render: [u32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) motion: [f32; 2],
+    pub(crate) exposure: f32,
+    pub(crate) texture: bool,
 }
 
 static RECENT: Mutex<[Option<Evaluation>; 4]> = Mutex::new([None; 4]);
@@ -1168,12 +1173,18 @@ fn remember(recent: &mut [Option<Evaluation>; 4], eval: Evaluation) {
     recent[3] = Some(eval);
 }
 
+pub(crate) fn note_evaluation(eval: Evaluation) {
+    if let Ok(mut recent) = RECENT.try_lock() {
+        remember(&mut recent, eval);
+    }
+}
+
 pub(crate) fn screenshot_history(frame: u64) {
     let Ok(snapshot) = RECENT.try_lock().map(|s| *s) else { return };
     for e in snapshot.into_iter().flatten() {
-        tracing::info!(frame, token = e.token, dispatch = e.dispatch, reset = e.reset, requested = e.requested,
+        tracing::info!(frame, backend = e.backend, token = e.token, dispatch = e.dispatch, reset = e.reset, requested = e.requested,
             render = ?e.render, jitter = ?e.jitter, motion = ?e.motion, pre_exposure = e.exposure,
-            exposure_texture = e.texture, "screenshot: recent DLSS evaluation");
+            exposure_texture = e.texture, "screenshot: recent upscaler evaluation");
     }
 }
 
@@ -1674,11 +1685,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, dispatch);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1795,8 +1806,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
-            if crate::cardzones::times() && let Ok(mut recent) = RECENT.try_lock() {
-                remember(&mut recent, Evaluation {
+            if crate::cardzones::times() {
+                note_evaluation(Evaluation {
+                    backend: "DLSS",
                     token: crate::frame::current(), dispatch, reset, requested, render, jitter,
                     motion: scale, exposure: pre_exposure, texture: exposure.is_some(),
                 });
