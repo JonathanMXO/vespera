@@ -1931,8 +1931,8 @@ pub(super) fn strand_dynamics(hash: u64) -> bool {
     strand_or_pose(hash) && !matches!(hash, 0x0e45_e59e_93b7_36e4 | 0xb2b7_82b5_d732_607d)
 }
 
-// Measured foliage, deferred surfaces, vehicles, transforms and final
-// composition. This list only skips empty edges, not view/address folds.
+// Measured draw variants. This list alone only skips empty edges.
+// Address folds require a separate opt-in below.
 pub(super) fn city_draw(hash: u64) -> bool {
     matches!(hash,
         0x64ea_0f34_28db_6a24 | 0x6539_386a_badf_88c7 | 0xd3bf_7d8d_c468_a3d7 |
@@ -1962,13 +1962,18 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         0x5a51_983c_7d66_607b | 0x6d7f_e774_5ab9_c6d8 |
         // Particle sort, classified scattering, matrix multiply, shadow culling.
         0xf1ef_f11f_3156_6a6e | 0xbc6c_a78d_5425_c179 |
-        0xf842_5d3c_03df_62a0 | 0x87bf_9e3f_2bf2_f052
+        0xf842_5d3c_03df_62a0 | 0x87bf_9e3f_2bf2_f052 |
+        // Vehicle and pedestrian surfaces, transforms and composition.
+        0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
+        0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
+        0xdbbc_6ccc_5696_3935
     )
 }
 
 // Only round-to-nearest uses the shorter integer path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
-    matches!(hash, 0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0)
+    matches!(hash, 0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 |
+        0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935)
 }
 
 #[test]

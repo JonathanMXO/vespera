@@ -944,7 +944,8 @@ mod gpu {
         }
         let original = strand_half(0, true);
         let expected = run(&host, &original, &cases, None).expect("reference");
-        for hash in [0x0a5d_4f90_47b3_dce4, 0xf842_5d3c_03df_62a0] {
+        for hash in [0x0a5d_4f90_47b3_dce4, 0xf842_5d3c_03df_62a0,
+                     0x4ee6_e34d_8e00_8c63, 0x674e_860f_9713_b8ce, 0xdbbc_6ccc_5696_3935] {
             let folded = strand_half(hash, true);
             assert_eq!(strand_half(hash, false).dxil, strand_half(0, false).dxil);
             let got = run(&host, &folded, &cases, None).expect("scene");
