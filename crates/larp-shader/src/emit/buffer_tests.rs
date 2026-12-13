@@ -883,6 +883,7 @@ mod gpu {
     fn strand_rounding_is_scoped_to_wave32_animation() {
         let key = 0x269b_802f_878c_24e1;
         assert_eq!(strand_half(0, false).dxil, strand_half(key, false).dxil);
+        assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil, strand_half(0x0e45_e59e_93b7_36e4, true).dxil);
         let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
         assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil != strand_half(key, true).dxil, fold);
     }

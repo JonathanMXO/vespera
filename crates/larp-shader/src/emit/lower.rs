@@ -5210,7 +5210,12 @@ impl<'a> Lower<'a> {
         let a = self.s.m.bin(c, Bin::And, x, m);
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let r = if !rtz && self.max_shift && strand_or_pose(super::by_hash::current_hash()) {
+        // Keep PreSkin on its existing conversion. The compact form
+        // helped Style, but not the short PreSkin dispatches.
+        let hash = super::by_hash::current_hash();
+        let r = if !rtz && self.max_shift && strand_or_pose(hash)
+            && !matches!(hash, 0x0e45_e59e_93b7_36e4 | 0xb2b7_82b5_d732_607d)
+        {
             self.strand_rne(a, rebased, k13)
         } else {
             self.half_magnitude(a, rebased, k13, k31, rtz)
