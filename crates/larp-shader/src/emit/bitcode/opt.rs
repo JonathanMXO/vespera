@@ -478,7 +478,9 @@ impl Module {
             return;
         }
         let hash = super::super::by_hash::current_hash();
-        if super::super::lower::city_probe(hash) || super::super::lower::city_draw(hash) {
+        if super::super::lower::city_probe(hash) || super::super::lower::city_draw(hash)
+            || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427)
+        {
             self.bypass_empty_arms();
         }
         let changed = match hash {
@@ -920,10 +922,24 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    // A four-byte offset preserves alignment even on i32 wrap. Never
+    // infer alignment from the descriptor or from the requested load.
+    fn dword_aligned(&self, v: V) -> bool {
+        let base = if let V::Inst(i) = v
+            && let Op::Bin(Bin::Add, x, k) = self.insts[i as usize].op
+            && matches!(self.int_k(k), Some((32, n)) if n & 3 == 0)
+        {
+            x
+        } else {
+            v
+        };
+        self.possible_bits(base, 2, false) & 3 == 0
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool, sky: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
@@ -1006,6 +1022,7 @@ impl Module {
                     (Bin::Mul, Some(1), _) => Some(b),
                     (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
+                    (Bin::And, _, Some(0xffff_fffc)) if sky && bits == 32 && self.dword_aligned(a) => Some(a),
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::And, _, Some(m))
@@ -1355,6 +1372,7 @@ impl Module {
             && super::super::lower::host_uses_wave32();
         let hash = super::super::by_hash::current_hash();
         let packed = narrow && super::super::lower::compact_character_or_probe(hash);
+        let sky = hash == 0xcf7a_9d32_8289_d2a8 && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
         let probe = narrow && super::super::lower::city_probe(hash);
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
@@ -1456,7 +1474,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe, sky)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1827,6 +1845,29 @@ fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn sky_alignment_needs_proven_low_bits_and_matching_mask() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let x = m.undef(ty);
+        for shift in [1, 2, 4, 32] {
+            let k = m.i32(shift);
+            let base = m.bin(b, Bin::Shl, x, k);
+            for offset in [1, 4, 8, 0xffff_fffc] {
+                let off = m.i32(offset);
+                let addr = m.bin(b, Bin::Add, base, off);
+                for mask in [0xffff_fffc, 0xffff_fff8] {
+                    let k = m.i32(mask);
+                    let V::Inst(i) = m.bin(b, Bin::And, addr, k) else { unreachable!() };
+                    let ok = matches!(shift, 2 | 4) && offset % 4 == 0 && mask == 0xffff_fffc;
+                    assert_eq!(m.simplify(i, &mut false, false, false, false, false), None);
+                    assert_eq!(m.simplify(i, &mut false, false, false, false, true), ok.then_some(addr));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn city_probe_tests_keep_both_zero_signs_and_require_an_exact_tag_shift() {
         let mut m = Module::default();
         let b = m.new_block();
@@ -1841,9 +1882,9 @@ mod tests {
                     let pair = m.bin(b, Bin::Or, a, c);
                     let mag = m.bin(b, Bin::And, pair, mask);
                     let V::Inst(i) = m.cmp(b, p, mag, zero) else { unreachable!() };
-                    assert_eq!(m.simplify(i, &mut false, true, true, false), None);
+                    assert_eq!(m.simplify(i, &mut false, true, true, false, false), None);
                     let expected = (n & 0x7fff_ffff != 0).then(|| m.bool(p == pred::NE));
-                    assert_eq!(m.simplify(i, &mut false, true, true, true), expected);
+                    assert_eq!(m.simplify(i, &mut false, true, true, true, false), expected);
                 }
             }
             for shift in [30, 31] {
@@ -1851,7 +1892,7 @@ mod tests {
                 let tag = m.bin(b, Bin::LShr, x, k);
                 let V::Inst(i) = m.cmp(b, p, tag, zero) else { unreachable!() };
                 let mut changed = false;
-                assert_eq!(m.simplify(i, &mut changed, true, true, true), None);
+                assert_eq!(m.simplify(i, &mut changed, true, true, true, false), None);
                 assert_eq!(changed, shift == 31);
                 if changed {
                     let sign = if p == pred::NE { pred::SLT } else { pred::SGE };
