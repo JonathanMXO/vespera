@@ -1411,7 +1411,7 @@ mod tests {
         let began = Instant::now();
         let (mut stored, _) = ListedShaders::new(&shader_bytes);
         let mut states = GraphicsStates::default();
-        let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
+        let mut shared: HashMap<[u8; 32], Arc<super::super::make::Pending>> = HashMap::new();
         let mut digest = blake3::Hasher::new();
         let mut queued = 0usize;
         visit_listed(&list_bytes, |listed| {
@@ -1427,8 +1427,8 @@ mod tests {
             } else {
                 super::super::make::Pending::new(shaders, listed.graphics())
             };
-            let key = p.key().to_owned();
-            digest.update(key.as_bytes());
+            let key = super::super::make::index_key(p.key());
+            digest.update(&key);
             shared.entry(key).or_insert_with(|| Arc::new(p));
             queued += 1;
         });

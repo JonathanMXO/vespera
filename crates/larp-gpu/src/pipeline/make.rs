@@ -1339,12 +1339,19 @@ fn quad_key(key: &str) -> String {
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<[u8; 32], Arc<Pending>>>> = Mutex::new(None);
+
+// Both key_of_described and quad_key produce exactly 32 ASCII hex
+// bytes. Keep them inline in this index. Disk keys and scopes are unchanged.
+pub(super) fn index_key(key: &str) -> [u8; 32] {
+    key.as_bytes().try_into().expect("32-byte pipeline key")
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let key = index_key(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2854,6 +2861,15 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn in_memory_index_keeps_every_byte_of_base_and_quad_keys() {
+        let a = pending("pixel", "a");
+        let b = Pending::quad_of(&a);
+        assert_eq!(index_key(a.key()).as_slice(), a.key().as_bytes());
+        assert_eq!(index_key(b.key()).as_slice(), b.key().as_bytes());
+        assert_ne!(index_key(a.key()), index_key(b.key()));
     }
 
     #[test]
