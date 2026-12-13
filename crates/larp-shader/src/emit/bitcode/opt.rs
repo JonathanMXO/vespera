@@ -1371,8 +1371,9 @@ impl Module {
             && super::super::lower::compact_view_shift(super::super::by_hash::current_hash())
             && super::super::lower::host_uses_wave32();
         let hash = super::super::by_hash::current_hash();
-        let packed = narrow && super::super::lower::compact_character_or_probe(hash);
-        let aligned_loads = matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+        let surface = narrow && super::super::lower::surface_offsets(hash);
+        let packed = surface || (narrow && super::super::lower::compact_character_or_probe(hash));
+        let aligned_loads = surface || matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
             && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
         let probe = narrow && super::super::lower::city_probe(hash);
         let mut known_undo: Vec<(u64, u32)> = Vec::new();

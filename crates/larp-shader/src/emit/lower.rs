@@ -1947,8 +1947,27 @@ fn urban_edges_do_not_enable_other_shader_rules() {
     assert!(!city_draw(0xae83_305f_523f_4b1b));
 }
 
+// Deferred foliage, terrain and decals, water transmission and temporal
+// caustics. Only the integer address and packed-field rules apply.
+pub(super) fn surface_offsets(hash: u64) -> bool {
+    matches!(hash,
+        0x64ea_0f34_28db_6a24 | 0x6539_386a_badf_88c7 | 0xd3bf_7d8d_c468_a3d7 |
+        0x7e39_ed4b_9938_3eeb | 0x5392_b014_66c6_d1cf |
+        0x6f22_5b64_1c5b_0708 | 0x34fb_51b8_a031_2e82
+    )
+}
+
+#[test]
+fn surface_address_rules_do_not_enable_pose_or_probe_transforms() {
+    for hash in [0x64ea_0f34_28db_6a24, 0x7e39_ed4b_9938_3eeb, 0x6f22_5b64_1c5b_0708] {
+        assert!(shared_table_base(hash) && compact_view_shift(hash));
+        assert!(!compact_character_or_probe(hash) && !city_probe(hash));
+    }
+    assert!(!surface_offsets(0));
+}
+
 fn shared_table_base(hash: u64) -> bool {
-    matches!(hash, 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268)
+    surface_offsets(hash) || matches!(hash, 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268)
 }
 
 #[test]
@@ -1980,7 +1999,7 @@ pub(super) fn compact_character_or_probe(hash: u64) -> bool {
 }
 
 pub(super) fn compact_view_shift(hash: u64) -> bool {
-    compact_character_or_probe(hash) || matches!(hash,
+    surface_offsets(hash) || compact_character_or_probe(hash) || matches!(hash,
         0x093c_6454_6c55_554e | 0x0a2e_a81c_a59d_6510 | 0x2dc3_64df_5d32_78b8 |
         0x3989_71d1_222d_8f95 | 0x5bd9_5fde_c765_c0d6 | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x7c64_9c42_2f62_08e4 | 0x818a_9a0e_c6a5_3abb |
