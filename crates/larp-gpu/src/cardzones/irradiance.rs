@@ -1,5 +1,5 @@
-//! Time individual indirect irradiance passes and count work actually run.
-//! A query encloses only ExecuteIndirect. Never read or copy its arguments.
+//! Time individual Gather and indirect irradiance passes and count work actually run.
+//! A query encloses one Dispatch or ExecuteIndirect. Never read or copy its arguments.
 use super::{HostList, Stamps, times};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::{
@@ -9,20 +9,28 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12QueryHeap,
 };
 
-// RadianceCopy [8,8,1] and Shade [64,1,1]. Independent of wave size.
-const PROGRAMS: [&str; 2] = ["d1644714f77a1cc1", "a53a7977fe762268"];
-const THREADS: u64 = 64;
-const SLOTS: u32 = 4;
+// Dimensions checked against both emitted waves and the installed ray replacement.
+// The sky pass is direct and is an independent check on CSInvocations.
+const INDIRECT: [(&str, u64); 4] = [
+    ("d1644714f77a1cc1", 64), // RadianceCopy, 8 x 8
+    ("a53a7977fe762268", 64), // Shade
+    ("c519f7a7946e3702", 64), // GatherCopy
+    ("b58eb3ca6ee46427", 32), // GatherVBuffer_WithFar
+];
+pub(crate) const SKY: &str = "cf7a9d328289d2a8"; // 8 x 8
+pub(super) const COUNT: usize = INDIRECT.len() + 1;
+const SLOTS: u32 = 8;
 pub(super) const EXTRA_TIMES: u32 = SLOTS * 2;
 const TIME_BYTES: u64 = EXTRA_TIMES as u64 * 8;
 pub(super) const EXTRA_BYTES: u64 = TIME_BYTES + SLOTS as u64 * size_of::<Data>() as u64;
 const _: () = assert!(size_of::<Data>() % 8 == 0);
 // Odd interval samples both positions of Shade's pair.
-static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SEEN: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
     program: usize,
+    direct: Option<u64>,
     buffer: u64,
     offset: u64,
     counted: bool,
@@ -60,12 +68,23 @@ fn heap(list: &ID3D12GraphicsCommandList) -> Option<ID3D12QueryHeap> {
 pub(crate) fn execute(
     list: &HostList, hash: &str, buffer: u64, offset: u64, counted: bool, issue: impl FnOnce(),
 ) {
-    if times() && let Some(program) = PROGRAMS.iter().position(|&h| h == hash)
-        && SEEN[program].fetch_add(1, Ordering::Relaxed).is_multiple_of(17)
+    if let Some(program) = INDIRECT.iter().position(|&(h, _)| h == hash) {
+        sample(list, Sample { program, buffer, offset, counted, direct: None }, issue);
+    } else {
+        issue();
+    }
+}
+
+pub(crate) fn sky(list: &HostList, groups: u64, issue: impl FnOnce()) {
+    sample(list, Sample { program: INDIRECT.len(), direct: Some(groups), ..Sample::default() }, issue);
+}
+
+fn sample(list: &HostList, s: Sample, issue: impl FnOnce()) {
+    if times() && SEEN[s.program].fetch_add(1, Ordering::Relaxed).is_multiple_of(17)
     {
         let mut marks = list.zones.marks();
         if marks.on && !marks.marks.is_empty() && let Some(stamps) = marks.stamps.as_mut() {
-            record(&list.list, stamps, Sample { program, buffer, offset, counted }, issue);
+            record(&list.list, stamps, s, issue);
             return;
         }
     }
@@ -128,13 +147,16 @@ pub(super) struct Stats {
 
 impl Stats {
     fn add(&mut self, s: Sample, calls: u64, start: u64, end: u64) {
-        if !calls.is_multiple_of(THREADS) || end < start || calls / THREADS > 65535_u64.pow(3) {
+        let threads = INDIRECT.get(s.program).map_or(64, |&(_, n)| n);
+        let groups = calls / threads;
+        if !calls.is_multiple_of(threads) || end < start || groups > 65535_u64.pow(3)
+            || s.direct.is_some_and(|expected| expected != groups)
+        {
             self.invalid += 1;
             return;
         }
         self.counted += u64::from(s.counted);
         let ticks = end - start;
-        let groups = calls / THREADS;
         if groups == 0 {
             self.zero += 1;
             self.zero_ticks += ticks;
@@ -150,7 +172,7 @@ impl Stats {
 }
 
 /// Called with the list's fence complete, under the normal sums lock.
-pub(super) fn collect(stamps: &Stamps, totals: &mut [Stats; 2]) {
+pub(super) fn collect(stamps: &Stamps, totals: &mut [Stats; COUNT]) {
     for (k, &s) in stamps.irradiance.samples.iter().enumerate() {
         // SAFETY: the list completed both resolves into its mapped tail.
         // Each statistic starts at an 8-byte boundary. Read CSInvocations only.
@@ -163,14 +185,15 @@ pub(super) fn collect(stamps: &Stamps, totals: &mut [Stats; 2]) {
     }
 }
 
-pub(super) fn report(queue: usize, totals: &[Stats; 2], ms: impl Fn(u64) -> f64) {
-    for (hash, s) in PROGRAMS.into_iter().zip(totals) {
+pub(super) fn report(queue: usize, totals: &[Stats; COUNT], ms: impl Fn(u64) -> f64) {
+    for (i, s) in totals.iter().enumerate() {
+        let (hash, mode) = INDIRECT.get(i).map_or((SKY, "direct"), |&(hash, _)| (hash, "indirect"));
         if s.active + s.zero + s.invalid == 0 {
             continue;
         }
         let (ticks, groups, a) = s.slowest.unwrap_or_default();
         tracing::info!(
-            "irradiance indirect sample queue={queue} compute {hash} active={} zero={} counted={} invalid={} \
+            "irradiance {mode} sample queue={queue} compute {hash} active={} zero={} counted={} invalid={} \
              groups={} active_ms={:.5} zero_ms={:.5} slowest_groups={groups} slowest_ms={:.5} args={}+{}",
             s.active, s.zero, s.counted, s.invalid, s.groups, ms(s.ticks), ms(s.zero_ticks), ms(ticks), a.buffer, a.offset
         );
@@ -183,6 +206,21 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::core::s;
+
+    #[test]
+    fn gather_groups_use_shader_dimensions_and_sky_detects_bad_counts() {
+        for (program, threads) in [(2, 64), (3, 32), (4, 64)] {
+            let mut stats = Stats::default();
+            let sample = Sample { program, direct: (program == 4).then_some(384), ..Sample::default() };
+            stats.add(sample, threads * 384, 4, 91);
+            stats.add(sample, threads * 384 - 1, 4, 91);
+            assert_eq!((stats.active, stats.groups, stats.invalid), (1, 384, 1));
+            if program == 4 {
+                stats.add(sample, threads * 383, 0, 1);
+                assert_eq!((stats.groups, stats.invalid), (384, 2));
+            }
+        }
+    }
 
     #[test]
     fn empty_and_invalid_queries_do_not_distort_active_cost() {
@@ -273,16 +311,24 @@ mod tests {
             {
                 let mut marks = zones.marks();
                 let stamps = marks.stamps.as_mut().unwrap();
-                for (k, (offset, count)) in [(0, None), (12, None), (0, Some(24)), (0, Some(28)), (0, None)].into_iter().enumerate() {
-                    let sample = Sample { program: k % 2, offset, counted: count.is_some(), buffer: 5 };
+                for (k, (offset, count)) in [(0, None), (12, None), (0, Some(24)), (0, Some(28))].into_iter().enumerate() {
+                    let sample = Sample { program: k % 2, offset, counted: count.is_some(), buffer: 5, direct: None };
                     record(&list, stamps, sample, || {
                         issued += 1;
                         // SAFETY: each record and optional counter fits the live upload buffer.
                         unsafe { list.ExecuteIndirect(&signature, 1, &args, offset, count.map(|_| &args), count.unwrap_or(0)) };
                     });
                 }
+                for _ in 0..5 {
+                    let sample = Sample { program: 4, direct: Some(384), ..Sample::default() };
+                    record(&list, stamps, sample, || {
+                        issued += 1;
+                        // SAFETY: same live root and 8x8 test pipeline as above.
+                        unsafe { list.Dispatch(384, 1, 1) };
+                    });
+                }
                 assert_eq!(stamps.irradiance.samples.len(), SLOTS as usize);
-                assert_eq!(issued, 5);
+                assert_eq!(issued, 9);
             }
             super::super::close_on(&list, &zones);
             // SAFETY: owned list and fence, no reads until the fence completes.
@@ -295,9 +341,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let marks = zones.marks();
-            let mut stats = [Stats::default(), Stats::default()];
+            let mut stats = std::array::from_fn(|_| Stats::default());
             collect(marks.stamps.as_ref().unwrap(), &mut stats);
-            for s in &stats {
+            assert_eq!((stats[4].groups, stats[4].invalid), (4 * 384, 0));
+            for s in &stats[..2] {
                 assert_eq!((s.active, s.zero, s.counted, s.groups, s.invalid), (1, 1, 1, 30, 0));
             }
         }

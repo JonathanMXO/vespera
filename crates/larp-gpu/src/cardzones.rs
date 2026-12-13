@@ -857,7 +857,7 @@ struct Sum {
 #[derive(Default)]
 struct Totals {
     by_name: std::collections::HashMap<String, Sum>,
-    irradiance: [irradiance::Stats; 2],
+    irradiance: [irradiance::Stats; irradiance::COUNT],
 }
 static SUMS: [Mutex<Option<Totals>>; 2] = [const { Mutex::new(None) }; 2];
 
