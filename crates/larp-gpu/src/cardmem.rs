@@ -191,29 +191,47 @@ const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
+#[derive(Default)]
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Copy admissions since this reading. Check and charge under the same
+    /// lock as refresh so two producers cannot both spend the last bytes.
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    fn place(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        let limit = f.budget / 10 * 8;
+        if bytes > limit.saturating_sub(f.used).saturating_sub(self.placed) {
+            return false;
+        }
+        self.placed += bytes;
+        true
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+/// Only read or charge the snapshot in `request`. Never call the allocator
+/// from the callback while the lock is held.
+fn look<T>(request: impl FnOnce(&mut Look) -> T) -> T {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return request(&mut Look::default());
     };
-    let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return request(&mut l);
     }
     let asked = ASKED.load(Relaxed);
     static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -225,20 +243,21 @@ fn look() -> (Option<Figures>, u64) {
         dedicated,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    let (figures, heaps) = (l.figures, l.heaps);
+    let figures = l.figures;
+    let result = request(&mut l);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
     if sorts_heaps(figures, frame, SORTED.load(Relaxed)) {
         SORTED.store(frame.wrapping_add(1), Relaxed);
         crate::texheap::sort_blocks();
     }
-    (figures, heaps)
+    result
 }
 
 /// Every how many frames the streamed textures' heaps are put in order,
@@ -289,7 +308,7 @@ pub(crate) fn spare_blocks_for(figures: Option<Figures>, room: usize, tight: usi
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look(|l| l.figures)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -336,13 +355,16 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// Count newly admitted copies as well as texture heap growth before
+/// choosing ordinary placement over packing. Neither refuses the texture.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look, placed) = look(|l| (l.figures, l.heaps, l.placed)) else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    growth_fits(f, placed, grown, bytes)
+}
+
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    bytes <= f.target().saturating_sub(f.used).saturating_sub(placed).saturating_sub(grown)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -352,12 +374,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    look(|l| l.place(bytes))
 }
 
 /// How the card's memory presses on the copies of title memory held in it
@@ -490,9 +507,6 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
-
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -623,6 +637,34 @@ mod tests {
     }
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn copy_producers_share_one_allowance_until_the_next_reading() {
+        let window = std::sync::Mutex::new(super::Look {
+            figures: figures(5000 * MB, 3960 * MB),
+            ..Default::default()
+        });
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8).map(|_| scope.spawn(|| window.lock().unwrap().place(32 * MB))).collect();
+            assert_eq!(jobs.into_iter().map(|j| j.join().unwrap()).filter(|&ok| ok).count(), 1);
+        });
+        let mut l = window.into_inner().unwrap();
+        assert_eq!(l.placed, 32 * MB);
+        assert!(l.place(8 * MB));
+        assert!(!l.place(1));
+        assert!(!l.place(u64::MAX));
+        assert_eq!(l.placed, 40 * MB);
+        assert!(super::Look::default().place(32 * MB));
+    }
+
+    #[test]
+    fn pack_when_copy_admissions_and_heap_growth_spend_the_remaining_room() {
+        let mut f = figures(5152 * MB, 0).unwrap();
+        f.used = f.target() - 64 * MB;
+        assert!(super::growth_fits(f, 32 * MB, 16 * MB, 16 * MB));
+        assert!(!super::growth_fits(f, 32 * MB + 1, 16 * MB, 16 * MB));
+        assert!(!super::growth_fits(f, 0, u64::MAX, 16 * MB));
+    }
 
     #[test]
     fn the_squeeze_runs_from_the_budget_to_the_wall_under_the_card_s_own_memory() {
