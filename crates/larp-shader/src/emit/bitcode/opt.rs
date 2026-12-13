@@ -474,14 +474,19 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
-        if passes & MODULE != MODULE
-            || super::super::by_hash::current_hash() != 0xda16_56ad_2910_e4c7
-            || !super::super::lower::host_uses_wave32()
-        {
+        if passes & MODULE != MODULE || !super::super::lower::host_uses_wave32() {
             return;
         }
-        let expanded = self.expand_pose_influences();
-        if self.skip_empty_pose_countdown() || expanded {
+        let changed = match super::super::by_hash::current_hash() {
+            0xda16_56ad_2910_e4c7 => {
+                let expanded = self.expand_pose_influences();
+                self.skip_empty_pose_countdown() || expanded
+            }
+            // Only the two UAV-input variants improved consistently on wave32.
+            0x8080_af82_aaac_33df | 0xae83_305f_523f_4b1b => self.fold_strand_limit(),
+            _ => false,
+        };
+        if changed {
             self.prune();
             for _ in 0..3 {
                 if !self.merge(passes) {
@@ -490,6 +495,50 @@ impl Module {
             }
             self.drop_dead();
         }
+    }
+
+    /// A strand starts at node 2 only if the packed node count is >= 3.
+    /// Its last block exits when ++node == count. Proving both bounds
+    /// leaves at most 253 trips, so the independent 4096 cap cannot fire.
+    /// Keep the original node test, writes and all dynamic branches.
+    fn fold_strand_limit(&mut self) -> bool {
+        let tree = self.dominator_tree();
+        for &latch in &tree.order {
+            let Some(Term::CondBr(V::Inst(check), h, stop)) = self.term(latch) else { continue };
+            let Op::Cmp(pred::IULT, tick, cap) = self.insts[check as usize].op else { continue };
+            if self.int_k(cap) != Some((32, 4096)) || h == stop || h == latch
+                || tree.preds[h].len() != 2
+            {
+                continue;
+            }
+            let Some(&pre) = tree.preds[h].iter().find(|&&b| b != latch) else { continue };
+            let &[last] = tree.preds[latch].as_slice() else { continue };
+            let &[entry] = tree.preds[pre].as_slice() else { continue };
+            let Some(Term::CondBr(V::Inst(cond), skip, enter)) = self.term(entry) else { continue };
+            let Op::Cmp(pred::IULT, n, min) = self.insts[cond as usize].op else { continue };
+            if enter != pre || skip == pre || self.int_k(min) != Some((32, 3))
+                || self.possible_bits(n, 1, false) > 255
+                || !matches!(self.term(pre), Some(Term::Br(to)) if to == h)
+                || !self.counts_from_zero(h, pre, latch, tick)
+            {
+                continue;
+            }
+            let Some(Term::CondBr(V::Inst(test), exit, step)) = self.term(last) else { continue };
+            let Op::Cmp(pred::EQ, V::Inst(next), count) = self.insts[test as usize].op else { continue };
+            let Op::Bin(Bin::Add, V::Inst(phi), inc) = self.insts[next as usize].op else { continue };
+            let Op::Phi(edges) = &self.insts[phi as usize].op else { continue };
+            if step != latch || exit == latch || n != count || self.int_k(inc) != Some((32, 1))
+                || !self.blocks[h].phis.contains(&phi) || edges.len() != 2
+                || !edges.contains(&(V::Inst(next), latch))
+                || !edges.iter().any(|&(v, b)| b == pre && self.int_k(v) == Some((32, 2)))
+            {
+                continue;
+            }
+            let more = self.bool(true);
+            self.terminate(latch, Term::CondBr(more, h, stop));
+            return true;
+        }
+        false
     }
 
     /// A post-increment of an i32 header phi starting at zero. Require
@@ -2048,6 +2097,50 @@ mod tests {
         );
         m.terminate(b_exit, Term::Ret);
         m
+    }
+
+    fn strand_nodes(mask: u32, min: u32, step: u32, cap: u32, same_count: bool) -> Module {
+        let mut m = Module::default();
+        let (entry, pre, h, latch) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (exit, stop) = (m.new_block(), m.new_block());
+        let ty = m.int(32);
+        let ptr = m.global("nodes", ty, 3);
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let (bits, mask, min, step, cap) = (m.i32(0xffff), m.i32(mask), m.i32(min), m.i32(step), m.i32(cap));
+        let count = m.bin(entry, Bin::And, bits, mask);
+        let skip = m.cmp(entry, pred::IULT, count, min);
+        m.terminate(entry, Term::CondBr(skip, exit, pre));
+        m.terminate(pre, Term::Br(h));
+        let index = m.phi(h, ty);
+        let guard = m.phi(h, ty);
+        let next = m.bin(h, Bin::Add, index, step);
+        let done = m.cmp(h, pred::EQ, next, if same_count { count } else { bits });
+        m.store(h, ptr, index);
+        m.terminate(h, Term::CondBr(done, exit, latch));
+        let tick = m.bin(latch, Bin::Add, guard, one);
+        let ok = m.cmp(latch, pred::IULT, tick, cap);
+        m.set_phi(index, vec![(two, pre), (next, latch)]);
+        m.set_phi(guard, vec![(zero, pre), (tick, latch)]);
+        m.terminate(latch, Term::CondBr(ok, h, stop));
+        m.terminate(exit, Term::Ret);
+        m.terminate(stop, Term::Ret);
+        m
+    }
+
+    #[test]
+    fn strand_limit_requires_both_bounds_and_unit_steps() {
+        let mut m = strand_nodes(255, 3, 1, 4096, true);
+        assert!(m.fold_strand_limit());
+        assert!(m.prune());
+        m.drop_dead();
+        assert_eq!(m.reached(), vec![true, true, true, true, true, false]);
+        assert!(matches!(m.term(2), Some(Term::CondBr(_, 4, 3))));
+        assert!(m.blocks[2].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Store(..))));
+        assert!(!strand_nodes(65535, 3, 1, 4096, true).fold_strand_limit());
+        assert!(!strand_nodes(255, 2, 1, 4096, true).fold_strand_limit());
+        assert!(!strand_nodes(255, 3, 2, 4096, true).fold_strand_limit());
+        assert!(!strand_nodes(255, 3, 1, 128, true).fold_strand_limit());
+        assert!(!strand_nodes(255, 3, 1, 4096, false).fold_strand_limit());
     }
 
     fn pose_countdown(shift: u32, cap: u32, use_result: bool, write: bool) -> Module {
