@@ -1925,6 +1925,28 @@ pub(super) fn strand_or_pose(hash: u64) -> bool {
     )
 }
 
+// Measured foliage, deferred surfaces, vehicles, transforms and final
+// composition. This list only skips empty edges, not view/address folds.
+pub(super) fn city_draw(hash: u64) -> bool {
+    matches!(hash,
+        0x64ea_0f34_28db_6a24 | 0x6539_386a_badf_88c7 | 0xd3bf_7d8d_c468_a3d7 |
+        0x488b_335d_556e_f168 | 0x3b8e_20bf_bc47_af72 | 0x2af1_5279_e972_b948 |
+        0x7c64_9c42_2f62_08e4 | 0x7bde_fdfd_e461_f6e3 | 0x48e7_4d16_cbfa_45e3 |
+        0x43e2_4028_d4a1_faef | 0xd4f7_cbbb_f181_e452 | 0xdbbc_6ccc_5696_3935 |
+        0x674e_860f_9713_b8ce | 0x7923_14ea_e4f7_da77
+    )
+}
+
+#[test]
+fn urban_edges_do_not_enable_other_shader_rules() {
+    for hash in [0x3b8e_20bf_bc47_af72, 0x488b_335d_556e_f168, 0x7c64_9c42_2f62_08e4] {
+        assert!(city_draw(hash));
+        assert!(!compact_character_or_probe(hash));
+    }
+    assert!(!city_draw(0));
+    assert!(!city_draw(0xae83_305f_523f_4b1b));
+}
+
 pub(super) fn city_probe(hash: u64) -> bool {
     matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268)
 }

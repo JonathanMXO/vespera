@@ -478,7 +478,7 @@ impl Module {
             return;
         }
         let hash = super::super::by_hash::current_hash();
-        if super::super::lower::city_probe(hash) {
+        if super::super::lower::city_probe(hash) || super::super::lower::city_draw(hash) {
             self.bypass_empty_arms();
         }
         let changed = match hash {
