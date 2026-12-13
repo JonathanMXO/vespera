@@ -56,19 +56,21 @@ int wmain(int argc, wchar_t** argv) try {
     UINT64 hz = 0;
     check(queue->GetTimestampFrequency(&hz));
     if (!hz) throw std::runtime_error("No timestamp frequency");
-    D3D12_ROOT_PARAMETER uav{};
-    uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     D3D12_ROOT_SIGNATURE_DESC sig{};
-    sig.NumParameters = 1;
-    sig.pParameters = &uav;
+    sig.NumParameters = 2;
+    sig.pParameters = params;
     ComPtr<ID3DBlob> blob;
     check(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
     ComPtr<ID3D12RootSignature> root;
     check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                       IID_PPV_ARGS(&root)));
-    auto buffer = [&](UINT size, bool gpu) {
+    auto buffer = [&](UINT size, bool gpu, bool upload = false) {
         D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = gpu ? D3D12_HEAP_TYPE_DEFAULT : D3D12_HEAP_TYPE_READBACK;
+        heap.Type = upload ? D3D12_HEAP_TYPE_UPLOAD :
+            (gpu ? D3D12_HEAP_TYPE_DEFAULT : D3D12_HEAP_TYPE_READBACK);
         heap.CreationNodeMask = heap.VisibleNodeMask = 1;
         D3D12_RESOURCE_DESC r{};
         r.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -78,7 +80,8 @@ int wmain(int argc, wchar_t** argv) try {
         r.Flags = gpu ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
         ComPtr<ID3D12Resource> result;
         check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &r,
-            gpu ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST,
+            upload ? D3D12_RESOURCE_STATE_GENERIC_READ :
+                (gpu ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST),
             nullptr, IID_PPV_ARGS(&result)));
         return result;
     };
@@ -102,7 +105,28 @@ int wmain(int argc, wchar_t** argv) try {
     ComPtr<ID3D12GraphicsCommandList> list;
     check(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator)));
     check(device->CreateCommandList(0, q.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    // A fixed 16 MiB input in local memory. Neither setup nor readback
+    // is timed. All root SRV indices in compare.hlsl must be in bounds.
+    constexpr UINT inputBytes = 16u << 20;
+    auto upload = buffer(inputBytes, false, true);
+    auto input = buffer(inputBytes, true);
+    void* ptr = nullptr;
+    D3D12_RANGE noRead{};
+    check(upload->Map(0, &noRead, &ptr));
+    for (UINT n = 0; n < inputBytes / sizeof(UINT); ++n)
+        static_cast<UINT*>(ptr)[n] = (n * 0x9e3779b9u) ^ (n >> 3);
+    upload->Unmap(0, nullptr);
+    D3D12_RESOURCE_BARRIER trInput{};
+    trInput.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    trInput.Transition = {input.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &trInput);
+    list->CopyBufferRegion(input.Get(), 0, upload.Get(), 0, inputBytes);
+    trInput.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    trInput.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    list->ResourceBarrier(1, &trInput);
     list->SetComputeRootSignature(root.Get());
+    list->SetComputeRootShaderResourceView(1, input->GetGPUVirtualAddress());
     for (UINT n = 0; n < samples + warmup; ++n) {
         for (UINT k = 0; k < 2; ++k) {
             const UINT i = (n + k) & 1;

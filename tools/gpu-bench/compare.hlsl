@@ -1,4 +1,5 @@
-// Synthetic arithmetic only. No game resources or root tables.
+// Synthetic data only. The input holds exactly 2^22 dwords.
+ByteAddressBuffer words : register(t0);
 RWStructuredBuffer<uint> result : register(u0);
 
 uint narrow(uint x) {
@@ -37,6 +38,16 @@ uint slot(uint x, uint k) {
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     uint x = tid.x * 0x9e3779b9u;
+#if CASE == 3 || CASE == 4 || CASE == 7
+    // Six static list words. CASE 4 deliberately uses only a few entries
+    // to expose the cost of an eager read on a sparse path.
+    uint base = ((tid.x >> 6) * 128u) << 2;
+#if FAST
+    uint t0 = words.Load(base + 68u), t1 = words.Load(base + 92u);
+    uint t2 = words.Load(base + 104u), t3 = words.Load(base + 268u);
+    uint t4 = words.Load(base + 332u), t5 = words.Load(base + 376u);
+#endif
+#endif
     [loop] for (uint i = 0; i < 48; ++i) {
         x = x * 1664525u + 1013904223u;
 #if CASE == 0
@@ -50,6 +61,34 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #else
         x ^= (min(min(x, 2097151u) << 2, 2147483584u) >> 2) * 4;
 #endif
+#elif CASE == 3 || CASE == 4 || CASE == 7
+#if CASE == 4
+        if ((x & 31u) != 0) continue;
+#elif CASE == 7
+        // Only one in 32 groups needs the table, once.
+        if (((tid.x >> 6) & 31u) != 0 || i != 17) continue;
+#endif
+#if FAST
+        x ^= (x & 32u) ? t0 ^ t2 ^ t4 : t1 ^ t3 ^ t5;
+#else
+        [branch] if (x & 32u)
+            x ^= words.Load(base + 68u) ^ words.Load(base + 104u) ^ words.Load(base + 332u);
+        else
+            x ^= words.Load(base + 92u) ^ words.Load(base + 268u) ^ words.Load(base + 376u);
+#endif
+#elif CASE == 5 || CASE == 6
+    // Aligned particle pairs. Compare contiguous and random patterns.
+#if CASE == 5
+        uint pos = ((tid.x + i * 128u) & 0x1fffffu) << 3;
+#else
+        uint pos = (x & 0x1fffffu) << 3;
+#endif
+#if FAST
+        uint2 ab = words.Load2(pos);
+#else
+        uint2 ab = uint2(words.Load(pos), words.Load(pos + 4));
+#endif
+        x ^= ab.x + (ab.y << 1);
 #else
 #error Unknown case
 #endif
