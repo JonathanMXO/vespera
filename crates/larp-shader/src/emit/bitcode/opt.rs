@@ -479,6 +479,7 @@ impl Module {
         }
         let hash = super::super::by_hash::current_hash();
         if super::super::lower::city_probe(hash) || super::super::lower::city_draw(hash)
+            || super::super::lower::scene_pass(hash)
             || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427 | 0xf1ef_f11f_3156_6a6e)
         {
             self.bypass_empty_arms();
@@ -1379,7 +1380,8 @@ impl Module {
         let packed = surface || (narrow && super::super::lower::compact_character_or_probe(hash));
         let aligned_loads = surface || matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
             && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
-        let zero_tests = narrow && (super::super::lower::city_probe(hash) || super::super::lower::strand_dynamics(hash));
+        let zero_tests = narrow && (super::super::lower::scene_pass(hash)
+            || super::super::lower::city_probe(hash) || super::super::lower::strand_dynamics(hash));
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();

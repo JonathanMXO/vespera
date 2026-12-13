@@ -1953,10 +1953,34 @@ fn urban_edges_do_not_enable_other_shader_rules() {
     assert!(!city_draw(0xae83_305f_523f_4b1b));
 }
 
+// Restrict packed fields, sign tests and empty-edge elimination to
+// the profiled variants. These are not pose or strand loop matchers.
+pub(super) fn scene_pass(hash: u64) -> bool {
+    matches!(hash,
+        // Indirect lighting, integration, verification and binned tracing.
+        0x0a5d_4f90_47b3_dce4 | 0x2dc3_64df_5d32_78b8 |
+        0x5a51_983c_7d66_607b | 0x6d7f_e774_5ab9_c6d8
+    )
+}
+
+// Only round-to-nearest uses the shorter integer path. Never RTZ.
+fn scene_integer_rne(hash: u64) -> bool {
+    matches!(hash, 0x0a5d_4f90_47b3_dce4)
+}
+
+#[test]
+fn scene_rounding_is_narrower_than_the_address_rules() {
+    assert!(scene_integer_rne(0x0a5d_4f90_47b3_dce4));
+    assert!(!scene_integer_rne(0x5a51_983c_7d66_607b));
+    for h in [0, 0x0e45_e59e_93b7_36e4, 0xb2b7_82b5_d732_607d] {
+        assert!(!scene_pass(h) && !scene_integer_rne(h));
+    }
+}
+
 // Deferred foliage, terrain and decals, water transmission and temporal
 // caustics. Only the integer address and packed-field rules apply.
 pub(super) fn surface_offsets(hash: u64) -> bool {
-    matches!(hash,
+    scene_pass(hash) || matches!(hash,
         0x64ea_0f34_28db_6a24 | 0x6539_386a_badf_88c7 | 0xd3bf_7d8d_c468_a3d7 |
         0x7e39_ed4b_9938_3eeb | 0x5392_b014_66c6_d1cf |
         0x6f22_5b64_1c5b_0708 | 0x34fb_51b8_a031_2e82
@@ -1986,7 +2010,7 @@ fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
     }
     assert!(!shared_table_base(0x12ea_e112_b559_091c));
     assert!(!shared_table_base(0));
-    for k in [0u32, 32, 544, 3008, 0x8000_0000, 0xffff_ffe0] {
+    for k in [0u32, 32, 544, 736, 3008, 0x8000_0000, 0xffff_ffe0] {
         for i in 0..=65535u32 {
             for x in [i, i.wrapping_mul(0x9e37_79b9), u32::MAX - i, i.wrapping_sub(k)] {
                 assert_eq!(((x >> 3) + (k >> 3)) & 0x1fff_fffc, (x.wrapping_add(k) >> 5) << 2);
@@ -5289,14 +5313,14 @@ impl<'a> Lower<'a> {
         // Keep PreSkin on its existing conversion. The compact form
         // helped Style, but not the short PreSkin dispatches.
         let hash = super::by_hash::current_hash();
-        let r = if !rtz && self.max_shift && strand_dynamics(hash)
+        let r = if !rtz && self.max_shift && (strand_dynamics(hash) || scene_integer_rne(hash))
         {
             if matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
                 | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec)
             {
                 self.interpolated_rne(a, rebased, k13)
             } else {
-                self.strand_rne(a, rebased, k13)
+                self.integer_rne(a, rebased, k13)
             }
         } else {
             self.half_magnitude(a, rebased, k13, k31, rtz)
@@ -5341,7 +5365,7 @@ impl<'a> Lower<'a> {
     /// are unsigned bits. Normal values discard 13 bits. For subnormals
     /// discard 126 - exponent, capped at 25 because even the largest
     /// 24-bit significand then rounds to zero (including f32 denormals).
-    fn strand_rne(&mut self, a: V, rebased: V, k13: V) -> V {
+    fn integer_rne(&mut self, a: V, rebased: V, k13: V) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (min_normal, frac, hidden) = (k(self, 0x3880_0000), k(self, 0x7f_ffff), k(self, 0x80_0000));
@@ -10396,10 +10420,10 @@ impl<'a> Lower<'a> {
             // Discard the three low bits once per base. A multiple of 32
             // cannot carry from those bits. Mask out the two slot bits
             // and the wrapping carry, including at the 4 GiB boundary.
-            // One hot slot shared across sibling lighting paths. Only
+            // Three hot slots shared across sibling lighting paths. Only
             // move wrapping arithmetic on an entry value. The table load
             // stays under its original control flow in table_slot().
-            let c = if offset == 544 && matches!(super::by_hash::current_hash(),
+            let c = if matches!(offset, 544 | 736 | 3008) && matches!(super::by_hash::current_hash(),
                 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
                 && self.s.m.body_defines(self.s.entry, addr)
             {

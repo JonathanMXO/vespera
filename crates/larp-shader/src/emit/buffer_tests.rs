@@ -928,6 +928,30 @@ mod gpu {
         }
     }
 
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn scene_integer_rounding_matches_original_on_hardware() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        let mut cases = Vec::new();
+        // Every exponent, both signs, either side of a tie, and NaN payloads.
+        for exp in 0..=255u32 {
+            for sign in [0, 1 << 31] {
+                for mant in [0, 1, 4095, 4096, 4097, 0x3000, 0x7f_ffff] {
+                    cases.push([sign | (exp << 23) | mant, 0, 0, 0]);
+                }
+            }
+        }
+        let original = strand_half(0, true);
+        let expected = run(&host, &original, &cases, None).expect("reference");
+        for hash in [0x0a5d_4f90_47b3_dce4] {
+            let folded = strand_half(hash, true);
+            assert_eq!(strand_half(hash, false).dxil, strand_half(0, false).dxil);
+            let got = run(&host, &folded, &cases, None).expect("scene");
+            assert_eq!(got, expected, "hash {hash:x}");
+        }
+    }
+
     fn scalar_heap_pair(hash: u64, wave32: bool) -> HostShader {
         let _hash = super::super::by_hash::enter_hash(hash);
         let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
