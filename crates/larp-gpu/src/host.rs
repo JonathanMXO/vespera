@@ -1580,7 +1580,21 @@ fn once_each(handles: &mut Vec<u64>) -> u64 {
         return 0;
     }
     let before = handles.len();
-    let mut once = std::collections::HashSet::with_capacity(before);
+    // Handles are aligned and often sequential. Avoid a heap allocation
+    // for tiny batches, otherwise use the same numeric hash as mip_position.
+    if before <= 8 {
+        let mut kept = 0;
+        for i in 0..before {
+            let h = handles[i];
+            if !handles[..kept].contains(&h) {
+                handles[kept] = h;
+                kept += 1;
+            }
+        }
+        handles.truncate(kept);
+        return (before - kept) as u64;
+    }
+    let mut once = FastSet::with_capacity_and_hasher(before, FastHash::default());
     handles.retain(|&h| once.insert(h));
     (before - handles.len()) as u64
 }
@@ -1718,6 +1732,14 @@ mod prep_parts_tests {
 
     #[test]
     fn a_handle_named_again_is_left_out_and_the_rest_keep_their_order() {
+        for n in [0, 1, 2, 7, 8, 9, 64, 497, 1507] {
+            let mut values: Vec<u64> = (0..n).map(|i| ((i * 73) % 113) * 32 + (1u64 << 40)).collect();
+            let mut expected = values.clone();
+            let mut seen = std::collections::HashSet::new();
+            expected.retain(|v| seen.insert(*v));
+            assert_eq!(once_each(&mut values), n - expected.len() as u64);
+            assert_eq!(values, expected);
+        }
         let mut none: Vec<u64> = Vec::new();
         assert_eq!(once_each(&mut none), 0);
         let mut one = vec![7];

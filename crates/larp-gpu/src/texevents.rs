@@ -1051,6 +1051,18 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    // Only the texture events belong to this submission. Keep object
+    // uploads, the arena and the queue itself in place.
+    fn detach_ready(&mut self) -> Option<(Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>, Vec<u64>)> {
+        if self.uploads.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() && self.remakes.is_empty() {
+            return None;
+        }
+        self.bytes = 0;
+        Some((std::mem::take(&mut self.uploads), std::mem::take(&mut self.mirrors),
+            std::mem::take(&mut self.unbind), std::mem::take(&mut self.remakes)))
+    }
+
+
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
     /// the same `len`: a buffer of its own is taken; an arena replaces the
@@ -3783,31 +3795,26 @@ pub(crate) fn take() -> Option<Drained> {
         filled_watch();
     }
     let (pending, mirrors, unbind, remakes) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
+        // One lock and one scan for an empty or ready queue. Never wait
+        // for a reader while holding QUEUE. Recheck after every unlock:
+        // another producer may have appended pending uploads meanwhile.
+        let mut unread = Vec::new();
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            for p in &q.uploads {
+                if matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading) {
+                    unread.push(p.late.clone());
+                }
+            }
+            if !unread.is_empty() {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
-                return Some(None);
-            }
-            q.bytes = 0;
-            Some(Some((
-                std::mem::take(&mut q.uploads),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
-            )))
+            Some(q.detach_ready())
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        if let Some(batch) = taken {
+            break batch?;
+        }
+        for late in &unread {
+            read_late(late, true);
         }
     };
     add(DRAINS, 1);
@@ -5067,6 +5074,21 @@ pub mod mips {
 mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE};
+
+    #[test]
+    fn ready_events_detach_once_and_keep_their_order() {
+        let mut q = super::Queue::default();
+        assert!(q.detach_ready().is_none());
+        q.mirrors.extend([3, 2, 1, 2]);
+        q.remakes.extend([2, 4]);
+        let (uploads, mirrors, unbind, remakes) = q.detach_ready().unwrap();
+        assert!(uploads.is_empty() && unbind.is_empty());
+        assert_eq!(mirrors, [3, 2, 1, 2]);
+        assert_eq!(remakes, [2, 4]);
+        assert!(q.detach_ready().is_none());
+        q.remakes.push(5);
+        assert_eq!(q.detach_ready().unwrap().3, [5]);
+    }
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {
