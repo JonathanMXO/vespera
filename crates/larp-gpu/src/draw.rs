@@ -4185,7 +4185,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
+            Some(((param, dword), _)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
@@ -6836,12 +6836,10 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        #[cfg(feature = "diagnostics")]
+        let exempt = based.and_then(|(_, bound)| bound);
+        let parts = split_signature(based, || host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let scratch;
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6860,14 +6858,17 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            // The shadow owns the resource through ExecuteIndirect. Only
+            // a split needs a separate owner for the scratch allocation.
+            let (bounded, at) = if parts.is_some() {
+                let Some((buffer, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                scratch = buffer;
+                (&scratch, at)
             } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                (&args.buffer, offset)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -6876,7 +6877,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -6933,7 +6934,7 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
@@ -6941,7 +6942,7 @@ impl State {
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -7042,12 +7043,20 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
-fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<Based> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    let (index, bound) = stage.plan.group?;
+    Some(((param, index), bound))
+}
+
+type Based = ((u32, u32), Option<crate::indirect::Bound>);
+
+/// Do not touch the thread-local signature cache or acquire a COM
+/// reference for unsplit dispatches, draws, or counted executions.
+fn split_signature<T>(based: Option<Based>, lookup: impl FnOnce() -> Option<T>) -> Option<((u32, u32), T)> {
+    let (base, None) = based? else { return None };
+    Some((base, lookup()?))
 }
 
 /// The host command signature for one argument of `kind` with records
@@ -7630,6 +7639,19 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unbounded_single_records_consult_the_split_signature() {
+        assert_eq!(split_signature::<u32>(None, || panic!()), None);
+        for hash in ["d1644714f77a1cc1", "a53a7977fe762268"] {
+            let bound = crate::indirect::bounded(hash);
+            assert!(bound.is_some());
+            assert_eq!(split_signature::<u32>(Some(((2, 8), bound)), || panic!()), None);
+        }
+        let split = Some(((3, 4), crate::indirect::bounded("2dc364df5d3278b8")));
+        assert_eq!(split_signature(split, || Some(12)), Some(((3, 4), 12)));
+        assert_eq!(split_signature::<u32>(split, || None), None);
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
