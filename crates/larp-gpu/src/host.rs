@@ -6344,16 +6344,19 @@ fn touches_other(
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let old = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    // The existing prefix is already sorted and joined.
+    if old == ranges.len() { return; }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6361,16 +6364,34 @@ fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let old = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    // The existing prefix is already sorted and joined.
+    if old == ranges.len() { return; }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    ranges.dedup_by(|next, prev| {
+        if next.0 == prev.0 && next.1 <= prev.2 {
+            prev.2 = prev.2.max(next.2);
+            true
+        } else {
+            false
         }
+    });
+}
+
+
+#[test]
+fn joined_flight_ranges_keep_owner_boundaries_and_capacity() {
+    let mut spans = Vec::with_capacity(16);
+    let mut owned = Vec::with_capacity(16);
+    for batch in [vec![(2, 5, 9), (1, 1, 4), (1, 6, 10), (1, 4, 6)],
+                  vec![(1, 7, 7), (1, 3, 5), (2, 10, 12), (2, 12, 11)], vec![]] {
+        join_ranges(&mut spans, batch.iter().map(|&(_, a, b)| (a, b)));
+        join_copy_ranges(&mut owned, batch);
     }
-    *ranges = out;
+    assert_eq!(spans, [(1, 12)]);
+    assert_eq!(owned, [(1, 1, 10), (2, 5, 9), (2, 10, 12)]);
+    assert!(owned.capacity() >= 16 && spans.capacity() >= 16);
 }
 
 /// Whether anything is in the air.
