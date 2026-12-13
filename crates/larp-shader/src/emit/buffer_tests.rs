@@ -870,6 +870,48 @@ mod gpu {
         lower::TEST_HOST_WAVE32.set(old);
     }
 
+    fn strand_half(hash: u64, wave32: bool) -> HostShader {
+        let _hash = super::super::by_hash::enter_hash(hash);
+        let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        // Zero the high half of v0, then v_cvt_f16_f32 v0, v1.
+        let cs = build_valu_cs(&[vop1(1, 0, 128), vop1(0x0a, 0, vgpr(1))]);
+        lower::TEST_HOST_WAVE32.set(old);
+        cs
+    }
+
+    #[test]
+    fn strand_rounding_is_scoped_to_wave32_animation() {
+        let key = 0x269b_802f_878c_24e1;
+        assert_eq!(strand_half(0, false).dxil, strand_half(key, false).dxil);
+        let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
+        assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil != strand_half(key, true).dxil, fold);
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn strand_rounding_matches_half_boundaries_on_hardware() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        let mut cases = Vec::new();
+        let mut expected = Vec::new();
+        for (bits, half) in [
+            (0, 0), (0x007f_ffff, 0), (0x3300_0000, 0), (0x3300_0001, 1),
+            (0x33c0_0000, 2), (0x387f_e000, 0x400), (0x3880_0000, 0x400),
+            (0x3f80_1000, 0x3c00), (0x3f80_3000, 0x3c02), (0x477f_efff, 0x7bff),
+            (0x477f_f000, 0x7c00), (0x7f80_0000, 0x7c00), (0x7f80_0001, 0x7e00),
+            (0x7fff_ffff, 0x7fff),
+        ] {
+            for sign in [0, 0x8000_0000] {
+                cases.push([bits | sign, 0, 0, 0]);
+                expected.push(half | (sign >> 16));
+            }
+        }
+        for hash in [0x12ea_e112_b559_091c, 0x269b_802f_878c_24e1] {
+            let got = run(&host, &strand_half(hash, true), &cases, None).expect("dispatch");
+            assert_eq!(got, expected, "hash {hash:x}");
+        }
+    }
+
     fn scalar_heap_pair(hash: u64, wave32: bool) -> HostShader {
         let _hash = super::super::by_hash::enter_hash(hash);
         let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));

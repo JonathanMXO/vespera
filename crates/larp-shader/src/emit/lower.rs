@@ -5208,9 +5208,58 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let r = if !rtz && self.max_shift && strand_or_pose(super::by_hash::current_hash()) {
+            self.strand_rne(a, rebased, k13)
+        } else {
+            self.half_magnitude(a, rebased, k13, k31, rtz)
+        };
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Round once after choosing the significand and its shift. All terms
+    /// are unsigned bits. Normal values discard 13 bits. For subnormals
+    /// discard 126 - exponent, capped at 25 because even the largest
+    /// 24-bit significand then rounds to zero (including f32 denormals).
+    fn strand_rne(&mut self, a: V, rebased: V, k13: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (min_normal, frac, hidden) = (k(self, 0x3880_0000), k(self, 0x7f_ffff), k(self, 0x80_0000));
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let mant = self.s.m.bin(c, Bin::And, a, frac);
+        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+        let bits = self.s.m.select(c, small, mant, rebased);
+        let (k23, k126, k25) = (k(self, 23), k(self, 126), k(self, 25));
+        let exp = self.s.m.bin(c, Bin::LShr, a, k23);
+        let distance = self.s.m.bin(c, Bin::Sub, k126, exp);
+        let capped = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[distance, k25]);
+        let shift = self.s.m.select(c, small, capped, k13);
+        // Adding half a unit minus one plus the retained low bit rounds
+        // ties to even. Both variable shifts are bounded, even for NaNs.
+        let (one, inf) = (k(self, 1), k(self, 0x7c00));
+        let retained = self.s.m.bin(c, Bin::LShr, bits, shift);
+        let odd = self.s.m.bin(c, Bin::And, retained, one);
+        let below = self.s.m.bin(c, Bin::Sub, shift, one);
+        let half = self.s.m.bin(c, Bin::Shl, one, below);
+        let bias = self.s.m.bin(c, Bin::Sub, half, one);
+        let up = self.s.m.bin(c, Bin::Add, bits, bias);
+        let up = self.s.m.bin(c, Bin::Add, up, odd);
+        let rounded = self.s.m.bin(c, Bin::LShr, up, shift);
+        self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[rounded, inf])
+    }
+
+    fn half_magnitude(&mut self, a: V, rebased: V, k13: V, k31: V, rtz: bool) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // Normal halves: the exponent rebased, the mantissa rounded.
         let normal = if rtz {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
@@ -5260,14 +5309,7 @@ impl<'a> Lower<'a> {
         };
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        self.s.m.select(c, small, den, normal)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
