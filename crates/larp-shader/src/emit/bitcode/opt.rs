@@ -641,7 +641,7 @@ impl Module {
 
     // Possible one bits, hence also a conservative unsigned upper bound.
     // Look back at most two instructions. Unknowns retain all bits.
-    fn possible_bits(&self, v: V, depth: u8) -> u32 {
+    fn possible_bits(&self, v: V, depth: u8, packed: bool) -> u32 {
         if depth == 0 {
             return u32::MAX;
         }
@@ -649,7 +649,18 @@ impl Module {
             && let Op::Bin(op @ (Bin::And | Bin::Shl | Bin::LShr), x, k) = self.insts[i as usize].op
             && let Some((32, n)) = self.int_k(k)
         {
-            return shifted_bits(op, self.possible_bits(x, depth - 1), n as u32);
+            return shifted_bits(op, self.possible_bits(x, depth - 1, packed), n as u32);
+        }
+        // A non-power-of-two cap can still admit *any* lower bit.
+        if packed
+            && let V::Inst(i) = v
+            && let Op::Call(f, args) = &self.insts[i as usize].op
+            && self.funcs[*f as usize].name == "dx.op.binary.i32"
+            && let &[code, _, cap] = args.as_slice()
+            && self.int_k(code) == Some((32, 40))
+            && let Some((32, limit)) = self.int_k(cap)
+        {
+            return low_mask(limit as u32);
         }
         u32::MAX
     }
@@ -663,7 +674,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
@@ -674,7 +685,7 @@ impl Module {
                 // UMin on descriptor-table offsets. A clamp on any actual
                 // data index with unknown high bits remains in place.
                 let (32, cap) = self.int_k(limit)? else { return None };
-                (u64::from(self.possible_bits(x, 2)) <= cap).then_some(x)
+                (u64::from(self.possible_bits(x, 2, packed)) <= cap).then_some(x)
             }
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
@@ -702,6 +713,39 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                if packed && bits == 32 && let V::Inst(inner) = a {
+                    let prev = &self.insts[inner as usize].op;
+                    // Paired logical shifts mask off the bits that were lost.
+                    // E.g. probe tile X is already restricted to seven bits.
+                    if let Op::Bin(first, x, k) = *prev
+                        && let Some(n @ 1..=31) = kb
+                        && self.int_k(k) == Some((32, n))
+                        && let Some(mask) = shift_pair_mask(first, op, n as u32)
+                    {
+                        if self.possible_bits(x, 2, true) & !mask == 0 {
+                            return Some(x);
+                        }
+                        let mask = self.i32(mask);
+                        self.insts[i as usize].op = Op::Bin(Bin::And, x, mask);
+                        *changed = true;
+                        return None;
+                    }
+                    // GatherCopy uses six elements per lane. Both terms must
+                    // use the very same source. All arithmetic wraps at 32 bits.
+                    if matches!(op, Bin::Add)
+                        && let V::Inst(other) = b
+                        && let Op::Bin(Bin::Shl, x, k) = *prev
+                        && let Op::Bin(Bin::Shl, y, j) = self.insts[other as usize].op
+                        && x == y
+                        && matches!((self.int_k(k), self.int_k(j)),
+                            (Some((32, 1)), Some((32, 2))) | (Some((32, 2)), Some((32, 1))))
+                    {
+                        let six = self.i32(6);
+                        self.insts[i as usize].op = Op::Bin(Bin::Mul, x, six);
+                        *changed = true;
+                        return None;
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -716,7 +760,7 @@ impl Module {
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::And, _, Some(m))
-                        if narrow && bits == 32 && self.possible_bits(a, 2) & !(m as u32) == 0 => Some(a),
+                        if narrow && bits == 32 && self.possible_bits(a, 2, packed) & !(m as u32) == 0 => Some(a),
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
@@ -1035,6 +1079,7 @@ impl Module {
         let narrow = passes & FOLD != 0
             && super::super::lower::compact_view_shift(super::super::by_hash::current_hash())
             && super::super::lower::host_uses_wave32();
+        let packed = narrow && super::super::lower::compact_character_or_probe(super::super::by_hash::current_hash());
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
@@ -1135,7 +1180,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed, narrow)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1482,6 +1527,18 @@ impl Module {
     }
 }
 
+fn low_mask(limit: u32) -> u32 {
+    u32::MAX.checked_shr(limit.leading_zeros()).unwrap_or(0)
+}
+
+fn shift_pair_mask(first: Bin, second: Bin, n: u32) -> Option<u32> {
+    match (first, second) {
+        (Bin::Shl, Bin::LShr) => u32::MAX.checked_shr(n),
+        (Bin::LShr, Bin::Shl) => u32::MAX.checked_shl(n),
+        _ => None,
+    }
+}
+
 fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
     match op {
         Bin::And => bits & n,
@@ -1493,6 +1550,23 @@ fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_addresses_preserve_truncation_and_wrap() {
+        assert_eq!(low_mask(0), 0);
+        assert_eq!(low_mask(8), 15);
+        assert_eq!(low_mask(2097151), 2097151);
+        assert_eq!(low_mask(u32::MAX), u32::MAX);
+        for n in 0..32 {
+            for x in [0, 1, 7, 127, 0x00ff_ffff, 0x8000_0000, 0x5555_aaaa, u32::MAX] {
+                assert_eq!((x << n) >> n, x & shift_pair_mask(Bin::Shl, Bin::LShr, n).unwrap());
+                assert_eq!((x >> n) << n, x & shift_pair_mask(Bin::LShr, Bin::Shl, n).unwrap());
+                assert_eq!((x << 1).wrapping_add(x << 2), x.wrapping_mul(6));
+            }
+        }
+        assert_eq!(shift_pair_mask(Bin::Shl, Bin::AShr, 8), None);
+        assert_eq!(shift_pair_mask(Bin::Shl, Bin::LShr, 32), None);
+    }
+
     #[test]
     fn possible_bits_keep_every_set_bit_and_reject_invalid_shifts() {
         let bound = shifted_bits(Bin::Shl, shifted_bits(Bin::LShr, u32::MAX, 5), 2);

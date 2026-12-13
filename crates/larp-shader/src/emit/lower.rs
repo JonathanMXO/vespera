@@ -1917,17 +1917,28 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 
 /// Offline-validated strand, pose, skin, lighting, foliage and composite programs.
 /// Limit integer rewrites to these translations until there are frame timings.
-pub(super) fn compact_view_shift(hash: u64) -> bool {
+pub(super) fn compact_character_or_probe(hash: u64) -> bool {
     matches!(hash,
-        0xa53a_7977_fe76_2268 | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec |
+        0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec | 0xc519_f7a7_946e_3702 |
         0xb2b7_82b5_d732_607d | 0x269b_802f_878c_24e1 | 0xda16_56ad_2910_e4c7 |
         0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881 | 0x0e45_e59e_93b7_36e4 |
+        // Standard skinning variants present in the performance traces.
+        0x12ea_e112_b559_091c | 0x24f9_89b9_8dcb_03f0 | 0x2bba_29bb_d7c0_19bc |
+        0x36e0_10b5_3acf_fd77 | 0x3a79_195f_06d3_ed85 | 0x5124_16d9_75ac_e48b |
+        0x9e57_4a1f_1ca3_3f54 | 0xa1d8_65bd_fb35_59eb | 0xa97f_7e8b_86eb_064f |
+        0xaf2f_a610_72fa_bb44 | 0xebe4_e53f_031f_5249 | 0xfb33_2f77_7bae_57fb
+    )
+}
+
+pub(super) fn compact_view_shift(hash: u64) -> bool {
+    compact_character_or_probe(hash) || matches!(hash,
+        0xa53a_7977_fe76_2268 |
         0x093c_6454_6c55_554e | 0x0a2e_a81c_a59d_6510 | 0x2dc3_64df_5d32_78b8 |
         0x3989_71d1_222d_8f95 | 0x5bd9_5fde_c765_c0d6 | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x7c64_9c42_2f62_08e4 | 0x818a_9a0e_c6a5_3abb |
         0x89a6_2261_7919_c92a | 0x940c_2635_dc13_12f4 | 0xadc5_c689_b055_2cc2 |
         0xb58e_b3ca_6ee4_6427 | 0xc519_3cba_395d_cfd7 | 0xdbbc_6ccc_5696_3935 |
-        0xff2a_fa5e_9a46_0ff0 | 0xc519_f7a7_946e_3702
+        0xff2a_fa5e_9a46_0ff0
     )
 }
 
