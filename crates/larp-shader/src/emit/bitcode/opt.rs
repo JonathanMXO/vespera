@@ -474,6 +474,103 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if passes & MODULE == MODULE
+            && super::super::by_hash::current_hash() == 0xda16_56ad_2910_e4c7
+            && super::super::lower::host_uses_wave32()
+            && self.expand_pose_influences()
+        {
+            self.prune();
+            for _ in 0..3 {
+                if !self.merge(passes) {
+                    break;
+                }
+            }
+            self.drop_dead();
+        }
+    }
+
+    /// A post-increment of an i32 header phi starting at zero. Require
+    /// the same increment on the back edge, not just a matching compare.
+    fn counts_from_zero(&self, header: usize, pre: usize, latch: usize, next: V) -> bool {
+        let V::Inst(i) = next else { return false };
+        let Op::Bin(Bin::Add, V::Inst(phi), inc) = self.insts[i as usize].op else { return false };
+        if self.int_k(inc) != Some((32, 1)) || !self.blocks[header].phis.contains(&phi) {
+            return false;
+        }
+        let Op::Phi(edges) = &self.insts[phi as usize].op else { return false };
+        edges.len() == 2
+            && edges.contains(&(next, latch))
+            && edges.iter().any(|&(v, b)| b == pre && self.int_value(v) == Some(0))
+    }
+
+    /// UpdatePosePosition consumes one byte of each packed index word
+    /// per trip. Only expand the four-trip loop. Its separate latch guard
+    /// sees 1, 2 and 3, so cannot cut any of those trips short.
+    fn expand_pose_influences(&mut self) -> bool {
+        for h in 0..self.blocks.len() {
+            let Some(Term::CondBr(V::Inst(test), exit, latch)) = self.term(h) else { continue };
+            let Op::Cmp(pred::EQ, next, bound) = self.insts[test as usize].op else { continue };
+            if self.int_k(bound) != Some((32, 4)) || exit == latch || exit == h || latch == h {
+                continue;
+            }
+            let Some(&first) = self.blocks[h].phis.first() else { continue };
+            let Op::Phi(edges) = &self.insts[first as usize].op else { continue };
+            let Some(&(_, pre)) = edges.iter().find(|&&(_, b)| b != latch) else { continue };
+            let Some(Term::CondBr(V::Inst(guard), back, stop)) = self.term(latch) else { continue };
+            let Op::Cmp(pred::IULT, tick, cap) = self.insts[guard as usize].op else { continue };
+            if !matches!(self.term(pre), Some(Term::Br(to)) if to == h)
+                || back != h || stop == h || self.int_k(cap) != Some((32, 4096))
+                || !self.counts_from_zero(h, pre, latch, next)
+                || !self.counts_from_zero(h, pre, latch, tick)
+                || !self.blocks[latch].phis.is_empty()
+                || self.blocks.iter().enumerate().any(|(b, blk)| b != h && successors(blk.term).contains(&latch))
+            {
+                continue;
+            }
+            let mut carry = Vec::new();
+            for &phi in &self.blocks[h].phis {
+                let Op::Phi(edges) = &self.insts[phi as usize].op else { return false };
+                let Some(&(start, _)) = edges.iter().find(|e| e.1 == pre) else { return false };
+                let Some(&(back, _)) = edges.iter().find(|e| e.1 == latch) else { return false };
+                if edges.len() != 2 {
+                    return false;
+                }
+                carry.push((phi, start, back));
+            }
+            let mut body = self.blocks[h].body.clone();
+            body.extend_from_slice(&self.blocks[latch].body);
+            let effects = self.effects();
+            if body.iter().any(|&i| matches!(self.class(&effects, i), Effect::Writes | Effect::Lanes)) {
+                continue;
+            }
+            // Keep trip four and all its external users in place. Clone
+            // the prefix in order and update the phi inputs simultaneously.
+            let mut mapped = vec![None; self.insts.len()];
+            let get = |map: &[Option<V>], v| match v {
+                V::Inst(i) => map[i as usize].unwrap_or(v),
+                _ => v,
+            };
+            for _ in 0..3 {
+                for &(p, start, _) in &carry {
+                    mapped[p as usize] = Some(start);
+                }
+                for &i in &body {
+                    let Inst { ty, mut op } = self.insts[i as usize].clone();
+                    map_operands(&mut op, |v| get(&mapped, v));
+                    mapped[i as usize] = Some(self.push(pre, ty, op));
+                }
+                for (_, start, back) in &mut carry {
+                    *start = get(&mapped, *back);
+                }
+            }
+            for (p, start, back) in carry {
+                self.set_phi(V::Inst(p), vec![(start, pre), (back, latch)]);
+            }
+            let done = self.bool(true);
+            self.terminate(h, Term::CondBr(done, exit, latch));
+            return true;
+        }
+        false
     }
 
     /// Per function: what a call of it does.
@@ -1894,6 +1991,67 @@ mod tests {
         );
         m.terminate(b_exit, Term::Ret);
         m
+    }
+
+    // A packed byte walk with an independent guard.
+    // Append each index as a decimal digit to check order and the last trip.
+    fn influence_loop(step: u32, cap: Option<u32>, start: u32) -> (Module, V) {
+        let mut m = Module::default();
+        let (pre, h, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let back = if cap.is_some() { latch } else { h };
+        let ty = m.int(32);
+        let index = m.phi(h, ty);
+        let acc = m.phi(h, ty);
+        let (zero, initial, inc, four) = (m.i32(0), m.i32(start), m.i32(step), m.i32(4));
+        let next = m.bin(h, Bin::Add, index, inc);
+        let ten = m.i32(10);
+        let prev = m.bin(h, Bin::Mul, acc, ten);
+        let sum = m.bin(h, Bin::Add, prev, next);
+        let done = m.cmp(h, pred::EQ, next, four);
+        m.set_phi(index, vec![(initial, pre), (next, back)]);
+        m.set_phi(acc, vec![(zero, pre), (sum, back)]);
+        m.terminate(pre, Term::Br(h));
+        m.terminate(h, Term::CondBr(done, exit, back));
+        if let Some(max) = cap {
+            let guard = m.phi(h, ty);
+            let (one, bound) = (m.i32(1), m.i32(max));
+            let tick = m.bin(latch, Bin::Add, guard, one);
+            let more = m.cmp(latch, pred::IULT, tick, bound);
+            m.set_phi(guard, vec![(zero, pre), (tick, latch)]);
+            m.terminate(latch, Term::CondBr(more, h, exit));
+        }
+        let ptr = m.global("check", ty, 3);
+        let value = m.phi(exit, ty);
+        let mut edges = vec![(sum, h)];
+        if cap.is_some() { edges.push((zero, latch)); }
+        m.set_phi(value, edges);
+        m.store(exit, ptr, value);
+        m.terminate(exit, Term::Ret);
+        (m, ptr)
+    }
+
+    #[test]
+    fn four_influences_keep_order_and_final_values() {
+        let (mut m, ptr) = influence_loop(1, Some(4096), 0);
+        assert!(m.expand_pose_influences());
+        assert!(m.prune());
+        for _ in 0..3 {
+            m.merge(MODULE);
+        }
+        let Op::Store(p, result) = m.insts[m.blocks[3].body[0] as usize].op else { panic!() };
+        assert_eq!(p, ptr);
+        assert_eq!(m.int_value(result), Some(1234));
+    }
+
+    #[test]
+    fn skip_other_loop_counts_guards_and_stores() {
+        for (step, cap, start) in [(1, Some(4096), 1), (1, None, 0), (1, Some(2), 0), (2, Some(4096), 0)] {
+            assert!(!influence_loop(step, cap, start).0.expand_pose_influences());
+        }
+        let (mut m, ptr) = influence_loop(1, Some(4096), 0);
+        let zero = m.i32(0);
+        m.store(1, ptr, zero);
+        assert!(!m.expand_pose_influences());
     }
 
     #[test]
