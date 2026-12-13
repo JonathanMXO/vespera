@@ -2007,15 +2007,21 @@ impl Store {
         }
     }
 
-    /// The heaps the kept textures lie in, with their kept textures' bytes
-    /// and the bytes taken in them now ([`Unit`]).
-    fn kept_units(&self) -> HashMap<u64, Unit> {
+    /// Count cached bytes without asking the allocator. The mover takes
+    /// one live reading below for the candidate heaps only.
+    fn kept_by_heap(&self) -> HashMap<u64, Unit> {
         let mut units: HashMap<u64, Unit> = HashMap::new();
         for name in self.kept.values() {
             if let Some(p) = self.by_name.get(name).and_then(|s| s.piece) {
                 units.entry(p.unit).or_insert(Unit { unit: p.unit, live: 0, kept: 0, size: p.size }).kept += p.bytes;
             }
         }
+        units
+    }
+
+    /// Trimming also needs current occupancy of heaps held by cache alone.
+    fn kept_units(&self) -> HashMap<u64, Unit> {
+        let mut units = self.kept_by_heap();
         if units.is_empty() {
             return units;
         }
@@ -2513,12 +2519,16 @@ struct Sparse {
 /// (a quarter but in a hurry, [`pace`]) all of whose bytes can be moved or
 /// dropped, the one with the fewest bytes taken (the least to move for a
 /// whole heap back).
-fn heap_to_empty(units: &[Sparse], block: u64, part: u64) -> Option<u64> {
+fn best_heap(units: impl Iterator<Item = Sparse>, block: u64, part: u64) -> Option<(u64, u64)> {
     units
-        .iter()
         .filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size && u.movable >= u.live)
         .min_by_key(|u| (u.live, u.unit))
-        .map(|u| u.unit)
+        .map(|u| (u.unit, u.live))
+}
+
+#[cfg(test)]
+fn heap_to_empty(units: &[Sparse], block: u64, part: u64) -> Option<u64> {
+    best_heap(units.iter().copied(), block, part).map(|(unit, _)| unit)
 }
 
 /// The bytes the mover may move after `elapsed_ms` at `rate` bytes a
@@ -2578,7 +2588,9 @@ struct UnitSeen {
 /// The shown texture of `r` and its shape and first level, if it may be
 /// moved (module comment, "Shown textures moved out"): a mip handle's, with
 /// no change open, drained and made, shown by this handle alone.
-fn movable(store: &Store, r: &Record) -> Option<(Arc<Hosted>, Arc<Shape>, u32)> {
+// Borrow under the handles lock. Only moves leaving the lock need owned
+// references, not every eligible slot in every sweep.
+fn movable<'a>(store: &Store, r: &'a Record) -> Option<(&'a Arc<Hosted>, &'a Arc<Shape>, u32)> {
     if r.loaded.is_some() || r.range.cpu_read || !r.changes.is_empty() {
         return None;
     }
@@ -2590,7 +2602,7 @@ fn movable(store: &Store, r: &Record) -> Option<(Arc<Hosted>, Arc<Shape>, u32)> 
         Some(name) => store.by_name.get(&name).is_some_and(|s| s.users == 1 && Arc::ptr_eq(&s.hosted, hosted)),
         None => true,
     };
-    alone.then(|| (hosted.clone(), shape.clone(), *first))
+    alone.then_some((hosted, shape, *first))
 }
 
 impl Mover {
@@ -2633,7 +2645,7 @@ impl Mover {
                 self.forget(index);
                 continue;
             };
-            let ptr = Arc::as_ptr(&hosted) as usize;
+            let ptr = Arc::as_ptr(hosted) as usize;
             if self.at.get(&index).is_some_and(|s| s.handle == handle && s.hosted == ptr) {
                 continue;
             }
@@ -2668,20 +2680,14 @@ impl Mover {
         if keys.is_empty() {
             return None;
         }
-        let kept = store.kept_units();
+        let kept = store.kept_by_heap();
         let mut live = vec![0; keys.len()];
         crate::texheap::live(&keys, &mut live);
-        let units: Vec<Sparse> = keys
-            .iter()
-            .zip(&live)
-            .map(|(&unit, &live)| {
-                let seen = &self.by_unit[&unit];
-                Sparse { unit, size: seen.size, live, movable: seen.shown + kept.get(&unit).map_or(0, |k| k.kept) }
-            })
-            .collect();
-        let unit = heap_to_empty(&units, crate::texheap::block(), pace.part)?;
-        let live = units.iter().find(|u| u.unit == unit).map_or(0, |u| u.live);
-        Some((unit, live))
+        let units = keys.into_iter().zip(live).map(|(unit, live)| {
+            let seen = &self.by_unit[&unit];
+            Sparse { unit, size: seen.size, live, movable: seen.shown + kept.get(&unit).map_or(0, |k| k.kept) }
+        });
+        best_heap(units, crate::texheap::block(), pace.part)
     }
 }
 
@@ -2769,11 +2775,12 @@ fn evacuate(frame: u64) {
                 continue;
             };
             // (Still seen: the next pass may move it.)
-            let n = move_copies(&shape);
+            let n = move_copies(shape);
             if !within_copies(copies, n, pace.copies_most) {
                 break;
             }
-            let Some(new) = Hosted::for_handle(&shape) else { continue };
+            let Some(new) = Hosted::for_handle(shape) else { continue };
+            let (old, shape) = (old.clone(), shape.clone());
             copies += n;
             mover.tokens -= seen.piece.bytes;
             // Seen again by the next sweep, where it lies then.
@@ -2832,7 +2839,7 @@ fn evacuate(frame: u64) {
 /// is done, and the new texture goes unused.
 fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
     let Ok(r) = record_in(slots, mv.handle) else { return false };
-    if !movable(store, r).is_some_and(|(h, ..)| Arc::ptr_eq(&h, &mv.old)) {
+    if !movable(store, r).is_some_and(|(h, ..)| Arc::ptr_eq(h, &mv.old)) {
         return false;
     }
     let layout = mv.shape.layout();
@@ -2938,6 +2945,15 @@ mod mover_tests {
         assert!(!within_copies(usize::MAX - 1, 1000, MOVE_COPIES_MOST));
         let (hurried, _) = pace(1, Some(HURRY_FROM), false, false);
         assert_eq!(hurried.copies_most, HURRY_MOVE_COPIES_MOST);
+    }
+
+    #[test]
+    fn mover_preserves_the_occupancy_floor_and_tie_break_in_one_pass() {
+        let units = [sparse(3, MB, MB), sparse(1, MB, MB), sparse(4, MB / 2, 0)];
+        for part in [2, 4] {
+            assert_eq!(super::best_heap(units.into_iter(), BLOCK, part), Some((1, MB)));
+            assert_eq!(super::best_heap(units.into_iter().rev(), BLOCK, part), Some((1, MB)));
+        }
     }
 
     #[test]
