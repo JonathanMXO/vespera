@@ -1229,6 +1229,29 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn replacement_table_bytes_preserve_wrap_and_unaligned_bases() {
+        for source in [
+            include_str!("../../../shaders/replace/6d7fe7745ab9c6d8.compute.hlsl"),
+            include_str!("../../../shaders/replace/7c649c422f6208e4.pixel.hlsl"),
+            include_str!("../../../shaders/replace/b58eb3ca6ee46427.compute.hlsl"),
+        ] {
+            let mut count = 0;
+            for call in source.split("tableByteOffset(").skip(1) {
+                let arg = call.split_once(',').unwrap().1.split_once(')').unwrap().0;
+                let k: u32 = arg.trim().trim_end_matches('u').parse().unwrap();
+                assert_eq!(k & 31, 0);
+                count += 1;
+                for low in 0..64u32 {
+                    for base in [low, low.wrapping_sub(k), u32::MAX - low, low.wrapping_mul(0x9e37_79b9)] {
+                        assert_eq!(((base >> 3) + (k >> 3)) & 0x1fff_fffc, (base.wrapping_add(k) >> 5) << 2);
+                    }
+                }
+            }
+            assert!(count > 0);
+        }
+    }
+
+    #[test]
     fn probe_gather_lane_math_requires_wave32_and_preserves_partial_waves() {
         let source = include_str!("../../../shaders/replace/b58eb3ca6ee46427.compute.hlsl");
         assert!(source.lines().any(|s| s.trim() == "[WaveSize(32)]"));

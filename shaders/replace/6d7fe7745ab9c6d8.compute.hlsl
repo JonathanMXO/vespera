@@ -242,7 +242,7 @@ void comp_main()
     uint4 _170 = asuint(_67_m0[1u]);
     uint _171 = _170.y;
     uint _191 = _170.z;
-    uint tl_171_64 = _50.Load<uint>(((((_171 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0);
+    uint tl_171_64 = _50.Load<uint>(((tableByteOffset(_171, 64u)) >> 2u) * 4 + 0);
     uint s_171_64 = min(tl_171_64, NULL_SLOT);
     Buffer<float4> h_buf_171_64 = heap_buf(s_171_64);
     uint _197 = asuint(h_buf_171_64.Load(min((gl_WorkGroupID.x + _154.x), 134217727u)).x);
@@ -261,7 +261,7 @@ void comp_main()
     uint _245;
     if (_203)
     {
-        uint tl_171_96 = _50.Load<uint>(((((_171 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0);
+        uint tl_171_96 = _50.Load<uint>(((tableByteOffset(_171, 96u)) >> 2u) * 4 + 0);
         uint s_171_96 = min(tl_171_96, NULL_SLOT);
         Buffer<float4> h_buf_171_96 = heap_buf(s_171_96);
         uint _239 = asuint(h_buf_171_96.Load(min(((_197 & 134217727u) + _165), 134217727u)).x);
@@ -279,13 +279,13 @@ void comp_main()
     {
         bool _260 = _191 == 0u;
         bool _261 = _191 != 0u;
-        uint tl_171_640 = _50.Load<uint>(((((_171 + 640u) >> 5u) << 2u) >> 2u) * 4 + 0);
+        uint tl_171_640 = _50.Load<uint>(((tableByteOffset(_171, 640u)) >> 2u) * 4 + 0);
         uint s_171_640 = min(tl_171_640, NULL_SLOT);
         RWTexture2D<float4> h_rwtex2d_171_640 = heap_rwtex2d(s_171_640);
         float4 _262 = h_rwtex2d_171_640[uint2(_244, _245)];
         uint _266 = asuint(_262.x);
         uint _315;
-        uint tl_204_4128 = _50.Load<uint>(((((_204 + 4128u) >> 5u) << 2u) >> 2u) * 4 + 0);
+        uint tl_204_4128 = _50.Load<uint>(((tableByteOffset(_204, 4128u)) >> 2u) * 4 + 0);
         bool cbp_204_4128 = (tl_204_4128 >> 31u) != 0u;
         uint cbo_204_4128 = cbp_204_4128 ? (tl_204_4128 << 4u) : 0u;
         uint cbs_204_4128 = min((cbp_204_4128 ? HEAP_VIEW_SLOT : tl_204_4128), NULL_SLOT);
@@ -393,7 +393,7 @@ void comp_main()
                 uint _604 = 40u;
                 uint _610 = 44u;
                 uint _615 = 48u;
-                uint tl_171_320 = _50.Load<uint>(((((_171 + 320u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint tl_171_320 = _50.Load<uint>(((tableByteOffset(_171, 320u)) >> 2u) * 4 + 0);
                 uint s_171_320 = min(tl_171_320, NULL_SLOT);
                 Texture2D<float4> h_tex2d_171_320 = heap_tex2d(s_171_320);
                 float4 _621 = h_tex2d_171_320.Load(int3(uint2(_244, _245), 0u));
@@ -407,7 +407,7 @@ void comp_main()
                 float _689 = clamp(max(_681, _681), 0.0f, 1.0f);
                 precise float _693 = (-0.0f) - _689;
                 uint _696 = 134217728u & _266;
-                uint tl_171_192 = _50.Load<uint>(((((_171 + 192u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint tl_171_192 = _50.Load<uint>(((tableByteOffset(_171, 192u)) >> 2u) * 4 + 0);
                 uint s_171_192 = min(tl_171_192, NULL_SLOT);
                 ByteAddressBuffer h_srv_raw_171_192 = heap_srv_raw(s_171_192);
                 uint sh_171_192 = view_shifts.Load<uint>(min(s_171_192, 2097151u) * 4);
@@ -571,7 +571,7 @@ void comp_main()
                 bool _989 = ((3u >> _986) & 1u) != 0u;
                 float _990 = sqrt(_967);
                 uint _991 = asuint(_990);
-                uint tl_204_800 = _50.Load<uint>(((((_204 + 800u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint tl_204_800 = _50.Load<uint>(((tableByteOffset(_204, 800u)) >> 2u) * 4 + 0);
                 uint s_204_800 = min(tl_204_800, NULL_SLOT);
                 ByteAddressBuffer h_srv_raw_204_800 = heap_srv_raw(s_204_800);
                 uint sh_204_800 = view_shifts.Load<uint>(min(s_204_800, 2097151u) * 4);
@@ -600,7 +600,7 @@ void comp_main()
                 uint _24488;
                 bool _31295;
                 bool _33107;
-                uint tl_204_576 = _50.Load<uint>(((((_204 + 576u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint tl_204_576 = _50.Load<uint>(((tableByteOffset(_204, 576u)) >> 2u) * 4 + 0);
                 uint s_204_576 = min(tl_204_576, NULL_SLOT);
                 ByteAddressBuffer h_srv_raw_204_576 = heap_srv_raw(s_204_576);
                 uint sh_204_576 = view_shifts.Load<uint>(min(s_204_576, 2097151u) * 4);
@@ -9869,15 +9869,15 @@ void comp_main()
                     uint _24972;
                     bool _31317;
                     bool _33109;
-                    uint tl_171_384 = _50.Load<uint>(((((_171 + 384u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_171_384 = _50.Load<uint>(((tableByteOffset(_171, 384u)) >> 2u) * 4 + 0);
                     uint s_171_384 = min(tl_171_384, NULL_SLOT);
                     RWBuffer<float4> h_rwbuf_171_384 = heap_rwbuf(s_171_384);
-                    uint tl_171_672 = _50.Load<uint>(((((_171 + 672u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_171_672 = _50.Load<uint>(((tableByteOffset(_171, 672u)) >> 2u) * 4 + 0);
                     bool cbp_171_672 = (tl_171_672 >> 31u) != 0u;
                     uint cbo_171_672 = cbp_171_672 ? (tl_171_672 << 4u) : 0u;
                     uint cbs_171_672 = min((cbp_171_672 ? HEAP_VIEW_SLOT : tl_171_672), NULL_SLOT);
                     ByteAddressBuffer cb_171_672 = heap_srv_raw(cbs_171_672);
-                    uint tl_204_640 = _50.Load<uint>(((((_204 + 640u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_204_640 = _50.Load<uint>(((tableByteOffset(_204, 640u)) >> 2u) * 4 + 0);
                     uint s_204_640 = min(tl_204_640, NULL_SLOT);
                     ByteAddressBuffer h_srv_raw_204_640 = heap_srv_raw(s_204_640);
                     uint sh_204_640 = view_shifts.Load<uint>(min(s_204_640, 2097151u) * 4);
@@ -10396,7 +10396,7 @@ void comp_main()
                             if (4294967295u == _25197)
                             {
                                 float _25223 = asfloat(h_srv_raw_171_192.Load<uint>(shifted_by(sh_171_192, (8u >> 2u) * 4 + 0)));
-                                uint tl_204_3008 = _50.Load<uint>(((((_204 + 3008u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                uint tl_204_3008 = _50.Load<uint>(((tableByteOffset(_204, 3008u)) >> 2u) * 4 + 0);
                                 uint s_204_3008 = min(tl_204_3008, NULL_SLOT);
                                 Texture2D<float4> h_tex2d_204_3008 = heap_tex2d(s_204_3008);
                                 float4 _25232 = h_tex2d_204_3008.GatherRed(_71, float2(_25156, _25153));
@@ -10429,7 +10429,7 @@ void comp_main()
                                 {
                                     precise float _25318 = asfloat(h_srv_raw_171_192.Load<uint>(shifted_by(sh_171_192, (68u >> 2u) * 4 + 0))) * _25156;
                                     precise float _25319 = asfloat(h_srv_raw_171_192.Load<uint>(shifted_by(sh_171_192, (72u >> 2u) * 4 + 0))) * _25153;
-                                    uint tl_171_288 = _50.Load<uint>(((((_171 + 288u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                    uint tl_171_288 = _50.Load<uint>(((tableByteOffset(_171, 288u)) >> 2u) * 4 + 0);
                                     uint s_171_288 = min(tl_171_288, NULL_SLOT);
                                     Texture2D<float4> h_tex2d_171_288 = heap_tex2d(s_171_288);
                                     float4 _25322 = h_tex2d_171_288.Load(int3(uint2(uint(int(_25318)), uint(int(_25319))), 0u));
@@ -10519,7 +10519,7 @@ void comp_main()
                                         }
                                         else
                                         {
-                                            uint tl_204_2112 = _50.Load<uint>(((((_204 + 2112u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                            uint tl_204_2112 = _50.Load<uint>(((tableByteOffset(_204, 2112u)) >> 2u) * 4 + 0);
                                             uint s_204_2112 = min(tl_204_2112, NULL_SLOT);
                                             Texture2D<float4> h_tex2d_204_2112 = heap_tex2d(s_204_2112);
                                             float4 _25518 = h_tex2d_204_2112.SampleLevel(_71, float2(_25156, _25153), 0.0f);
@@ -10538,7 +10538,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint tl_171_256 = _50.Load<uint>(((((_171 + 256u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                uint tl_171_256 = _50.Load<uint>(((tableByteOffset(_171, 256u)) >> 2u) * 4 + 0);
                                                 uint s_171_256 = min(tl_171_256, NULL_SLOT);
                                                 Texture2D<float4> h_tex2d_171_256 = heap_tex2d(s_171_256);
                                                 float4 _25568 = h_tex2d_171_256.GatherRed(_71, float2(_25523, _25526));
@@ -10667,7 +10667,7 @@ void comp_main()
                                         uint _25786;
                                         if (_25765)
                                         {
-                                            uint tl_171_160 = _50.Load<uint>(((((_171 + 160u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                            uint tl_171_160 = _50.Load<uint>(((tableByteOffset(_171, 160u)) >> 2u) * 4 + 0);
                                             uint s_171_160 = min(tl_171_160, NULL_SLOT);
                                             ByteAddressBuffer h_srv_raw_171_160 = heap_srv_raw(s_171_160);
                                             uint sh_171_160 = view_shifts.Load<uint>(min(s_171_160, 2097151u) * 4);
@@ -10694,11 +10694,11 @@ void comp_main()
                                         {
                                             uint _25822 = (_25805 >> 10u) & 8191u;
                                             uint _25855 = _25822 * 8u;
-                                            uint tl_171_416 = _50.Load<uint>(((((_171 + 416u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                            uint tl_171_416 = _50.Load<uint>(((tableByteOffset(_171, 416u)) >> 2u) * 4 + 0);
                                             uint s_171_416 = min(tl_171_416, NULL_SLOT);
                                             RWByteAddressBuffer h_uav_raw_171_416 = heap_uav_raw(s_171_416);
                                             uint sh_171_416 = view_shifts.Load<uint>(min(s_171_416, 2097151u) * 4);
-                                            uint tl_204_32 = _50.Load<uint>(((((_204 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                            uint tl_204_32 = _50.Load<uint>(((tableByteOffset(_204, 32u)) >> 2u) * 4 + 0);
                                             uint s_204_32 = min(tl_204_32, NULL_SLOT);
                                             ByteAddressBuffer h_srv_raw_204_32 = heap_srv_raw(s_204_32);
                                             h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, (_25855 >> 2u) * 4 + 0), asuint(asfloat(h_srv_raw_204_32.Load<uint>((((_25822 * 68u) + 24u) >> 2u) * 4 + 0))));
@@ -11631,7 +11631,7 @@ void comp_main()
                                     precise float _28913 = _28912 + _28862;
                                     precise float _28915 = _28912 + _28872;
                                     precise float _28919 = _28912 + _28852;
-                                    uint tl_171_544 = _50.Load<uint>(((((_171 + 544u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                    uint tl_171_544 = _50.Load<uint>(((tableByteOffset(_171, 544u)) >> 2u) * 4 + 0);
                                     uint s_171_544 = min(tl_171_544, NULL_SLOT);
                                     RWTexture2D<float4> h_rwtex2d_171_544 = heap_rwtex2d(s_171_544);
                                     h_rwtex2d_171_544[uint2(_244, _245)] = asfloat((((((0.0f <= asfloat(_28822)) ? 0u : 512u) | uint(!(0.0f <= asfloat(_28823)))) | ((0.0f <= asfloat(_28821)) ? 0u : 262144u)) | (510u & asuint(_28919))) | (4294704128u & (((asuint(_28915) << 18u) | ((_28911 << 4u) + 268435456u)) | (asuint(_28913) << 9u)))).xxxx;
@@ -11687,7 +11687,7 @@ void comp_main()
                         uint _31336;
                         if (_31321)
                         {
-                            uint tl_171_576 = _50.Load<uint>(((((_171 + 576u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                            uint tl_171_576 = _50.Load<uint>(((tableByteOffset(_171, 576u)) >> 2u) * 4 + 0);
                             uint s_171_576 = min(tl_171_576, NULL_SLOT);
                             RWTexture2D<float4> h_rwtex2d_171_576 = heap_rwtex2d(s_171_576);
                             h_rwtex2d_171_576[uint2(_244, _245)] = float4(asfloat(_24994), h_rwtex2d_171_576[uint2(_244, _245)].yzw);
@@ -11716,7 +11716,7 @@ void comp_main()
                             uint _29182;
                             uint _29183;
                             uint _29184;
-                            uint tl_171_512 = _50.Load<uint>(((((_171 + 512u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                            uint tl_171_512 = _50.Load<uint>(((tableByteOffset(_171, 512u)) >> 2u) * 4 + 0);
                             uint s_171_512 = min(tl_171_512, NULL_SLOT);
                             RWBuffer<float4> h_rwbuf_171_512 = heap_rwbuf(s_171_512);
                             if (_29049)
@@ -11739,7 +11739,7 @@ void comp_main()
                                 h_rwbuf_171_512[min(_29048, 134217727u)] = asfloat(_29158).xxxx;
                                 h_rwbuf_171_512[min((1u + _29048), 134217727u)] = asfloat(((130048u & (_24483 << 10u)) | (_24475 << 17u)) | _29143).xxxx;
                                 h_rwbuf_171_512[min((2u + _29048), 134217727u)] = asfloat(((((((0u != _24481) ? 2147483648u : 0u) | ((0u != _24478) ? 1073741824u : 0u)) | uint((_29052 == 0.0f) ? 0.0f : _29053)) | (268433408u & (_24479 << 11u))) | ((0u != _24477) ? 536870912u : 0u)) | ((0u != _28977) ? 268435456u : 0u)).xxxx;
-                                uint tl_171_448 = _50.Load<uint>(((((_171 + 448u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                uint tl_171_448 = _50.Load<uint>(((tableByteOffset(_171, 448u)) >> 2u) * 4 + 0);
                                 uint s_171_448 = min(tl_171_448, NULL_SLOT);
                                 RWBuffer<float4> h_rwbuf_171_448 = heap_rwbuf(s_171_448);
                                 h_rwbuf_171_448[min(uint(_29043), 134217727u)] = asfloat(_24472).xxxx;
@@ -11786,7 +11786,7 @@ void comp_main()
                                                 uint _29229 = uint(_29227);
                                                 uint _29230 = uint(_29228);
                                                 uint _29245;
-                                                uint tl_204_4224 = _50.Load<uint>(((((_204 + 4224u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                uint tl_204_4224 = _50.Load<uint>(((tableByteOffset(_204, 4224u)) >> 2u) * 4 + 0);
                                                 bool cbp_204_4224 = (tl_204_4224 >> 31u) != 0u;
                                                 uint cbo_204_4224 = cbp_204_4224 ? (tl_204_4224 << 4u) : 0u;
                                                 uint cbs_204_4224 = min((cbp_204_4224 ? HEAP_VIEW_SLOT : tl_204_4224), NULL_SLOT);
@@ -11799,12 +11799,12 @@ void comp_main()
                                                 {
                                                     _29245 = asuint(cbv_row(cb_204_4224, cbo_204_4224, 147u)).x;
                                                 }
-                                                uint tl_204_4000 = _50.Load<uint>(((((_204 + 4000u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                uint tl_204_4000 = _50.Load<uint>(((tableByteOffset(_204, 4000u)) >> 2u) * 4 + 0);
                                                 uint s_204_4000 = min(tl_204_4000, NULL_SLOT);
                                                 Texture2D<float4> h_tex2d_204_4000 = heap_tex2d(s_204_4000);
                                                 float4 _29273 = h_tex2d_204_4000.Load(int3(uint2(_29229, _29230), 0u));
                                                 float _29275 = _29273.x;
-                                                uint tl_204_2432 = _50.Load<uint>(((((_204 + 2432u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                uint tl_204_2432 = _50.Load<uint>(((tableByteOffset(_204, 2432u)) >> 2u) * 4 + 0);
                                                 uint s_204_2432 = min(tl_204_2432, NULL_SLOT);
                                                 Texture2D<float4> h_tex2d_204_2432 = heap_tex2d(s_204_2432);
                                                 float4 _29276 = h_tex2d_204_2432.Load(int3(uint2(_29229, _29230), 0u));
@@ -11827,7 +11827,7 @@ void comp_main()
                                                     }
                                                     else
                                                     {
-                                                        uint tl_204_896 = _50.Load<uint>(((((_204 + 896u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                        uint tl_204_896 = _50.Load<uint>(((tableByteOffset(_204, 896u)) >> 2u) * 4 + 0);
                                                         uint s_204_896 = min(tl_204_896, NULL_SLOT);
                                                         ByteAddressBuffer h_srv_raw_204_896 = heap_srv_raw(s_204_896);
                                                         uint sh_204_896 = view_shifts.Load<uint>(min(s_204_896, 2097151u) * 4);
@@ -11887,7 +11887,7 @@ void comp_main()
                             bool _29422 = 65535u == _29416;
                             uint _29436;
                             uint _29437;
-                            uint tl_171_608 = _50.Load<uint>(((((_171 + 608u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                            uint tl_171_608 = _50.Load<uint>(((tableByteOffset(_171, 608u)) >> 2u) * 4 + 0);
                             uint s_171_608 = min(tl_171_608, NULL_SLOT);
                             RWTexture2D<float4> h_rwtex2d_171_608 = heap_rwtex2d(s_171_608);
                             if (_29422)
@@ -11993,7 +11993,7 @@ void comp_main()
                 if (firstbitlow(WaveActiveBallot(_29467).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _29492;
-                    uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_171_352 = _50.Load<uint>(((tableByteOffset(_171, 352u)) >> 2u) * 4 + 0);
                     uint s_171_352 = min(tl_171_352, NULL_SLOT);
                     RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
@@ -12037,7 +12037,7 @@ void comp_main()
                 if (firstbitlow(WaveActiveBallot(_29517).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _29542;
-                    uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_171_480 = _50.Load<uint>(((tableByteOffset(_171, 480u)) >> 2u) * 4 + 0);
                     uint s_171_480 = min(tl_171_480, NULL_SLOT);
                     RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
