@@ -615,6 +615,8 @@ struct Lower<'a> {
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
     batch_slots: Option<(u32, u32)>,
+    /// Four adjacent LDS words for one wave's flags and values, if reserved.
+    first_pair: Option<u32>,
     lane_batch: HashMap<(usize, usize), V>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
@@ -2817,6 +2819,7 @@ impl<'a> Lower<'a> {
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
+        let mut first_pair = None;
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -2954,6 +2957,16 @@ impl<'a> Lower<'a> {
                                 // (none for host waves on their own, which exchange nothing)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
+                                    // Shade runs exactly one console wave. Keep the two
+                                    // normal exchange slots and reserve two more before
+                                    // any other scratch (including wave_base's counter).
+                                    if group == 64 && !LOCAL_WAVES.get()
+                                        && super::by_hash::current_hash() == 0xa53a_7977_fe76_2268
+                                        && super::shader_opt() & super::bitcode::opt::FIRST != 0
+                                    {
+                                        first_pair = Some(s.lds_dwords);
+                                        s.lds_dwords += 2;
+                                    }
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
                                 // by hash: a dword for each lane read of the block that has
@@ -3118,6 +3131,7 @@ impl<'a> Lower<'a> {
             own_bits,
             exchange,
             clane: None,
+            first_pair,
             pair: None,
             halves,
             wave_base: None,
@@ -5574,9 +5588,40 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
+    /// The flag and the selected bits are both ready before the first
+    /// exchange. Publish them together in disjoint slots. The closing
+    /// barrier still protects reuse of all four words on the next round.
+    fn exchange_first(&mut self, base: u32, has: V, mine: V) -> ((V, V), (V, V)) {
+        let c = self.cur;
+        // The slot addresses are invariant across all ten guarded reads.
+        let entry = self.s.entry;
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(entry, Bin::LShr, cl, five);
+        let lds = self.s.lds();
+        for (offset, word) in [(base, has), (base + 2, mine)] {
+            let start = self.s.m.i32(offset);
+            let index = self.s.m.bin(entry, Bin::Add, start, half);
+            let ptr = self.s.m.element(entry, lds, index);
+            self.s.m.store(c, ptr, word);
+        }
+        self.group_sync(c);
+        let [a, b, x, y] = [0, 1, 2, 3].map(|offset| {
+            let index = self.s.m.i32(base + offset);
+            let ptr = self.s.m.element(entry, lds, index);
+            self.s.m.load(c, ptr)
+        });
+        self.group_sync(c);
+        ((a, b), (x, y))
+    }
+
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
     /// block): a group of several console waves has a pair for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
+        // One console wave in the entire group, so wave index is always 0.
+        if self.first_pair == Some(slot) {
+            return self.s.m.i32(slot);
+        }
         if let Some(v) = self.pair {
             return v;
         }
@@ -11261,8 +11306,10 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = match self.first_pair {
+                            Some(base) => self.exchange_first(base, has, mine),
+                            None => (self.exchange_halves(c, has), self.exchange_halves(c, mine)),
+                        };
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);

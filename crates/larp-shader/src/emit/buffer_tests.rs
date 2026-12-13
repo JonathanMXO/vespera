@@ -821,6 +821,40 @@ mod gpu {
         0xBF80_0000 | 8 << 16 | skip
     }
 
+    /// Make a real split wave, then choose a first lane from either
+    /// half. No two lanes race to store the final result.
+    #[test]
+    #[ignore = "requires a native wave32 D3D12 device"]
+    fn first_lane_paired_exchange_on_hardware() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        let old = lower::TEST_HOST_WAVE32.replace(Some(true));
+        for lane in [1, 31, 32, 63] {
+            let body = [
+                0xD760_0010, 256 | (128 << 9), // v_readlane_b32 s16, v0, 0: require wave exchange
+                v_cmp_eq_v0(lane), s_and_saveexec_vcc64(20),
+                vop1(2, 17, vgpr(0)), // v_readfirstlane_b32 s17, v0
+                s_or_exec64(20),
+                v_cmp_eq_v0(0), s_and_saveexec_vcc64(22),
+                vop1(1, 0, sgpr(17)),
+            ];
+            let build = |hash| {
+                let _hash = super::super::by_hash::enter_hash(hash);
+                let (cs, ops) = super::super::shader::recording(|| build_cs_with(&body, false, [64, 1, 1], true, false));
+                (cs, ops.iter().filter(|s| *s == "barrier").count())
+            };
+            let (reference, before) = build(0);
+            let (shader, after) = build(0xa53a_7977_fe76_2268);
+            let saved = if super::super::shader_opt() & super::super::bitcode::opt::FIRST != 0 { 2 } else { 0 };
+            assert_eq!(before, after + saved);
+            for cs in [&reference, &shader] {
+                let got = run(&host, cs, &[[0; 4]], None).expect("dispatch");
+                assert_eq!(got, [lane]);
+            }
+        }
+        lower::TEST_HOST_WAVE32.set(old);
+    }
+
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
