@@ -2812,6 +2812,16 @@ fn keyboard_right_stick(cfg: &Bindings, on: impl Fn(&[u8]) -> f32) -> (f32, f32)
     normalize_unit_circle(on(&cfg.rs_right) - on(&cfg.rs_left), on(&cfg.rs_up) - on(&cfg.rs_down))
 }
 
+// Keyboard-only fine control for two-stick prompts. The modifier alone
+// still operates the mouse. Releasing it restores the full circle at once.
+fn fine_sticks(enabled: bool, left: (f32, f32), right: (f32, f32)) -> Option<((f32, f32), (f32, f32))> {
+    if !enabled || right == (0.0, 0.0) {
+        return None;
+    }
+    let half = |(x, y): (f32, f32)| (x * 0.5, y * 0.5);
+    Some((half(left), half(right)))
+}
+
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
@@ -3511,7 +3521,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     let rs_keys = keyboard_right_stick(&cfg, |vks| f32::from(any_bound_vk_held(keys, mb, vks)));
     let rs_keys_active = rs_keys.0 != 0.0 || rs_keys.1 != 0.0;
-    if rx == 0.0 && ry == 0.0 {
+    let fine = fine_sticks(
+        rs_mouse_held && !map_open && !wheel_open && !flying && !driving && left_drag.is_none() && right_drag.is_none(),
+        (left_x, left_y),
+        rs_keys,
+    );
+    if let Some((left, right)) = fine {
+        (left_x, left_y) = left;
+        (rx, ry) = right;
+    } else if rx == 0.0 && ry == 0.0 {
         (rx, ry) = rs_keys;
     }
 
@@ -3526,7 +3544,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (left_x, left_y) = normalize_unit_circle(kx, ky);
     }
 
-    if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+    if fine.is_none() && !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
         let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_WALK_SCALE,
             bits => f32::from_bits(bits),
@@ -4015,6 +4033,17 @@ mod tests {
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
+    }
+
+    #[test]
+    fn fine_sticks_are_momentary_and_need_a_keyboard_direction() {
+        let left = normalize_unit_circle(1.0, -1.0);
+        assert!(fine_sticks(false, left, (1.0, 0.0)).is_none());
+        assert!(fine_sticks(true, left, (0.0, 0.0)).is_none());
+        let (l, r) = fine_sticks(true, left, (-1.0, 0.0)).unwrap();
+        assert!((l.0.hypot(l.1) - 0.5).abs() < 1e-6);
+        assert_eq!(r, (-0.5, 0.0));
+        assert_eq!(fine_sticks(true, (0.0, 0.0), left).unwrap().1, l);
     }
 
     #[test]

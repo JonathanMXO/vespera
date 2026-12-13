@@ -588,6 +588,10 @@ namespace Larp
             StickKeys sample = StickKeys.Practice();
             var both = new HashSet<int> { 'W','A','L','K' };
             Same("practice sticks independent", (sample.Vector("",both).X < 0 && sample.Vector("rs_",both).Y > 0).ToString(),"True");
+            var fine = new HashSet<int> { 'W', 'L', 18 };
+            Same("fine sticks", (sample.Vector("", fine).Y == -0.5f && sample.Vector("rs_", fine).X == 0.5f).ToString(), "True");
+            fine.Remove('L');
+            Same("modifier alone", (sample.Vector("", fine).Y == -1).ToString(), "True");
             Same("exercise has no configuration path",string.IsNullOrEmpty(sample.FileName).ToString(),"True");
             both.Clear();
             Same("release centers right", sample.Vector("rs_",both).IsEmpty.ToString(),"True");

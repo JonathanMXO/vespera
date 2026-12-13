@@ -65,6 +65,7 @@ namespace Larp
                 demo.Names[directions[i]] = new List<string> { keys[i].ToString() };
                 demo.Labels[directions[i]] = keys[i].ToString();
             }
+            demo.Codes["mouse"] = new List<int> { 0x12 };
             return demo;
         }
 
@@ -108,6 +109,12 @@ namespace Larp
             Func<string, int> on = k => Codes[prefix + k].Exists(c => ControlActions.KeyHeld(c, held)) ? 1 : 0;
             float x = on("right") - on("left"), y = on("down") - on("up");
             float divisor = Math.Max(1, (float)Math.Sqrt(x*x + y*y));
+            if (Codes["mouse"].Exists(c => ControlActions.KeyHeld(c, held)) &&
+                !held.Contains(9) && !held.Contains(13))
+            {
+                Func<string, bool> down = k => Codes["rs_" + k].Exists(c => ControlActions.KeyHeld(c, held));
+                if (down("left") != down("right") || down("up") != down("down")) divisor *= 2;
+            }
             return new PointF(x / divisor, y / divisor);
         }
     }
@@ -367,7 +374,7 @@ namespace Larp
     // A place's actions, each lit while one of its keys, mouse buttons or its pad control is held.
     sealed class ActionGrid : Control
     {
-        public StickKeys Layout;
+        public new StickKeys Layout;
         public List<GameAction> Rows = new List<GameAction>();
         public int Device;   // 0 keyboard and mouse, 1 Xbox, 2 PlayStation
         public bool Sticks;
@@ -864,8 +871,8 @@ namespace Larp
             string text;
             if (names.Count > 0) text = "→  " + string.Join("   ·   ", names.ToArray());
             else if (grid.Sticks)
-                text = layout.Profile == "practice" ? L.T("Usa WASD e IJKL a la vez. Suelta las teclas para volver al centro.")
-                    : L.F("Paso suave · {0}     Arrastre izquierdo · {1}     Arrastre derecho · {2}     Ratón al stick derecho · {3}",
+                text = layout.Profile == "practice" ? L.T("WASD + IJKL para equilibrar. Mantén Alt con IJKL para mover ambos sticks al 50 %.")
+                    : L.F("Paso · {0}    Arrastre I/D · {1}/{2}    {3} + ratón · stick D    {3} + teclas del stick D · 50 %",
                         layout.Labels["walk"], layout.Labels["left_drag"], layout.Labels["right_drag"], layout.Labels["mouse"]);
             else if (held.Count > 0) text = L.F("{0}: sin acción aquí", HeldName());
             else if (grid.Device > 0 && poll.Enabled && slot < 0) text = L.T("Conecta un mando para probar sus botones. Uno de PlayStation funciona con Steam Input o DS4Windows.");
