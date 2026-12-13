@@ -8268,8 +8268,10 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        let mut index = FastMap::default();
+        let mut find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(i) = mip_position(seen, &mut index, key, |s| std::sync::Arc::as_ptr(&s.hosted) as usize) {
                 return Some(i);
             }
             // (Made here: timed and counted apart.)
@@ -8281,7 +8283,7 @@ impl Host {
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
-        }
+        };
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
@@ -8310,7 +8312,8 @@ impl Host {
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 tex_count(tex::MIP_BARRIERS, 1);
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             tex_count(tex::MIP_COPIES, copies.len() as u64);
                             tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
@@ -8336,7 +8339,8 @@ impl Host {
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 tex_count(tex::MIP_BARRIERS, 1);
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             tex_count(tex::MIP_COPIES, subresources.len() as u64);
                             tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
@@ -14554,7 +14558,7 @@ impl Meter {
         let build = build_name();
         let prefix = if caption.is_empty() { "Vespera" } else { " | Vespera" };
         let tag = if build == "dev" { String::new() } else { format!(" {build}") };
-        let text = format!("{prefix}{tag} · {fps:.0} fps · {ms:.1} ms · {draws:.0} draws");
+        let text = format!("{prefix}{tag} Â· {fps:.0} fps Â· {ms:.1} ms Â· {draws:.0} draws");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -16505,6 +16509,47 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+// Small drains see few distinct textures. For larger ones, index only
+// successful appends, in first-use order. The slice keeps every Arc alive
+// until the drain ends. A failed allocation must be retried on the next op.
+fn mip_position<T>(
+    seen: &[T],
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    identity: impl Fn(&T) -> usize,
+) -> Option<usize> {
+    if seen.len() < 64 {
+        return seen.iter().position(|s| identity(s) == key);
+    }
+    let first = index.len();
+    if first == 0 {
+        index.reserve(seen.len() * 2);
+    }
+    for (offset, s) in seen[first..].iter().enumerate() {
+        index.insert(identity(s), first + offset);
+    }
+    index.get(&key).copied()
+}
+
+#[test]
+fn mip_positions_match_linear_drain_through_retries_and_reuse() {
+    let mut index = FastMap::default();
+    let mut seen = Vec::new();
+    for n in 0..4096 {
+        let key = (n * 47 % 271) * 128;
+        let pos = mip_position(&seen, &mut index, key, |s| *s);
+        assert_eq!(pos, seen.iter().position(|&s| s == key));
+        if seen.len() < 64 {
+            assert_eq!(index.capacity(), 0);
+        }
+        if pos.is_none() && n % 5 != 0 {
+            seen.push(key);
+        }
+    }
+    assert_eq!(seen.len(), 271);
+    assert_eq!(index.len(), seen.len());
 }
 
 pub(crate) fn transition(
