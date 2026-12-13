@@ -4200,12 +4200,12 @@ impl State {
                 }
                 self.sent.forget(true, param);
             }
-            _ if crate::cardzones::times()
-                && p.stages.first().is_some_and(|stage| stage.shader.hash == crate::cardzones::irradiance::SKY) =>
-            {
+            _ if crate::cardzones::times() && !p.stages.is_empty() => {
                 let groups = u64::from(x) * u64::from(y) * u64::from(z);
                 // SAFETY: the same bound direct dispatch, issued once even if queries are unavailable.
-                crate::cardzones::irradiance::sky(list, groups, || unsafe { list.list.Dispatch(x, y, z) });
+                crate::cardzones::irradiance::direct(list, &p.stages[0].shader.hash, groups, || unsafe {
+                    list.list.Dispatch(x, y, z)
+                });
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },

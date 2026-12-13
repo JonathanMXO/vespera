@@ -11,14 +11,29 @@ use windows::Win32::Graphics::Direct3D12::{
 
 // Dimensions checked against both emitted waves and the installed ray replacement.
 // The sky pass is direct and is an independent check on CSInvocations.
-const INDIRECT: [(&str, u64); 4] = [
+const PRIMARY: (&str, u64) = ("2fe078146e7045ff", 32);
+const SORT: (&str, u64) = ("f1eff11f31566a6e", 64);
+const INDIRECT: [(&str, u64); 6] = [
     ("d1644714f77a1cc1", 64), // RadianceCopy, 8 x 8
     ("a53a7977fe762268", 64), // Shade
     ("c519f7a7946e3702", 64), // GatherCopy
     ("b58eb3ca6ee46427", 32), // GatherVBuffer_WithFar
+    PRIMARY, SORT,
 ];
 pub(crate) const SKY: &str = "cf7a9d328289d2a8"; // 8 x 8
-pub(super) const COUNT: usize = INDIRECT.len() + 1;
+// Keep direct and indirect populations distinct, including when both
+// use the same program. Dimensions checked in both emitted wave sizes.
+const DIRECT: [(&str, u64); 3] = [(SKY, 64), PRIMARY, SORT];
+pub(super) const COUNT: usize = INDIRECT.len() + DIRECT.len();
+
+fn program(i: usize) -> (&'static str, u64, &'static str) {
+    if let Some(&(hash, n)) = INDIRECT.get(i) {
+        (hash, n, "indirect")
+    } else {
+        let (hash, n) = DIRECT[i - INDIRECT.len()];
+        (hash, n, "direct")
+    }
+}
 // Bind samples and GPU samples are independent: correlate by frame window
 // only. Keep the hot path outside CARD_TIMES free of sample counters.
 pub(crate) struct Trace {
@@ -118,8 +133,12 @@ pub(crate) fn execute(
     }
 }
 
-pub(crate) fn sky(list: &HostList, groups: u64, issue: impl FnOnce()) {
-    sample(list, Sample { program: INDIRECT.len(), direct: Some(groups), ..Sample::default() }, issue);
+pub(crate) fn direct(list: &HostList, hash: &str, groups: u64, issue: impl FnOnce()) {
+    if let Some(i) = DIRECT.iter().position(|&(h, _)| h == hash) {
+        sample(list, Sample { program: INDIRECT.len() + i, direct: Some(groups), ..Sample::default() }, issue);
+    } else {
+        issue();
+    }
 }
 
 fn sample(list: &HostList, s: Sample, issue: impl FnOnce()) {
@@ -190,7 +209,7 @@ pub(super) struct Stats {
 
 impl Stats {
     fn add(&mut self, s: Sample, calls: u64, start: u64, end: u64) {
-        let threads = INDIRECT.get(s.program).map_or(64, |&(_, n)| n);
+        let (_, threads, _) = program(s.program);
         let groups = calls / threads;
         if !calls.is_multiple_of(threads) || end < start || groups > 65535_u64.pow(3)
             || s.direct.is_some_and(|expected| expected != groups)
@@ -230,7 +249,7 @@ pub(super) fn collect(stamps: &Stamps, totals: &mut [Stats; COUNT]) {
 
 pub(super) fn report(queue: usize, totals: &[Stats; COUNT], ms: impl Fn(u64) -> f64) {
     for (i, s) in totals.iter().enumerate() {
-        let (hash, mode) = INDIRECT.get(i).map_or((SKY, "direct"), |&(hash, _)| (hash, "indirect"));
+        let (hash, _, mode) = program(i);
         if s.active + s.zero + s.invalid == 0 {
             continue;
         }
@@ -252,13 +271,13 @@ mod tests {
 
     #[test]
     fn gather_groups_use_shader_dimensions_and_sky_detects_bad_counts() {
-        for (program, threads) in [(2, 64), (3, 32), (4, 64)] {
+        for (program, threads) in [(2, 64), (3, 32), (4, 32), (5, 64), (6, 64), (7, 32), (8, 64)] {
             let mut stats = Stats::default();
-            let sample = Sample { program, direct: (program == 4).then_some(384), ..Sample::default() };
+            let sample = Sample { program, direct: (program >= INDIRECT.len()).then_some(384), ..Sample::default() };
             stats.add(sample, threads * 384, 4, 91);
             stats.add(sample, threads * 384 - 1, 4, 91);
             assert_eq!((stats.active, stats.groups, stats.invalid), (1, 384, 1));
-            if program == 4 {
+            if program >= INDIRECT.len() {
                 stats.add(sample, threads * 383, 0, 1);
                 assert_eq!((stats.groups, stats.invalid), (384, 2));
             }
@@ -363,7 +382,7 @@ mod tests {
                     });
                 }
                 for _ in 0..5 {
-                    let sample = Sample { program: 4, direct: Some(384), ..Sample::default() };
+                    let sample = Sample { program: INDIRECT.len(), direct: Some(384), ..Sample::default() };
                     record(&list, stamps, sample, || {
                         issued += 1;
                         // SAFETY: same live root and 8x8 test pipeline as above.
@@ -386,7 +405,7 @@ mod tests {
             let marks = zones.marks();
             let mut stats = std::array::from_fn(|_| Stats::default());
             collect(marks.stamps.as_ref().unwrap(), &mut stats);
-            assert_eq!((stats[4].groups, stats[4].invalid), (4 * 384, 0));
+            assert_eq!((stats[INDIRECT.len()].groups, stats[INDIRECT.len()].invalid), (4 * 384, 0));
             for s in &stats[..2] {
                 assert_eq!((s.active, s.zero, s.counted, s.groups, s.invalid), (1, 1, 1, 30, 0));
             }
