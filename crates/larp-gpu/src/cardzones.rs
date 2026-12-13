@@ -95,6 +95,8 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+pub(crate) mod irradiance;
+
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -183,8 +185,9 @@ struct Stamps {
     back: ID3D12Resource,
     /// `back`, mapped for as long as it lives.
     at: *const u64,
-    /// The heap's timestamps: the bytes of half of `back`, over 8.
+    /// Timestamp capacity of each regular resolve, excluding probe space.
     count: u32,
+    irradiance: irradiance::Queries,
 }
 
 /// A place in a list where its work became another kind.
@@ -264,6 +267,9 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        if let Some(stamps) = m.stamps.as_mut() {
+            stamps.irradiance.reset();
+        }
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -278,7 +284,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
+        Width: u64::from(count) * 16 + if times() { irradiance::EXTRA_BYTES } else { 0 },
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -287,11 +293,12 @@ fn stamps(count: u32) -> Option<Stamps> {
         ..Default::default()
     };
     let mut at = std::ptr::null_mut();
+    let capacity = count + if times() { irradiance::EXTRA_TIMES } else { 0 };
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
         device
             .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: capacity, NodeMask: 0 },
                 &mut heap,
             )
             .ok()?;
@@ -301,7 +308,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, irradiance: Default::default() })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -405,6 +412,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
+    irradiance::resolve(list, stamps);
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
 
@@ -792,7 +800,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        sum(queue, &m.marks, t, Some(stamps));
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -846,12 +854,21 @@ struct Sum {
 }
 
 /// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+#[derive(Default)]
+struct Totals {
+    by_name: std::collections::HashMap<String, Sum>,
+    irradiance: [irradiance::Stats; 2],
+}
+static SUMS: [Mutex<Option<Totals>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+fn sum(queue: usize, marks: &[Mark], t: &[u64], stamps: Option<&Stamps>) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    let totals = sums.get_or_insert_with(Default::default);
+    if let Some(stamps) = stamps {
+        irradiance::collect(stamps, &mut totals.irradiance);
+    }
+    let sums = &mut totals.by_name;
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -1013,13 +1030,14 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(Totals { by_name: sums, irradiance }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        irradiance::report(queue, &irradiance, ms);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
@@ -1268,7 +1286,7 @@ mod owner_landed_tests {
     /// The sum under `name` on the graphics queue, if a list landed one.
     fn summed(name: &str) -> Option<Sum> {
         let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
-        sums.as_ref().and_then(|sums| sums.get(name).copied())
+        sums.as_ref().and_then(|sums| sums.by_name.get(name).copied())
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
@@ -1405,8 +1423,8 @@ mod work_tests {
             mark("draws: b", &[]),
             mark("compute a", &[None, Some(u64::MAX)]),
         ];
-        sum(1, &marks, &[0, 10, 20, 30]);
-        let sums = SUMS[1].lock().unwrap().take().unwrap();
+        sum(1, &marks, &[0, 10, 20, 30], None);
+        let sums = SUMS[1].lock().unwrap().take().unwrap().by_name;
         assert_eq!(sums["draws: b"].work, Work::NONE, "a kind that dispatched nothing has no work");
         // Its time and its dispatches are one entry, taken by a report at once.
         let a = sums["compute a"];

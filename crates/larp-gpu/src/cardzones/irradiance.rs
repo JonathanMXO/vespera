@@ -1,0 +1,305 @@
+//! Time individual indirect irradiance passes and count work actually run.
+//! A query encloses only ExecuteIndirect. Never read or copy its arguments.
+use super::{HostList, Stamps, times};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_QUERY_DATA_PIPELINE_STATISTICS as Data,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS as STATS, D3D12_QUERY_TYPE_TIMESTAMP as TIME,
+    ID3D12GraphicsCommandList, ID3D12QueryHeap,
+};
+
+// RadianceCopy [8,8,1] and Shade [64,1,1]. Independent of wave size.
+const PROGRAMS: [&str; 2] = ["d1644714f77a1cc1", "a53a7977fe762268"];
+const THREADS: u64 = 64;
+const SLOTS: u32 = 4;
+pub(super) const EXTRA_TIMES: u32 = SLOTS * 2;
+const TIME_BYTES: u64 = EXTRA_TIMES as u64 * 8;
+pub(super) const EXTRA_BYTES: u64 = TIME_BYTES + SLOTS as u64 * size_of::<Data>() as u64;
+const _: () = assert!(size_of::<Data>() % 8 == 0);
+// Odd interval samples both positions of Shade's pair.
+static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    program: usize,
+    buffer: u64,
+    offset: u64,
+    counted: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Queries {
+    heap: Option<ID3D12QueryHeap>,
+    samples: Vec<Sample>,
+    unavailable: bool,
+}
+
+impl Queries {
+    pub(super) fn reset(&mut self) {
+        self.samples.clear();
+    }
+}
+
+fn heap(list: &ID3D12GraphicsCommandList) -> Option<ID3D12QueryHeap> {
+    // SAFETY: the list is live, the output pointer is ours.
+    if unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return None;
+    }
+    let device = &crate::host::host_if_initialized()?.device;
+    let mut heap = None;
+    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: SLOTS, NodeMask: 0 };
+    // SAFETY: nonzero count, direct list, and an owned out parameter.
+    unsafe { device.CreateQueryHeap(&desc, &mut heap).ok()? };
+    heap
+}
+
+/// The ordinary path records exactly the same command, including its
+/// count buffer. No query on split or multiple records.
+#[inline]
+pub(crate) fn execute(
+    list: &HostList, hash: &str, buffer: u64, offset: u64, counted: bool, issue: impl FnOnce(),
+) {
+    if times() && let Some(program) = PROGRAMS.iter().position(|&h| h == hash)
+        && SEEN[program].fetch_add(1, Ordering::Relaxed).is_multiple_of(17)
+    {
+        let mut marks = list.zones.marks();
+        if marks.on && !marks.marks.is_empty() && let Some(stamps) = marks.stamps.as_mut() {
+            record(&list.list, stamps, Sample { program, buffer, offset, counted }, issue);
+            return;
+        }
+    }
+    issue();
+}
+
+fn record(list: &ID3D12GraphicsCommandList, stamps: &mut Stamps, sample: Sample, issue: impl FnOnce()) {
+    let q = &mut stamps.irradiance;
+    let slot = q.samples.len() as u32;
+    if slot >= SLOTS || q.unavailable || !times() {
+        return issue();
+    }
+    if q.heap.is_none() {
+        q.heap = heap(list);
+    }
+    let Some(stats) = &q.heap else {
+        q.unavailable = true;
+        return issue();
+    };
+    let first = stamps.count + slot * 2;
+    // SAFETY: slot < SLOTS, two dedicated timestamps per slot. The
+    // recorder owns the list. No root state or resource state changes.
+    unsafe {
+        list.BeginQuery(stats, STATS, slot);
+        list.EndQuery(&stamps.heap, TIME, first);
+    }
+    issue();
+    // SAFETY: paired with the begin above, and inside the timestamp tail.
+    unsafe {
+        list.EndQuery(&stamps.heap, TIME, first + 1);
+        list.EndQuery(stats, STATS, slot);
+    }
+    q.samples.push(sample);
+}
+
+pub(super) fn resolve(list: &ID3D12GraphicsCommandList, stamps: &Stamps) {
+    let q = &stamps.irradiance;
+    let n = q.samples.len() as u32;
+    let Some(stats) = q.heap.as_ref().filter(|_| n > 0) else { return };
+    let tail = u64::from(stamps.count) * 16;
+    // SAFETY: resolve only ended queries, after BOTH normal timestamp
+    // regions. Aligned destinations in the same COPY_DEST readback.
+    unsafe {
+        list.ResolveQueryData(&stamps.heap, TIME, stamps.count, 2 * n, &stamps.back, tail);
+        list.ResolveQueryData(stats, STATS, 0, n, &stamps.back, tail + TIME_BYTES);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Stats {
+    active: u64,
+    zero: u64,
+    counted: u64,
+    invalid: u64,
+    groups: u64,
+    ticks: u64,
+    zero_ticks: u64,
+    slowest: Option<(u64, u64, Sample)>,
+}
+
+impl Stats {
+    fn add(&mut self, s: Sample, calls: u64, start: u64, end: u64) {
+        if !calls.is_multiple_of(THREADS) || end < start || calls / THREADS > 65535_u64.pow(3) {
+            self.invalid += 1;
+            return;
+        }
+        self.counted += u64::from(s.counted);
+        let ticks = end - start;
+        let groups = calls / THREADS;
+        if groups == 0 {
+            self.zero += 1;
+            self.zero_ticks += ticks;
+            return;
+        }
+        self.active += 1;
+        self.groups = self.groups.saturating_add(groups);
+        self.ticks += ticks;
+        if self.slowest.is_none_or(|(old, ..)| ticks > old) {
+            self.slowest = Some((ticks, groups, s));
+        }
+    }
+}
+
+/// Called with the list's fence complete, under the normal sums lock.
+pub(super) fn collect(stamps: &Stamps, totals: &mut [Stats; 2]) {
+    for (k, &s) in stamps.irradiance.samples.iter().enumerate() {
+        // SAFETY: the list completed both resolves into its mapped tail.
+        // Each statistic starts at an 8-byte boundary. Read CSInvocations only.
+        let (calls, start, end) = unsafe {
+            let tail = stamps.at.add(stamps.count as usize * 2);
+            let ptr = tail.add(EXTRA_TIMES as usize).cast::<Data>().add(k);
+            ((*ptr).CSInvocations, *tail.add(2 * k), *tail.add(2 * k + 1))
+        };
+        totals[s.program].add(s, calls, start, end);
+    }
+}
+
+pub(super) fn report(queue: usize, totals: &[Stats; 2], ms: impl Fn(u64) -> f64) {
+    for (hash, s) in PROGRAMS.into_iter().zip(totals) {
+        if s.active + s.zero + s.invalid == 0 {
+            continue;
+        }
+        let (ticks, groups, a) = s.slowest.unwrap_or_default();
+        tracing::info!(
+            "irradiance indirect sample queue={queue} compute {hash} active={} zero={} counted={} invalid={} \
+             groups={} active_ms={:.5} zero_ms={:.5} slowest_groups={groups} slowest_ms={:.5} args={}+{}",
+            s.active, s.zero, s.counted, s.invalid, s.groups, ms(s.ticks), ms(s.zero_ticks), ms(ticks), a.buffer, a.offset
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::core::s;
+
+    #[test]
+    fn empty_and_invalid_queries_do_not_distort_active_cost() {
+        let mut s = Stats::default();
+        let sample = Sample { counted: true, buffer: 15, ..Sample::default() };
+        s.add(sample, 64 * 31, 0, 42);
+        s.add(sample, 0, 42, 120);
+        s.add(sample, 65, 120, 300);
+        s.add(sample, 64, 10, 5);
+        s.add(sample, u64::MAX - 63, 0, 999);
+        s.add(Sample::default(), 64 * 4, 0, 22);
+        assert_eq!((s.active, s.zero, s.invalid, s.counted), (2, 1, 3, 2));
+        assert_eq!((s.groups, s.ticks, s.zero_ticks), (35, 64, 78));
+        let (ticks, groups, a) = s.slowest.unwrap();
+        assert_eq!((ticks, groups, a.buffer), (42, 31, 15));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 and LARP_CARD_TIMES=1, run alone"]
+    fn irradiance_queries_follow_indirect_work_and_list_reuse() {
+        assert!(times());
+        let host = crate::host::host().expect("D3D12");
+        let device = &host.device;
+        let root = crate::host::root_signature_from_params(device, &[
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ]).unwrap();
+        let code = crate::host::compile(
+            "RWByteAddressBuffer dst : register(u0); [numthreads(8,8,1)] void main() { dst.InterlockedAdd(0, 1); }",
+            s!("main"), s!("cs_5_1"),
+        ).unwrap();
+        let mut pipeline = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: live shader code, signature and owned out parameters.
+        let (pso, allocator, list, fence) = unsafe {
+            let result = device.CreateComputePipelineState::<ID3D12PipelineState>(&pipeline);
+            std::mem::ManuallyDrop::drop(&mut pipeline.pRootSignature);
+            device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &dispatch, NodeMask: 0,
+            }, None::<&ID3D12RootSignature>, &mut signature).unwrap();
+            let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            let f: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (result.unwrap(), a, l, f)
+        };
+        let signature = signature.unwrap();
+        let buffer = |kind, state, flags| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, MipLevels: 1, DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+            };
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: output owned here, valid buffer properties per heap type.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource) }.unwrap();
+            resource.unwrap()
+        };
+        let args = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let dst = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let words = [3u32, 5, 2, 0, 1, 1, 0, 1];
+        // SAFETY: 32 bytes of a 64-byte upload buffer, before submission.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
+            args.Unmap(0, None);
+        }
+        let zones = super::super::OnList::default();
+        for run in 1..=2 {
+            zones.reset();
+            // SAFETY: closed list and completed fence before reuse.
+            unsafe {
+                if run == 2 {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                }
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(0, dst.GetGPUVirtualAddress());
+            }
+            super::super::marked(&list, &zones, 42, None, "indirect test".into());
+            let mut issued = 0;
+            {
+                let mut marks = zones.marks();
+                let stamps = marks.stamps.as_mut().unwrap();
+                for (k, (offset, count)) in [(0, None), (12, None), (0, Some(24)), (0, Some(28)), (0, None)].into_iter().enumerate() {
+                    let sample = Sample { program: k % 2, offset, counted: count.is_some(), buffer: 5 };
+                    record(&list, stamps, sample, || {
+                        issued += 1;
+                        // SAFETY: each record and optional counter fits the live upload buffer.
+                        unsafe { list.ExecuteIndirect(&signature, 1, &args, offset, count.map(|_| &args), count.unwrap_or(0)) };
+                    });
+                }
+                assert_eq!(stamps.irradiance.samples.len(), SLOTS as usize);
+                assert_eq!(issued, 5);
+            }
+            super::super::close_on(&list, &zones);
+            // SAFETY: owned list and fence, no reads until the fence completes.
+            unsafe { list.Close().unwrap() };
+            host.run_own(&list, &fence, run).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            // SAFETY: the queue signals this fence at the end of each run.
+            while unsafe { fence.GetCompletedValue() } < run {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let marks = zones.marks();
+            let mut stats = [Stats::default(), Stats::default()];
+            collect(marks.stamps.as_ref().unwrap(), &mut stats);
+            for s in &stats {
+                assert_eq!((s.active, s.zero, s.counted, s.groups, s.invalid), (1, 1, 1, 30, 0));
+            }
+        }
+    }
+}

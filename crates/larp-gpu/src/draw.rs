@@ -6974,14 +6974,21 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
+                let issue = || list.list.ExecuteIndirect(
                     &signature,
                     max,
                     bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                if kind == DISPATCH && max == 1 && crate::cardzones::times()
+                    && let Some(stage) = p.stages.first()
+                {
+                    crate::cardzones::irradiance::execute(list, &stage.shader.hash, args.id(), at, counter.is_some(), issue);
+                } else {
+                    issue();
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
