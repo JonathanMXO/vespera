@@ -1039,6 +1039,21 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
+                if zero_tests && matches!(p, pred::OEQ | pred::UNE)
+                    && super::super::lower::light_select(super::super::by_hash::current_hash())
+                    && let V::Inst(j) = a
+                    && let Op::Select(c, t, f) = self.insts[j as usize].op
+                    && let (V::Const(t), V::Const(f), V::Const(k)) = (t, f, b)
+                    && matches!(self.consts[t as usize].1, Const::Float(0x3f80_0000))
+                    && matches!(self.consts[f as usize].1, Const::Float(0))
+                    && matches!(self.consts[k as usize].1, Const::Float(0))
+                {
+                    if p == pred::UNE { return Some(c); }
+                    let yes = self.bool(true);
+                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, yes);
+                    *changed = true;
+                    return None;
+                }
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
                 let (V::Const(x), V::Const(y)) = (a, b) else {
@@ -1175,8 +1190,21 @@ impl Module {
                         {
                             return Some(z);
                         }
-                        let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        // Lighting materializes a boolean as the bits of
+                        // +1/+0. Keep the predicate through the type change.
+                        if to_float && zero_tests && let V::Inst(j) = x
+                            && super::super::lower::light_select(super::super::by_hash::current_hash())
+                            && let Op::Select(c, t, f) = self.insts[j as usize].op
+                            && self.int_k(t) == Some((32, 0x3f80_0000))
+                            && self.int_k(f) == Some((32, 0))
+                        {
+                            let (one, zero) = (self.f32(0x3f80_0000), self.f32(0));
+                            self.insts[i as usize].op = Op::Select(c, one, zero);
+                            *changed = true;
+                            return None;
+                        }
+                        let V::Const(c) = x else { return None };
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
@@ -1872,6 +1900,37 @@ mod tests {
                     assert_eq!(m.simplify(i, &mut false, false, false, false, true), ok.then_some(addr));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lighting_float_masks_require_exact_constants_and_wave_gate() {
+        let _hash = crate::emit::by_hash::enter_hash(0xa53a_7977_fe76_2268);
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i1 = m.int(1);
+        let c = m.undef(i1);
+        let ft = m.float();
+        let z = m.i32(0);
+        for (bits, enabled, expected) in [
+            (0x7fc0_0000, true, false), (0x8000_0000, true, false),
+            (0x3f80_0000, false, false), (0x3f80_0000, true, true),
+        ] {
+            let one = m.i32(bits);
+            let pair = m.select(b, c, one, z);
+            let cast = m.cast(b, Cast::Bitcast, pair, ft);
+            let V::Inst(i) = cast else { unreachable!() };
+            let mut changed = false;
+            m.simplify(i, &mut changed, true, true, enabled, false);
+            assert_eq!(changed, expected);
+            if !expected { continue; }
+            let zero = m.f32(0);
+            let V::Inst(j) = m.cmp(b, pred::UNE, cast, zero) else { unreachable!() };
+            assert_eq!(m.simplify(j, &mut false, true, true, true, false), Some(c));
+            let V::Inst(k) = m.cmp(b, pred::OEQ, cast, zero) else { unreachable!() };
+            m.simplify(k, &mut false, true, true, true, false);
+            let yes = m.bool(true);
+            assert!(matches!(m.insts[k as usize].op, Op::Bin(Bin::Xor, a, t) if (a,t)==(c,yes)));
         }
     }
 

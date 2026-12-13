@@ -2029,6 +2029,10 @@ fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
     }
 }
 
+pub(super) fn light_select(hash: u64) -> bool {
+    matches!(hash, 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff | 0x5a51_983c_7d66_607b)
+}
+
 pub(super) fn city_probe(hash: u64) -> bool {
     matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
 }
