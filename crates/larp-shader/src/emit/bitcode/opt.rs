@@ -474,11 +474,14 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
-        if passes & MODULE == MODULE
-            && super::super::by_hash::current_hash() == 0xda16_56ad_2910_e4c7
-            && super::super::lower::host_uses_wave32()
-            && self.expand_pose_influences()
+        if passes & MODULE != MODULE
+            || super::super::by_hash::current_hash() != 0xda16_56ad_2910_e4c7
+            || !super::super::lower::host_uses_wave32()
         {
+            return;
+        }
+        let expanded = self.expand_pose_influences();
+        if self.skip_empty_pose_countdown() || expanded {
             self.prune();
             for _ in 0..3 {
                 if !self.merge(passes) {
@@ -565,6 +568,60 @@ impl Module {
             }
             for (p, start, back) in carry {
                 self.set_phi(V::Inst(p), vec![(start, pre), (back, latch)]);
+            }
+            let done = self.bool(true);
+            self.terminate(h, Term::CondBr(done, exit, latch));
+            return true;
+        }
+        false
+    }
+
+    /// After dead-code elimination Pose still counts down a byte a second
+    /// time. The loop exits normally in at most 255 trips, never via the
+    /// 4096-trip guard. Only skip it if neither counter escapes.
+    fn skip_empty_pose_countdown(&mut self) -> bool {
+        for h in 0..self.blocks.len() {
+            let Some(Term::CondBr(V::Inst(test), exit, latch)) = self.term(h) else { continue };
+            let Op::Cmp(pred::SLT, V::Inst(left), two) = self.insts[test as usize].op else { continue };
+            if self.int_k(two) != Some((32, 2)) || exit == latch || exit == h || latch == h
+                || self.blocks[h].phis.len() != 2 || !self.blocks[h].phis.contains(&left)
+                || self.blocks[h].body.as_slice() != [test]
+            {
+                continue;
+            }
+            let Some(Term::CondBr(V::Inst(guard), back, stop)) = self.term(latch) else { continue };
+            let Op::Cmp(pred::IULT, tick, cap) = self.insts[guard as usize].op else { continue };
+            let Op::Phi(edges) = &self.insts[left as usize].op else { continue };
+            let Some(&(start, pre)) = edges.iter().find(|&&(_, b)| b != latch) else { continue };
+            let Some(&(V::Inst(dec), _)) = edges.iter().find(|&&(_, b)| b == latch) else { continue };
+            let Op::Bin(Bin::Add, x, minus) = self.insts[dec as usize].op else { continue };
+            let b = &self.blocks[latch];
+            if edges.len() != 2 || self.possible_bits(start, 1, false) > 255
+                || x != V::Inst(left) || self.int_k(minus) != Some((32, u32::MAX as u64))
+                || back != h || stop == h || self.int_k(cap) != Some((32, 4096))
+                || !self.counts_from_zero(h, pre, latch, tick)
+                || !b.phis.is_empty() || b.body.len() != 3 || !b.body.contains(&dec)
+                || !b.body.contains(&guard) || !b.body.iter().any(|&i| tick == V::Inst(i))
+                || self.blocks.iter().enumerate().any(|(i, blk)| i != h && successors(blk.term).contains(&latch))
+            {
+                continue;
+            }
+            let local = |v| matches!(v, V::Inst(i) if self.blocks[h].phis.contains(&i)
+                || i == test || b.body.contains(&i));
+            for (i, blk) in self.blocks.iter().enumerate() {
+                if i == h || i == latch {
+                    continue;
+                }
+                if matches!(blk.term, Some(Term::CondBr(c, ..)) if local(c)) {
+                    return false;
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    let mut escapes = false;
+                    for_each_operand(&self.insts[id as usize].op, |v| escapes |= local(v));
+                    if escapes {
+                        return false;
+                    }
+                }
             }
             let done = self.bool(true);
             self.terminate(h, Term::CondBr(done, exit, latch));
@@ -1991,6 +2048,47 @@ mod tests {
         );
         m.terminate(b_exit, Term::Ret);
         m
+    }
+
+    fn pose_countdown(shift: u32, cap: u32, use_result: bool, write: bool) -> Module {
+        let mut m = Module::default();
+        let (pre, h, latch, exit, stop) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let ty = m.int(32);
+        let ptr = m.global("result", ty, 3);
+        let (zero, one, two, minus) = (m.i32(0), m.i32(1), m.i32(2), m.i32(u32::MAX));
+        let (word, distance, limit) = (m.i32(0xff000000), m.i32(shift), m.i32(cap));
+        let start = m.bin(pre, Bin::LShr, word, distance);
+        m.terminate(pre, Term::Br(h));
+        let left = m.phi(h, ty);
+        let guard = m.phi(h, ty);
+        let done = m.cmp(h, pred::SLT, left, two);
+        m.terminate(h, Term::CondBr(done, exit, latch));
+        let dec = m.bin(latch, Bin::Add, left, minus);
+        let tick = m.bin(latch, Bin::Add, guard, one);
+        if write {
+            m.store(latch, ptr, tick);
+        }
+        let ok = m.cmp(latch, pred::IULT, tick, limit);
+        m.set_phi(left, vec![(start, pre), (dec, latch)]);
+        m.set_phi(guard, vec![(zero, pre), (tick, latch)]);
+        m.terminate(latch, Term::CondBr(ok, h, stop));
+        m.store(exit, ptr, if use_result { guard } else { one });
+        m.terminate(exit, Term::Ret);
+        m.terminate(stop, Term::Ret);
+        m
+    }
+
+    #[test]
+    fn only_skip_bounded_unused_pose_countdown() {
+        let mut m = pose_countdown(24, 4096, false, false);
+        assert!(m.skip_empty_pose_countdown());
+        assert!(m.prune());
+        assert_eq!(m.reached(), vec![true, true, false, true, false]);
+        assert!(!pose_countdown(16, 4096, false, false).skip_empty_pose_countdown());
+        assert!(!pose_countdown(24, 8, false, false).skip_empty_pose_countdown());
+        assert!(!pose_countdown(24, 4096, true, false).skip_empty_pose_countdown());
+        assert!(!pose_countdown(24, 4096, false, true).skip_empty_pose_countdown());
     }
 
     // A packed byte walk with an independent guard.
