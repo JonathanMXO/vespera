@@ -1947,6 +1947,23 @@ fn urban_edges_do_not_enable_other_shader_rules() {
     assert!(!city_draw(0xae83_305f_523f_4b1b));
 }
 
+fn shared_table_base(hash: u64) -> bool {
+    matches!(hash, 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268)
+}
+
+#[test]
+fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
+    assert!(shared_table_base(0xa53a_7977_fe76_2268));
+    assert!(!shared_table_base(0));
+    for k in [0u32, 32, 544, 3008, 0x8000_0000, 0xffff_ffe0] {
+        for i in 0..=65535u32 {
+            for x in [i, i.wrapping_mul(0x9e37_79b9), u32::MAX - i, i.wrapping_sub(k)] {
+                assert_eq!(((x >> 3) + (k >> 3)) & 0x1fff_fffc, (x.wrapping_add(k) >> 5) << 2);
+            }
+        }
+    }
+}
+
 pub(super) fn city_probe(hash: u64) -> bool {
     matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
 }
@@ -10341,16 +10358,48 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
+        let offset = (*offset as u32).wrapping_add(4 * u32::from(first));
+        if self.max_shift && shared_table_base(super::by_hash::current_hash())
+            && !sampler && matches!(root, RootType::Table) && offset & 31 == 0
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+        {
+            // Discard the three low bits once per base. A multiple of 32
+            // cannot carry from those bits. Mask out the two slot bits
+            // and the wrapping carry, including at the 4 GiB boundary.
+            let three = self.s.m.i32(3);
+            let base = self.s.m.bin(c, Bin::LShr, addr, three);
+            let bias = self.s.m.i32(offset >> 3);
+            let sum = self.s.m.bin(c, Bin::Add, base, bias);
+            let mask = self.s.m.i32(0x1fff_fffc);
+            let byte = self.s.m.bin(c, Bin::And, sum, mask);
+            return Ok(self.table_slot(byte));
+        }
+        let k = self.s.m.i32(offset);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    fn table_slot(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -10372,20 +10421,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.table_slot(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
