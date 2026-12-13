@@ -189,14 +189,11 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
+        let (path, bytes) = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            cache.read_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?
         };
-        if let Some(shader) = read {
+        if let Some(shader) = decode(&bytes) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {

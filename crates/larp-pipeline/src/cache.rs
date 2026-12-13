@@ -57,11 +57,31 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
         }
+        self.fill(converter, input, &path)?;
+        Ok(path)
+    }
+
+    /// Consumers of bytes can open once on a hit, and use the conversion
+    /// result directly after atomic publication on a miss.
+    pub fn read_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<(PathBuf, Vec<u8>)> {
+        let path = self.path_for(&CacheKey::new(converter, input));
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match self.fill(converter, input, &path)? {
+                Some(bytes) => bytes,
+                None => std::fs::read(&path)?,
+            },
+            Err(e) => return Err(e.into()),
+        };
+        Ok((path, bytes))
+    }
+
+    fn fill(&self, converter: &dyn Converter, input: &[u8], path: &Path) -> Result<Option<Vec<u8>>> {
         // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
+        let flight = Flight::new(path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
         if path.is_file() {
-            return Ok(path.clone());
+            return Ok(None);
         }
         let output = converter
             .convert(input)
@@ -90,12 +110,12 @@ impl Cache {
         };
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let published = written.and_then(|()| std::fs::rename(&tmp, path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
-        Ok(path.clone())
+        Ok(Some(output))
     }
 }
 
@@ -202,12 +222,18 @@ mod tests {
             Ok(input.iter().rev().copied().collect())
         });
         std::thread::scope(|scope| {
-            for _ in 0..WORKERS {
+            for worker in 0..WORKERS {
                 let (start, converter) = (&start, &converter);
                 scope.spawn(move || {
                     start.wait();
-                    let path = cache.get_or_convert(converter, b"test").unwrap();
-                    assert_eq!(std::fs::read(path).unwrap(), b"tset");
+                    if worker % 2 == 0 {
+                        let path = cache.get_or_convert(converter, b"test").unwrap();
+                        assert_eq!(std::fs::read(path).unwrap(), b"tset");
+                    } else {
+                        let (path, bytes) = cache.read_or_convert(converter, b"test").unwrap();
+                        assert_eq!(bytes, b"tset");
+                        assert_eq!(std::fs::read(path).unwrap(), bytes);
+                    }
                 });
             }
         });
@@ -215,6 +241,48 @@ mod tests {
         assert_eq!(std::fs::read(&warm).unwrap(), b"tset");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(!flights().lock().unwrap().contains_key(&warm));
+    }
+
+    #[test]
+    fn byte_cache_matches_disk_on_cold_and_warm_reads() {
+        let dir = TestDir::new();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|_: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![7; 4096])
+        });
+        for _ in 0..2 {
+            let (path, data) = dir.0.read_or_convert(&converter, b"warm").unwrap();
+            assert_eq!(data, std::fs::read(path).unwrap());
+            assert_eq!(data.len(), 4096);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[ignore = "wall time benchmark in a private temporary cache"]
+    fn benchmark_read_or_convert() {
+        let dir = TestDir::new();
+        let converter = TestConverter(|_: &[u8]| Ok(vec![7; 32768]));
+        let cache = &dir.0;
+        for i in 0..128u32 {
+            cache.get_or_convert(&converter, &i.to_le_bytes()).unwrap();
+        }
+        for round in 0..8 {
+            for new in [round % 2 == 0, round % 2 != 0] {
+                let start = std::time::Instant::now();
+                for i in 0..1024u32 {
+                    let k = (i % 128).to_le_bytes();
+                    let bytes = if new {
+                        cache.read_or_convert(&converter, &k).unwrap().1
+                    } else {
+                        std::fs::read(cache.get_or_convert(&converter, &k).unwrap()).unwrap()
+                    };
+                    assert_eq!(std::hint::black_box(bytes).len(), 32768);
+                }
+                println!("direct={new} elapsed_us={}", start.elapsed().as_micros());
+            }
+        }
     }
 
     #[test]
