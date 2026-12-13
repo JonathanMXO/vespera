@@ -405,6 +405,8 @@ pub(crate) struct Plan {
     pub(crate) group: Option<(u32, Option<crate::indirect::Bound>)>,
     /// One attempt per pipeline, after its first matching animation UAV bind.
     pub(crate) animation_pending: std::sync::atomic::AtomicBool,
+    /// One attempt per verified irradiance texture entry, table 1 only.
+    pub(crate) atlas_pending: std::sync::atomic::AtomicU16,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -455,7 +457,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated, hash: &str, animation: bool) -> Plan {
+    fn of(t: &Translated, hash: &str, priority: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -535,7 +537,10 @@ impl Plan {
             group: host.user_data.iter()
                 .find(|u| u.root == RootType::Other(larp_shader::emit::USER_GROUP_BASE))
                 .map(|u| (u.index, crate::indirect::bounded(hash))),
-            animation_pending: std::sync::atomic::AtomicBool::new(animation),
+            animation_pending: std::sync::atomic::AtomicBool::new(priority && hash == "0e45e59e93b736e4"),
+            atlas_pending: std::sync::atomic::AtomicU16::new(
+                if priority { crate::residency::atlas_entries(hash, &t.used) } else { 0 },
+            ),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -729,7 +734,8 @@ impl HostPipeline {
                 plan: Plan::of(
                     translated,
                     &shader.hash,
-                    shader.stage == "compute" && shader.hash == "0e45e59e93b736e4"
+                    shader.stage == "compute"
+                        && matches!(shader.hash.as_str(), "0e45e59e93b736e4" | "a53a7977fe762268" | "d1644714f77a1cc1")
                         && crate::residency::animation_adapter(
                             host.is_discrete_nvidia(), crate::host::on_wine(), host.adapter_memory(),
                         ) && crate::residency::enabled(),

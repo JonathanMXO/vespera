@@ -140,6 +140,61 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Only the two lighting programs' named texture slots in table 1.
+/// Validate the translated binding too. Buffer r339 is not an atlas.
+pub(crate) fn atlas_entries(hash: &str, used: &[larp_shader::UsedResource]) -> u16 {
+    use larp_shader::{ResourceType::{Srv, Uav}, RootType};
+    let entries: &[(u32, _, u32)] = match hash {
+        "d1644714f77a1cc1" => &[(1, Srv, 366), (2, Uav, 36)],
+        "a53a7977fe762268" => &[(13, Uav, 36)],
+        _ => return 0,
+    };
+    let mut mask = 0;
+    for &(index, kind, register) in entries {
+        if used.iter().any(|u| u.root == RootType::Table && u.slot == 1 && u.kind == kind
+            && u.dwords == 8 && u.table_offset_dwords == index * 8 && u.lower_bound == register)
+        {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
+// Bound the aggregate priority change, including overlapping generations.
+// These are existing allocations. Never evict or make resident here.
+const ATLAS_LIMIT: u64 = 32 << 20;
+static ATLAS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_atlas(total: &AtomicU64, bytes: u64) -> bool {
+    (1..=ATLAS_LIMIT / 2).contains(&bytes)
+        && total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            old.checked_add(bytes).filter(|&sum| sum <= ATLAS_LIMIT)
+        }).is_ok()
+}
+
+pub(crate) fn release_atlas(bytes: u64) {
+    ATLAS_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// The caller has verified committed ownership, exact view and UAV tier.
+pub(crate) fn raise_atlas(texture: &ID3D12Resource, bytes: u64) -> bool {
+    let Some(device) = crate::host::host_if_initialized() else { return false };
+    raise_atlas_on(&device.device, texture, bytes)
+}
+
+fn raise_atlas_on(device: &ID3D12Device, texture: &ID3D12Resource, bytes: u64) -> bool {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) || !reserve_atlas(&ATLAS_BYTES, bytes) {
+        return false;
+    }
+    if let Ok(pageable) = texture.cast::<ID3D12Pageable>()
+        && set_pageable(device, &pageable, Priority::Critical)
+    {
+        return true;
+    }
+    release_atlas(bytes);
+    false
+}
+
 /// Test 35: all 143421 sampled hair and pose dispatches shared the same
 /// output. Restrict the hint to the measured hardware class. A priority
 /// is not a guarantee that a resource stays resident.
@@ -184,12 +239,12 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
-        return;
+        return false;
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
@@ -198,6 +253,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -212,6 +268,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -251,6 +308,44 @@ mod tests {
         for pool in [Pool::Streamed, Pool::Copies, Pool::Geometry, Pool::Textures, Pool::Upload, Pool::ReadBack] {
             assert_eq!(for_heap_pool(pool), None, "{pool:?}");
         }
+    }
+
+    #[test]
+    fn irradiance_priority_requires_exact_program_table_and_view() {
+        use larp_shader::{ResourceType::{Srv, Uav}, RootType, UsedResource};
+        let view = UsedResource {
+            kind: Uav, root: RootType::Table, table_offset_dwords: 16, lower_bound: 36,
+            stride: 8, dwords: 8, user_data: 0, slot: 1,
+        };
+        let source = UsedResource { kind: Srv, table_offset_dwords: 8, lower_bound: 366, ..view };
+        let shade = UsedResource { table_offset_dwords: 104, ..view };
+        let all = [view, source, shade];
+        assert_eq!(super::atlas_entries("d1644714f77a1cc1", &all), 6);
+        assert_eq!(super::atlas_entries("a53a7977fe762268", &all), 1 << 13);
+        assert_eq!(super::atlas_entries("0e45e59e93b736e4", &all), 0);
+        for wrong in [
+            UsedResource { root: RootType::Constants, ..view }, UsedResource { slot: 0, ..view },
+            UsedResource { kind: Srv, ..view }, UsedResource { dwords: 4, ..view },
+            UsedResource { lower_bound: 339, ..view }, UsedResource { table_offset_dwords: 17, ..view },
+        ] {
+            assert_eq!(super::atlas_entries("d1644714f77a1cc1", &[wrong]), 0);
+        }
+    }
+
+    #[test]
+    fn atlas_reservations_never_cross_the_per_texture_or_live_budget() {
+        use super::{ATLAS_LIMIT, reserve_atlas};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let total = AtomicU64::new(0);
+        for invalid in [0, ATLAS_LIMIT / 2 + 1, u64::MAX] {
+            assert!(!reserve_atlas(&total, invalid));
+        }
+        assert!(reserve_atlas(&total, ATLAS_LIMIT / 2));
+        assert!(reserve_atlas(&total, ATLAS_LIMIT / 2));
+        assert!(!reserve_atlas(&total, 1));
+        assert_eq!(total.load(Relaxed), ATLAS_LIMIT);
+        total.fetch_sub(4096, Relaxed);
+        assert!(reserve_atlas(&total, 4096));
     }
 
     #[test]
@@ -312,6 +407,39 @@ mod tests {
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         // Compute UAV-only texture -> Elevated.
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn atlas_hint_bounds_real_committed_uav_priority_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: default adapter and owned output pointers.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 640,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: the same valid texture description supplies both calls.
+        let bytes = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                None, &mut tex).unwrap();
+            device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes
+        };
+        let tex = tex.unwrap();
+        let before = counts();
+        assert!(!super::raise_atlas_on(&device, &tex, u64::MAX));
+        assert!(super::raise_atlas_on(&device, &tex, bytes));
+        assert_eq!(counts()[0], before[0] + 1);
+        drop(tex);
+        super::release_atlas(bytes);
+        assert_eq!(super::ATLAS_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -5348,6 +5348,41 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
+            // Reuse the staged view that survived substitutions. No new
+            // descriptors, barriers, refreshes or retained resource refs.
+            if compute && slot == 1 && staged_here
+                && plan.atlas_pending.load(Ordering::Relaxed) != 0
+                && let Some(placed) = starts.last()
+            {
+                let built = self.built_ref(compute, at);
+                let final_words = match placed.source {
+                    Source::Table(src) => &self.built_ref(compute, src).words[..],
+                    Source::Own(start) => &words[start..start + placed.len],
+                };
+                let mut pending = plan.atlas_pending.load(Ordering::Relaxed);
+                while pending != 0 {
+                    let k = pending.trailing_zeros();
+                    pending &= pending - 1;
+                    let bit = 1u16 << k;
+                    let Some(&word) = final_words.get(k as usize) else { continue };
+                    let Some(handle) = first.checked_add(k).and_then(|n| heap.handle(n)) else { continue };
+                    let Some(record) = crate::descriptor::staged_record(handle) else { continue };
+                    let Some(taken) = crate::descriptor::stage::find(&record, &self.live) else { continue };
+                    let Some(index) = built.at.get(k as usize).and_then(|&i| usize::from(i).checked_sub(1))
+                        else { continue };
+                    let kind = if k == 1 { ResourceType::Srv } else { ResourceType::Uav };
+                    if !reads.has(k) || taken.index() != word || built.entries.get(index).copied().map(entry_kind) != Some(kind)
+                        || plan.atlas_pending.fetch_and(!bit, Ordering::Relaxed) & bit == 0
+                    {
+                        continue;
+                    }
+                    let (outcome, bytes) = taken.texture()
+                        .filter(|t| !t.side.cast && t.side.alias.is_none() && t.side.twin.is_none())
+                        .and_then(|t| t.side.copy.as_ref())
+                        .map_or(("unverified view", 0), |texture| texture.hint_atlas());
+                    tracing::info!(entry = k, bytes, outcome, "residency: irradiance atlas");
+                }
+            }
             // PreSkinSimNodes writes the common hair/pose workspace. Check
             // the final list word against its live staged view. No new view,
             // barrier, buffer, or wait. Skip the lookup after the first hit.

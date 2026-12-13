@@ -1174,6 +1174,8 @@ pub(crate) struct HostTexture {
     /// while it lives (`crate::poolheap::holder`).
     #[allow(dead_code)]
     pool: Option<crate::poolheap::Holder>,
+    /// Shared by every view and PSO referencing this exact allocation.
+    atlas_priority: std::sync::atomic::AtomicBool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1886,6 +1888,26 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    /// Only title copies with neither a pool holder nor a layer-owned rest
+    /// state are committed here. Streamed mips and depth twins have a rest.
+    pub(crate) fn hint_atlas(&self) -> (&'static str, u64) {
+        use crate::residency::{Priority, for_texture_flags, raise_atlas};
+        use std::sync::atomic::Ordering::Relaxed;
+        let outcome = if self.pool.is_some() || self.rest.is_some() {
+            "placed or managed"
+        } else if self.shape != [1, 1, 1] || for_texture_flags(self.flags) != Some(Priority::Elevated) {
+            "not a single UAV-only surface"
+        } else if self.atlas_priority.swap(true, Relaxed) {
+            "already claimed"
+        } else if raise_atlas(&self.texture, self.bytes) {
+            "high requested"
+        } else {
+            self.atlas_priority.store(false, Relaxed);
+            "budget or driver declined"
+        };
+        (outcome, self.bytes)
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1908,6 +1930,7 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pool: None,
+            atlas_priority: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2044,6 +2067,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if *self.atlas_priority.get_mut() {
+            crate::residency::release_atlas(self.bytes);
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
