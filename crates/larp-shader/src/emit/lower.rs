@@ -1948,7 +1948,7 @@ fn urban_edges_do_not_enable_other_shader_rules() {
 }
 
 pub(super) fn city_probe(hash: u64) -> bool {
-    matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268)
+    matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
 }
 
 pub(super) fn compact_character_or_probe(hash: u64) -> bool {
@@ -1969,7 +1969,7 @@ pub(super) fn compact_view_shift(hash: u64) -> bool {
         0x6539_386a_badf_88c7 | 0x7c64_9c42_2f62_08e4 | 0x818a_9a0e_c6a5_3abb |
         0x89a6_2261_7919_c92a | 0x940c_2635_dc13_12f4 | 0xadc5_c689_b055_2cc2 |
         0xb58e_b3ca_6ee4_6427 | 0xc519_3cba_395d_cfd7 | 0xdbbc_6ccc_5696_3935 |
-        0xff2a_fa5e_9a46_0ff0
+        0xf1ef_f11f_3156_6a6e | 0xff2a_fa5e_9a46_0ff0
     )
 }
 
@@ -1978,6 +1978,9 @@ fn shifted_offsets_never_wrap_into_an_earlier_record() {
     assert!(compact_view_shift(0xae83_305f_523f_4b1b));
     assert!(compact_view_shift(0xc519_f7a7_946e_3702));
     assert!(compact_view_shift(0x89a6_2261_7919_c92a));
+    assert!(city_probe(0x2fe0_7814_6e70_45ff));
+    assert!(compact_view_shift(0xf1ef_f11f_3156_6a6e));
+    assert!(!compact_character_or_probe(0xf1ef_f11f_3156_6a6e));
     assert!(!compact_view_shift(0));
     for off in [0u32, 1, 4, 15, 16, 336, 0x7fff_ffc0, 0x8000_0000, 0xffff_fffc, u32::MAX] {
         let carry = off.wrapping_neg();

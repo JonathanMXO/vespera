@@ -479,7 +479,7 @@ impl Module {
         }
         let hash = super::super::by_hash::current_hash();
         if super::super::lower::city_probe(hash) || super::super::lower::city_draw(hash)
-            || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427)
+            || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427 | 0xf1ef_f11f_3156_6a6e)
         {
             self.bypass_empty_arms();
         }
@@ -939,7 +939,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool, sky: bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool, aligned_loads: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
@@ -1022,7 +1022,7 @@ impl Module {
                     (Bin::Mul, Some(1), _) => Some(b),
                     (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(0xffff_fffc)) if sky && bits == 32 && self.dword_aligned(a) => Some(a),
+                    (Bin::And, _, Some(0xffff_fffc)) if aligned_loads && bits == 32 && self.dword_aligned(a) => Some(a),
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::And, _, Some(m))
@@ -1372,7 +1372,8 @@ impl Module {
             && super::super::lower::host_uses_wave32();
         let hash = super::super::by_hash::current_hash();
         let packed = narrow && super::super::lower::compact_character_or_probe(hash);
-        let sky = hash == 0xcf7a_9d32_8289_d2a8 && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
+        let aligned_loads = matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+            && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
         let probe = narrow && super::super::lower::city_probe(hash);
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
@@ -1474,7 +1475,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe, sky)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe, aligned_loads)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
