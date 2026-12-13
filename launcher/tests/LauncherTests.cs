@@ -635,7 +635,7 @@ namespace Larp
             if (args.Length == 1 && (args[0] == "--test-play" || args[0] == "--test-follow"))
             {
                 Store fixture = Store.Load();
-                Settings.Apply6GB(fixture);
+                Settings.Apply6GB(fixture, "30", true);
                 bool follow = args[0] == "--test-follow";
                 if (follow) fixture.Set("close_on_play", "off");
                 fixture.Set("game_exe", "fixture-launcher.exe");
@@ -647,10 +647,16 @@ namespace Larp
                 {
                     form.Opacity = 0;
                     form.ShowInTaskbar = false;
-                    form.Shown += delegate { form.AcceptButton.PerformClick(); if (follow) form.Close(); };
+                    form.Shown += delegate
+                    {
+                        form.AcceptButton.PerformClick();
+                        if (!follow) return;
+                        form.Close();
+                        if (!form.WaitingWithoutPolling) Environment.ExitCode = 4;
+                    };
                     System.Windows.Forms.Application.Run(form);
                 }
-                return 0;
+                return Environment.ExitCode;
             }
             if (args.Length > 0 && args[0] == "run")
             {

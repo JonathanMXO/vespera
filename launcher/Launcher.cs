@@ -1448,7 +1448,15 @@ namespace Larp
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 // larp writes to this launcher's pipe: the launcher stays (hidden) until the game ends.
-                if (game != null) { e.Cancel = true; quitting = true; Hide(); return; }
+                if (game != null)
+                {
+                    e.Cancel = true;
+                    quitting = true;
+                    Hide();
+                    progressWatch.Stop();
+                    FollowExit();
+                    return;
+                }
                 if ((store.HasChanges && !store.Save()) || (store.PendingIni && !TryPush()))
                     e.Cancel = MessageBox.Show(this, L.T("¿Salir y descartar los cambios pendientes?"),
                         Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes;
@@ -2011,7 +2019,33 @@ namespace Larp
             base.WndProc(ref m);
         }
 
-        // ---- while the game runs (every 250 ms) ----
+        // The streams still drain on their reader threads. Once placement
+        // finishes, the UI only needs to wake when this particular child exits.
+        internal bool WaitingWithoutPolling { get { return game != null && !watch.Enabled && !progressWatch.Enabled; } }
+
+        void FollowExit()
+        {
+            if (!watch.Enabled) return;
+            Process child = game;
+            EventHandler finished = delegate
+            {
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate { if (game == child) Watch(); });
+                }
+                catch (InvalidOperationException) { } // The form closed before dispatch.
+            };
+            child.Exited += finished;
+            try
+            {
+                child.EnableRaisingEvents = true;
+                watch.Stop();
+            }
+            catch (System.ComponentModel.Win32Exception) { child.Exited -= finished; }
+            catch (InvalidOperationException) { child.Exited -= finished; }
+        }
+
+        // Poll during startup and as a fallback if process notification fails.
 
         void Watch()
         {
@@ -2052,6 +2086,7 @@ namespace Larp
                     Rectangle b = target.Bounds;
                     Native.SetWindowPos(window, IntPtr.Zero, b.X, b.Y, b.Width, b.Height, 0x0040);   // SWP_SHOWWINDOW
                 }
+                FollowExit();
             }
 
         }
