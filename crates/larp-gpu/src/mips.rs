@@ -600,10 +600,40 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+// Producers only append. Save the count of the waiting prefix under
+// the same mutex, so repeated submissions over budget only count new work.
+struct Pending<T> {
+    ops: Vec<T>,
+    counted: usize,
+    waiting: u64,
+}
+
+impl<T> Pending<T> {
+    const fn new() -> Self {
+        Self { ops: Vec::new(), counted: 0, waiting: 0 }
+    }
+
+    fn take(&mut self, copies: impl Fn(&T) -> u64, used: u64, most: u64) -> (Vec<T>, u64, u64) {
+        let total = self.waiting + self.ops[self.counted..].iter().map(&copies).sum::<u64>();
+        let (n, spent, waiting) = drain_plan(&self.ops, copies, total, used, most);
+        self.counted = self.ops.len() - n;
+        self.waiting = waiting;
+        let taken = if n == self.ops.len() {
+            std::mem::take(&mut self.ops)
+        } else if n == 0 {
+            Vec::new()
+        } else {
+            let later = self.ops.split_off(n);
+            std::mem::replace(&mut self.ops, later)
+        };
+        (taken, spent, waiting)
+    }
+}
+
+static OPS: Mutex<Pending<Op>> = Mutex::new(Pending::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
 }
 
 /// The texture copies (uploads, levels a change keeps, moves) the drains
@@ -634,8 +664,7 @@ fn op_copies(op: &Op) -> u64 {
 /// those queued if more (a backlog shrinks at every frame), and always the
 /// first op of a frame's first drain however large (no drain waits for
 /// nothing). Ops of no copies go with those before them.
-fn drain_plan<T>(ops: &[T], copies: impl Fn(&T) -> u64, used: u64, most: u64) -> (usize, u64, u64) {
-    let total = ops.iter().map(&copies).sum::<u64>();
+fn drain_plan<T>(ops: &[T], copies: impl Fn(&T) -> u64, total: u64, used: u64, most: u64) -> (usize, u64, u64) {
     let limit = most.max(total / 4);
     if used + total <= limit {
         return (ops.len(), total, 0);
@@ -653,7 +682,7 @@ fn drain_plan<T>(ops: &[T], copies: impl Fn(&T) -> u64, used: u64, most: u64) ->
 
 #[cfg(test)]
 fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
-    drain_plan(copies, |c| *c, used, most).0
+    drain_plan(copies, |c| *c, copies.iter().sum(), used, most).0
 }
 
 /// What the submission about to start sends, in order: the ops queued, up
@@ -661,7 +690,7 @@ fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
 /// the queue for the next.
 pub(crate) fn take() -> Vec<Op> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    if queued.is_empty() {
+    if queued.ops.is_empty() {
         return Vec::new();
     }
     let frame = crate::frame::current();
@@ -669,12 +698,9 @@ pub(crate) fn take() -> Vec<Op> {
     if taken.0 != frame {
         *taken = (frame, 0);
     }
-    let (n, spent, waiting) = drain_plan(&queued, op_copies, taken.1, COPIES_A_FRAME);
+    let (ready, spent, waiting) = queued.take(op_copies, taken.1, COPIES_A_FRAME);
     taken.1 += spent;
-    if n == queued.len() {
-        return std::mem::take(&mut *queued);
-    }
-    {
+    if waiting != 0 {
         add(COPIES_WAITED, waiting);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -685,11 +711,7 @@ pub(crate) fn take() -> Vec<Op> {
             );
         });
     }
-    if n == 0 {
-        return Vec::new();
-    }
-    let later = queued.split_off(n);
-    std::mem::replace(&mut *queued, later)
+    ready
 }
 
 #[cfg(test)]
@@ -711,8 +733,29 @@ mod copies_a_frame_tests {
                     spent += c;
                     n += 1;
                 }
-                assert_eq!(super::drain_plan(&q, |x| *x, used, 512), (n, spent - used, q[n..].iter().sum()));
+                assert_eq!(super::drain_plan(&q, |x| *x, q.iter().sum(), used, 512), (n, spent - used, q[n..].iter().sum()));
             }
+        }
+    }
+
+    #[test]
+    fn cached_prefix_survives_stalls_appends_and_frame_changes() {
+        let mut pending = super::Pending::new();
+        let mut reference = Vec::new();
+        for i in 0..4096usize {
+            let extra = [0, 1, 12, 72, 512, 0, 2049, 0, 0][i % 9];
+            if i % 5 != 0 {
+                pending.ops.push(extra);
+                reference.push(extra);
+            }
+            let used = [512, 511, 0, 512, 1, 8192, 0][i % 7];
+            let n = ops_within(&reference, used, 512);
+            let expected: Vec<_> = reference.drain(..n).collect();
+            let (sent, spent, left) = pending.take(|v| *v, used, 512);
+            assert_eq!(sent, expected);
+            assert_eq!(spent, sent.iter().sum::<u64>());
+            assert_eq!(left, reference.iter().sum::<u64>());
+            assert_eq!(pending.ops, reference);
         }
     }
 
@@ -1765,7 +1808,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    queued.ops.extend(ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -3340,7 +3383,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            queued.ops.extend(ops);
         }
         handle
     });
