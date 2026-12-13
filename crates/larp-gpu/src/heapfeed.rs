@@ -586,6 +586,16 @@ impl Feed {
             return Ok(());
         }
         let len = (to - from) as u64;
+        let at = (from - start) as u64;
+        if made.is_none()
+            && let Some(prev) = self.queued.last_mut()
+            && prev.at.checked_add(prev.len) == Some(at)
+            && let Some(data) = self.staging.extend_tail(prev.arena, prev.offset, prev.len, len)
+        {
+            prev.len += len;
+            self.take_into(start, from, to, data);
+            return Ok(());
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         self.take_into(start, from, to, data);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
@@ -2292,6 +2302,44 @@ mod tests {
             let expected = old_outside(from, to, &skip);
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device, run alone"]
+    fn feed_tail_benchmark() {
+        const N: usize = 12244;
+        let src = vec![0x31u8; 12 * N + 32];
+        let start = src.as_ptr() as usize;
+        for round in 0..8 {
+            let mut times = [0; 2];
+            for mode in [round % 2, 1 - round % 2] {
+                let mut feed = Feed::new();
+                let want = feed.staging.cut(12).err().unwrap();
+                let mut made = Some(want.make().unwrap());
+                let t = std::time::Instant::now();
+                for off in (0..12 * N).step_by(12) {
+                    let from = start + off;
+                    if mode == 0 {
+                        let p = feed.staging.cut_from(12, &mut made).ok().unwrap();
+                        feed.take_into(start, from, from + 12, p.data);
+                        feed.push_queued(p.buffer, p.offset, p.arena, off as u64, 12);
+                    } else {
+                        feed.queue(start, from, from + 12, &mut made).ok().unwrap();
+                    }
+                }
+                times[mode] = t.elapsed().as_micros();
+                assert_eq!(feed.queued.len(), if mode == 0 { N } else { 1 });
+                if mode == 1 {
+                    assert_eq!(feed.queued[0].len, (12 * N) as u64);
+                    assert_eq!(feed.queued[0].pieces, 1);
+                    let from = start + 12 * N + 1;
+                    feed.queue(start, from, from + 7, &mut made).ok().unwrap();
+                    assert_eq!(feed.queued.len(), 2);
+                    assert_eq!(feed.queued[1].offset, (12 * N) as u64);
+                }
+            }
+            eprintln!("feed CPU us, separate / append {times:?}");
         }
     }
 

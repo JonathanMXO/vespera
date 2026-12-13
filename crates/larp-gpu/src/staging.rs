@@ -172,6 +172,23 @@ impl Staging {
         }
     }
 
+    /// Grow a still queued range at the tail under the feed lock. Only the
+    /// first cut is counted and retired. Padding belongs to this cut until
+    /// another piece has been allocated, even for a one-byte append.
+    pub(crate) fn extend_tail(&mut self, arena: Option<usize>, offset: u64, len: u64, extra: u64) -> Option<*mut u8> {
+        if arena != self.current || extra == 0 || extra > ARENA_PIECE_MOST {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena?)?.as_mut()?;
+        let end = offset.checked_add(len)?;
+        let used = end.checked_add(extra)?.checked_next_multiple_of(16)?;
+        if used > ARENA || a.usage.waiting == 0 || end.checked_next_multiple_of(16)? != a.used {
+            return None;
+        }
+        a.used = used;
+        Some(a.data.wrapping_add(end as usize))
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
