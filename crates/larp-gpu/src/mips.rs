@@ -686,6 +686,9 @@ const COPIES_A_FRAME: u64 = 512;
 
 /// The frame of the last drain and the copies its drains took.
 static FRAME_COPIES: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+// Backlog left by the latest drain, in subresource copies. A pacing
+// hint only: it never participates in accepting or retiring work.
+static LEFT_AFTER_DRAIN: AtomicU64 = AtomicU64::new(0);
 
 /// The texture copies `op` records.
 fn op_copies(op: &Op) -> u64 {
@@ -735,7 +738,11 @@ pub(crate) fn take() -> (Vec<Op>, Option<u64>) {
     if taken.0 != frame {
         *taken = (frame, 0);
     }
+    let previous = queued.waiting;
     let (ready, spent, waiting) = queued.take(op_copies, taken.1, COPIES_A_FRAME);
+    if previous != waiting {
+        LEFT_AFTER_DRAIN.store(waiting, Relaxed);
+    }
     taken.1 += spent;
     if waiting != 0 {
         add(COPIES_WAITED, waiting);
@@ -2651,6 +2658,17 @@ fn within_copies(planned: usize, n: usize, most: usize) -> bool {
     planned == 0 || planned.saturating_add(n) <= most
 }
 
+// An urgent compaction pass may add 144 copies behind a queue that
+// already owes a full frame. In the adaptive policy keep normal progress
+// instead until that pressure subsides. No reordering or extra uploads.
+fn foreground_first(mut pace: Pace, waiting: u64) -> Pace {
+    if waiting >= COPIES_A_FRAME {
+        pace.copies_most = pace.copies_most.min(MOVE_COPIES_MOST);
+        pace.move_most = pace.move_most.min(MOVE_MOST);
+    }
+    pace
+}
+
 /// The texture copies a move of a texture of `shape` records: every level
 /// of every slice (a volume's one).
 fn move_copies(shape: &Shape) -> usize {
@@ -2894,7 +2912,10 @@ fn evacuate(frame: u64) {
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (pace, hurry) = pace(policy.compact, free, mover.hurrying, tight, wall);
+        let (mut pace, hurry) = pace(policy.compact, free, mover.hurrying, tight, wall);
+        if policy.adaptive && hurry {
+            pace = foreground_first(pace, LEFT_AFTER_DRAIN.load(Relaxed));
+        }
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -3125,6 +3146,21 @@ mod mover_tests {
             assert_eq!(at(Some(reserve + BLOCK - 1), true), calm);
             assert_eq!(at(None, true), calm);
         }
+    }
+
+    #[test]
+    fn a_full_copy_backlog_bounds_optional_moves_but_keeps_progress() {
+        let (normal, _) = pace(1, None, false, false);
+        let (urgent, _) = pace(1, Some(HURRY_FROM), false, true);
+        assert_eq!(super::foreground_first(urgent, 511), urgent);
+        assert_eq!(super::foreground_first(normal, u64::MAX), normal);
+        let limited = super::foreground_first(urgent, 512);
+        assert_eq!((limited.copies_most, limited.move_most), (MOVE_COPIES_MOST, MOVE_MOST));
+        assert!(within_copies(0, 72, limited.copies_most));
+        assert!(!within_copies(72, 1, limited.copies_most));
+        let copies = |p: Pace| (0..p.move_most).take_while(|i| within_copies(i * 12, 12, p.copies_most)).count() * 12;
+        assert_eq!((copies(urgent), copies(limited)), (144, 48));
+        assert_eq!(super::foreground_first(urgent, 0), urgent);
     }
 
     #[test]
