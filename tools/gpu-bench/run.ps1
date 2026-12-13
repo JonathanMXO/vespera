@@ -17,7 +17,7 @@ try {
         & cl.exe /nologo /EHsc /std:c++17 /O2 $source /Fe:bench.exe d3d12.lib dxgi.lib
     }
     if ($LASTEXITCODE) { throw 'Benchmark build failed' }
-    $cases = 'round', 'slot', 'bound', 'dense-table', 'sparse-table', 'linear-pair', 'random-pair', 'rare-group'
+    $cases = 'round', 'slot', 'bound', 'dense-table', 'sparse-table', 'linear-pair', 'random-pair', 'rare-group', 'matrix-round'
     for ($i=0; $i -lt $cases.Count; $i++) {
         foreach ($mode in 0,1) {
             & $Dxc -T cs_6_6 -E main -O3 -D "CASE=$i" -D "FAST=$mode" -Fo "$i-$mode.dxil" (Join-Path $PSScriptRoot 'compare.hlsl')

@@ -967,6 +967,14 @@ mod gpu {
                 }
             }
         }
+        // Half-subnormal midpoint boundaries at every power of two.
+        // Include the tie and its two immediate f32 neighbors.
+        for n in [0, 1, 2, 3, 7, 15, 31, 63, 127, 255, 511, 512, 1022, 1023] {
+            let tie = ((n as f32 + 0.5) / 16_777_216.0).to_bits();
+            for bits in [tie - 1, tie, tie + 1] {
+                cases.extend([[bits, 0, 0, 0], [bits | 0x8000_0000, 0, 0, 0]]);
+            }
+        }
         let original = strand_half(0, true);
         let expected = run(&host, &original, &cases, None).expect("reference");
         for hash in [0x0a5d_4f90_47b3_dce4, 0xf842_5d3c_03df_62a0,

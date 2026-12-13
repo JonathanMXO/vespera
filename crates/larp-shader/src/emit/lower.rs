@@ -5370,7 +5370,8 @@ impl<'a> Lower<'a> {
         let r = if !rtz && self.max_shift && (strand_dynamics(hash) || scene_integer_rne(hash))
         {
             if matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
-                | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec)
+                | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec
+                | 0xf842_5d3c_03df_62a0)
             {
                 self.interpolated_rne(a, rebased, k13)
             } else {

@@ -8,7 +8,11 @@ uint narrow(uint x) {
     uint bits = (a & 0x7fffffu) | 0x800000u;
     bool small = a < 0x38800000u;
     uint r;
-#if FAST
+#if FAST && CASE == 8
+    uint normal = (a - 0x38000000u + 4095u + ((a >> 13) & 1u)) >> 13;
+    precise float tiny = asfloat(a) + 0.5f;
+    r = small ? asuint(tiny) - 0x3f000000u : min(normal, 0x7c00u);
+#elif FAST || CASE == 8
     uint shift = small ? min(126u - exp, 25u) : 13u;
     bits = small ? bits : a - 0x38000000u;
     uint bias = (1u << (shift - 1)) - 1;
@@ -50,7 +54,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #endif
     [loop] for (uint i = 0; i < 48; ++i) {
         x = x * 1664525u + 1013904223u;
-#if CASE == 0
+#if CASE == 0 || CASE == 8
         x ^= narrow(x) + (narrow(x ^ 0x5a5a5a5au) << 16);
 #elif CASE == 1
         x ^= (slot(x, 544) + slot(x, 736)) ^ (slot(x, 3008) + slot(x, 96));
