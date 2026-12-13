@@ -634,16 +634,26 @@ fn op_copies(op: &Op) -> u64 {
 /// those queued if more (a backlog shrinks at every frame), and always the
 /// first op of a frame's first drain however large (no drain waits for
 /// nothing). Ops of no copies go with those before them.
-fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
-    let most = most.max(copies.iter().sum::<u64>() / 4);
-    let mut spent = used;
-    for (i, &c) in copies.iter().enumerate() {
-        if c > 0 && spent + c > most && !(i == 0 && used == 0) {
-            return i;
+fn drain_plan<T>(ops: &[T], copies: impl Fn(&T) -> u64, used: u64, most: u64) -> (usize, u64, u64) {
+    let total = ops.iter().map(&copies).sum::<u64>();
+    let limit = most.max(total / 4);
+    if used + total <= limit {
+        return (ops.len(), total, 0);
+    }
+    let mut spent = 0;
+    for (i, op) in ops.iter().enumerate() {
+        let c = copies(op);
+        if c > 0 && used + spent + c > limit && !(i == 0 && used == 0) {
+            return (i, spent, total - spent);
         }
         spent += c;
     }
-    copies.len()
+    (ops.len(), spent, 0)
+}
+
+#[cfg(test)]
+fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
+    drain_plan(copies, |c| *c, used, most).0
 }
 
 /// What the submission about to start sends, in order: the ops queued, up
@@ -659,11 +669,13 @@ pub(crate) fn take() -> Vec<Op> {
     if taken.0 != frame {
         *taken = (frame, 0);
     }
-    let copies: Vec<u64> = queued.iter().map(op_copies).collect();
-    let n = ops_within(&copies, taken.1, COPIES_A_FRAME);
-    taken.1 += copies[..n].iter().sum::<u64>();
-    if n < copies.len() {
-        add(COPIES_WAITED, copies[n..].iter().sum());
+    let (n, spent, waiting) = drain_plan(&queued, op_copies, taken.1, COPIES_A_FRAME);
+    taken.1 += spent;
+    if n == queued.len() {
+        return std::mem::take(&mut *queued);
+    }
+    {
+        add(COPIES_WAITED, waiting);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::info!(
@@ -673,6 +685,9 @@ pub(crate) fn take() -> Vec<Op> {
             );
         });
     }
+    if n == 0 {
+        return Vec::new();
+    }
     let later = queued.split_off(n);
     std::mem::replace(&mut *queued, later)
 }
@@ -680,6 +695,26 @@ pub(crate) fn take() -> Vec<Op> {
 #[cfg(test)]
 mod copies_a_frame_tests {
     use super::ops_within;
+
+    #[test]
+    fn plans_preserve_the_fifo_prefix_and_waiting_counts() {
+        for bits in 0..4096usize {
+            let q: [u64; 6] = std::array::from_fn(|i| [0, 1, 512, 2049][(bits >> (2 * i)) & 3]);
+            for used in [0, 1, 511, 512, 2049] {
+                let most = 512.max(q.iter().sum::<u64>() / 4);
+                let mut spent = used;
+                let mut n = 0;
+                for c in q {
+                    if c > 0 && spent + c > most && !(n == 0 && used == 0) {
+                        break;
+                    }
+                    spent += c;
+                    n += 1;
+                }
+                assert_eq!(super::drain_plan(&q, |x| *x, used, 512), (n, spent - used, q[n..].iter().sum()));
+            }
+        }
+    }
 
     #[test]
     fn a_drain_takes_ops_up_to_the_frame_s_copies_in_order() {
