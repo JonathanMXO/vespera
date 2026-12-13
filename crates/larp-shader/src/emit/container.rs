@@ -64,6 +64,22 @@ impl SigElement {
     }
 }
 
+/// A lowered pixel input can acquire a different mode from its original
+/// declaration. Only unused user float channels may follow their live
+/// neighbours. Never change how an actual read or system value interpolates.
+pub(crate) fn match_unused_inputs(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let e = &inputs[i];
+        if e.usage != 0 || e.kind != 0 || e.comp != 9 || e.row.is_none() {
+            continue;
+        }
+        let mut modes = inputs.iter().filter(|x| x.row == e.row && x.usage != 0).map(|x| x.interp);
+        if let Some(mode @ 1..=7) = modes.next() && modes.all(|other| other == mode) {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
@@ -90,7 +106,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    // For inputs sharing a register the validator keeps declaration
+    // order, even if a later semantic fills an earlier column (W, XYZ).
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), if input { 0 } else { elements[i].col }));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -449,6 +467,43 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unused_user_floats_follow_an_unambiguous_live_mode() {
+        let live = SigElement {
+            name: "UV".into(), index: 0, kind: 0, comp: 9, interp: 1,
+            row: Some(3), col: 0, cols: 1, usage: 1, half: false,
+        };
+        let idle = SigElement { usage: 0, col: 1, interp: 2, ..live.clone() };
+        for (kind, comp, row, usage, expected) in [
+            (0, 9, Some(3), 0, 1), (0, 9, Some(3), 1, 2), (0, 9, Some(2), 0, 2),
+            (13, 5, Some(3), 0, 2), (0, 5, Some(3), 0, 2), (0, 9, None, 0, 2),
+        ] {
+            let mut rows = [SigElement { kind, comp, row, usage, ..idle.clone() }, live.clone()];
+            match_unused_inputs(&mut rows);
+            assert_eq!(rows[0].interp, expected);
+            assert_eq!(rows[1], live);
+        }
+        let mut rows = [idle, live.clone(), SigElement { col: 2, interp: 3, ..live }];
+        match_unused_inputs(&mut rows);
+        assert_eq!(rows[0].interp, 2);
+    }
+
+    #[test]
+    fn packed_inputs_preserve_declaration_order_within_each_register() {
+        let w = SigElement {
+            name: "TEXCOORD".into(), index: 3, kind: 0, comp: 9, interp: 2,
+            row: Some(5), col: 3, cols: 1, usage: 1, half: false,
+        };
+        let xyz = SigElement { name: "NORMAL".into(), index: 0, col: 0, cols: 3, usage: 0, ..w.clone() };
+        let first = SigElement { row: Some(1), col: 0, ..w.clone() };
+        let rows = [w, first, xyz];
+        let input = signature(&rows, true);
+        assert_eq!([input[32], input[64], input[96]], [1, 8, 7]);
+        assert_eq!([input[33], input[65], input[97]], [1, 8, 0]);
+        let output = signature(&rows, false);
+        assert_eq!([output[32], output[64], output[96]], [1, 7, 8]);
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {
