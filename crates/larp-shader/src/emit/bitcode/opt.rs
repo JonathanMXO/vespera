@@ -639,6 +639,21 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    // Possible one bits, hence also a conservative unsigned upper bound.
+    // Look back at most two instructions. Unknowns retain all bits.
+    fn possible_bits(&self, v: V, depth: u8) -> u32 {
+        if depth == 0 {
+            return u32::MAX;
+        }
+        if let V::Inst(i) = v
+            && let Op::Bin(op @ (Bin::And | Bin::Shl | Bin::LShr), x, k) = self.insts[i as usize].op
+            && let Some((32, n)) = self.int_k(k)
+        {
+            return shifted_bits(op, self.possible_bits(x, depth - 1), n as u32);
+        }
+        u32::MAX
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -648,9 +663,19 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
+            Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
+                let &[code, x, limit] = args.as_slice() else { return None };
+                if self.int_k(code) != Some((32, 40)) {
+                    return None;
+                }
+                // UMin on descriptor-table offsets. A clamp on any actual
+                // data index with unknown high bits remains in place.
+                let (32, cap) = self.int_k(limit)? else { return None };
+                (u64::from(self.possible_bits(x, 2)) <= cap).then_some(x)
+            }
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
@@ -690,6 +715,8 @@ impl Module {
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
+                    (Bin::And, _, Some(m))
+                        if narrow && bits == 32 && self.possible_bits(a, 2) & !(m as u32) == 0 => Some(a),
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
@@ -1005,6 +1032,9 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
+        let narrow = passes & FOLD != 0
+            && super::super::lower::compact_view_shift(super::super::by_hash::current_hash())
+            && super::super::lower::host_uses_wave32();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
@@ -1105,7 +1135,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1452,8 +1482,33 @@ impl Module {
     }
 }
 
+fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
+    match op {
+        Bin::And => bits & n,
+        Bin::Shl if n < 32 => bits << n,
+        Bin::LShr if n < 32 => bits >> n,
+        _ => u32::MAX,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn possible_bits_keep_every_set_bit_and_reject_invalid_shifts() {
+        let bound = shifted_bits(Bin::Shl, shifted_bits(Bin::LShr, u32::MAX, 5), 2);
+        assert_eq!(bound, 0x1fff_fffc);
+        for n in 0..32 {
+            for x in [0, 1, 0x8000_0000, 0xaaaa_5555, u32::MAX] {
+                let m = shifted_bits(Bin::And, u32::MAX, 0x8fff_ffff);
+                assert_eq!(((x & m) >> n) & !shifted_bits(Bin::LShr, m, n), 0);
+                assert_eq!(((x & m) << n) & !shifted_bits(Bin::Shl, m, n), 0);
+                assert!(((x >> 5) << 2) <= bound);
+            }
+        }
+        assert_eq!(shifted_bits(Bin::LShr, 1, 32), u32::MAX);
+        assert_eq!(shifted_bits(Bin::AShr, 1, 31), u32::MAX);
+    }
+
     use std::collections::HashMap;
 
     use super::*;
