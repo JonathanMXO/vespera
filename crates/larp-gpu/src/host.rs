@@ -6359,15 +6359,26 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     });
 }
 
-/// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
-fn join_copy_ranges(
+/// Feed both indexes from the same writes. An empty append leaves
+/// both indexes and their published snapshot unchanged.
+fn append_writes(
+    written: &mut Vec<(usize, usize)>,
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
-) {
+) -> bool {
     let old = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    // The existing prefix is already sorted and joined.
-    if old == ranges.len() { return; }
+    if old == ranges.len() { return false; }
+    // Short repeated batches need neither a new union nor a write lock.
+    // Ownership matters even if the global address union stays unchanged.
+    if old != 0 && ranges.len() - old <= 8 && ranges[old..].iter().all(|&(owner, start, end)| {
+        let i = ranges[..old].partition_point(|&(o, a, _)| (o, a) <= (owner, start));
+        i > 0 && ranges[i - 1].0 == owner && ranges[i - 1].2 >= end
+    }) {
+        ranges.truncate(old);
+        return false;
+    }
+    join_ranges(written, ranges[old..].iter().map(|&(_, a, b)| (a, b)));
     ranges.sort_unstable();
     ranges.dedup_by(|next, prev| {
         if next.0 == prev.0 && next.1 <= prev.2 {
@@ -6377,8 +6388,18 @@ fn join_copy_ranges(
             false
         }
     });
+    true
 }
 
+fn owned_writes<'a>(
+    back: &'a [Declared], backs: &'a [(usize, usize)], closed: &'a [Closed],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    back.iter().flat_map(|(shadow, ranges)| {
+        let owner = std::sync::Arc::as_ptr(shadow) as usize;
+        ranges.iter().map(move |&(a, b)| (owner, a, b))
+    }).chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(closed_in_line(closed))
+}
 
 #[test]
 fn joined_flight_ranges_keep_owner_boundaries_and_capacity() {
@@ -6386,12 +6407,21 @@ fn joined_flight_ranges_keep_owner_boundaries_and_capacity() {
     let mut owned = Vec::with_capacity(16);
     for batch in [vec![(2, 5, 9), (1, 1, 4), (1, 6, 10), (1, 4, 6)],
                   vec![(1, 7, 7), (1, 3, 5), (2, 10, 12), (2, 12, 11)], vec![]] {
-        join_ranges(&mut spans, batch.iter().map(|&(_, a, b)| (a, b)));
-        join_copy_ranges(&mut owned, batch);
+        let valid = batch.iter().any(|&(_, a, b)| a < b);
+        assert_eq!(append_writes(&mut spans, &mut owned, batch), valid);
     }
     assert_eq!(spans, [(1, 12)]);
     assert_eq!(owned, [(1, 1, 10), (2, 5, 9), (2, 10, 12)]);
     assert!(owned.capacity() >= 16 && spans.capacity() >= 16);
+    assert!(!append_writes(&mut spans, &mut owned, [(0, 3, 3), (0, 4, 2)]));
+    assert!(append_writes(&mut spans, &mut owned, [(0, 7, 9)]));
+    assert_eq!(spans, [(1, 12)]);
+    assert_eq!(owned[0], (0, 7, 9));
+    assert!(!append_writes(&mut spans, &mut owned, [(0, 7, 9), (1, 2, 3), (2, 5, 8)]));
+    assert_eq!(owned.len(), 4);
+    assert!(append_writes(&mut spans, &mut owned, [(2, 8, 10)]));
+    assert_eq!(owned.last(), Some(&(2, 5, 12)));
+    assert!(append_writes(&mut spans, &mut owned, [(0, 1, 4)]));
 }
 
 /// Whether anything is in the air.
@@ -9712,26 +9742,16 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
+            let remaining = items.iter().filter_map(|item| {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
+                    Some(owned_writes(&flight.back, &flight.backs, &flight.closed))
+                } else {
+                    None
                 }
-            }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            });
+            append_writes(written, by_copy, remaining.flatten());
+            // Always publish a rebuild, including retirement of the last write.
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10359,26 +10379,9 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            if append_writes(written, by_copy, owned_writes(&sent.back, &sent.backs, &sent.closed)) {
+                in_air_changed(written, by_copy);
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -10442,26 +10445,9 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            if append_writes(written, by_copy, owned_writes(&sent.back, &sent.backs, &sent.closed)) {
+                in_air_changed(written, by_copy);
+            }
             *flying += 1;
             items.push(Late::Run(Flight {
                 number,
