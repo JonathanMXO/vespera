@@ -609,7 +609,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 /// The texture copies (uploads, levels a change keeps, moves) the drains
 /// record in a frame before the rest wait for the next submission, in the
 /// order queued. In Test #19 a close-up cutscene at the card's wall had the
-/// title let levels go and ask for them back every few frames: 1,800â€“2,240
+/// title let levels go and ask for them back every few frames: 1,800–2,240
 /// copies a frame and 72 textures made a frame, the card busy copying at
 /// 12 fps. A copy that waits leaves the handle showing its texture before
 /// it (the new one waits behind the handle's entry until a drain sends its

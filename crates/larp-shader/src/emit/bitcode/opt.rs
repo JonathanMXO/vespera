@@ -2434,7 +2434,7 @@ mod tests {
         }
         let elapsed_mod = t0.elapsed();
 
-        // 3) Benchmark large single-shader lowering + opt + write (200 shaders Ã— 400 loop steps).
+        // 3) Benchmark large single-shader lowering + opt + write (200 shaders × 400 loop steps).
         let mut big_digest = blake3::Hasher::new();
         let t1 = Instant::now();
         let mut big_bytes = 0usize;
