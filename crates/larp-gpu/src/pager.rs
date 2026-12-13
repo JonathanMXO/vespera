@@ -951,7 +951,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         };
         let room = budget.saturating_sub(used);
         if blocks > room {
-            return reject(OVER_BLOCK);
+            return reject(block_bucket(blocks));
         }
         if count > 2 || used > budget || !REUSE_AT_LIMIT.load(Relaxed) {
             return reject(OVER_POLICY);
@@ -1185,11 +1185,23 @@ const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
 // Replacement for the map refusal counter, not an extra atomic per retry.
 const OVER_BLOCK: usize = 29;
-const OVER_POLICY: usize = 30;
-const OVER_BUSY: usize = 31;
-const OVER_RUN: usize = 32;
-const HEADER_FITS: usize = 33;
-const COUNTS: usize = 34;
+const OVER_MID: usize = 30;
+const OVER_LARGE: usize = 31;
+const OVER_POLICY: usize = 32;
+const OVER_BUSY: usize = 33;
+const OVER_RUN: usize = 34;
+const HEADER_FITS: usize = 35;
+const COUNTS: usize = 36;
+
+// Sum of rounded large chunks in a single request, before the small
+// header estimate. Retry counts are not counts of distinct textures.
+fn block_bucket(blocks: u64) -> usize {
+    match blocks {
+        0..=65536 => OVER_BLOCK,
+        65537..=1048576 => OVER_MID,
+        _ => OVER_LARGE,
+    }
+}
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1329,7 +1341,9 @@ pub(crate) fn line(frames: f64) {
     }
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
-        tracing::info!(frame = crate::frame::current(), blocks = n[OVER_BLOCK], policy = n[OVER_POLICY],
+        let blocks = n[OVER_BLOCK..=OVER_LARGE].iter().sum::<u64>();
+        tracing::info!(frame = crate::frame::current(), blocks, policy = n[OVER_POLICY],
+            block_64k = n[OVER_BLOCK], block_to_1m = n[OVER_MID], block_above_1m = n[OVER_LARGE],
             busy = n[OVER_BUSY], no_run = n[OVER_RUN], headers_served = n[HEADER_FITS],
             "stream map budget per window");
     }
@@ -1419,6 +1433,16 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn block_refusals_count_each_rounded_map_once() {
+        let mut c = [0usize; COUNTS];
+        for pages in [1, 2, 16, 17, 64] {
+            c[block_bucket(pages << 16)] += 1;
+        }
+        assert_eq!(&c[OVER_BLOCK..=OVER_LARGE], &[1, 2, 2]);
+        assert_eq!(c[OVER_BLOCK..=OVER_RUN].iter().sum::<usize>(), 5);
+    }
 
     #[test]
     fn header_admission_only_charges_the_real_block() {
