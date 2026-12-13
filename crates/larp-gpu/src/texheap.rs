@@ -189,6 +189,14 @@ pub(crate) struct Asked<'a> {
     pub(crate) compact_mb: Option<&'a str>,
 }
 
+// The 6 GiB launcher profile spells out the small-card default. Respect
+// every non-default block size and explicit reclamation or pacing choice.
+fn adaptive_settings(p: Policy, asked: Asked<'_>) -> bool {
+    p.small && p.release && p.block == SMALL_CARD_BLOCK
+        && asked.block_mb.is_none_or(|s| s.trim() == "16")
+        && asked.release.is_none() && asked.spares.is_none() && asked.compact_mb.is_none()
+}
+
 /// The policy for a card of `dedicated` bytes (0: not known) with what the
 /// launch asked. A small card ([`SMALL_CARD`] or less) gets
 /// [`SMALL_CARD_BLOCK`] heaps, the giving back, and its room's spares held
@@ -281,17 +289,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                             std::env::var("LARP_TEXHEAP_SPARES").ok(),
                             std::env::var("LARP_TEXHEAP_COMPACT_MB").ok(),
                         );
-                        let mut p = policy_for(
-                            dedicated,
-                            Asked {
-                                block_mb: block_mb.as_deref(),
-                                release: release.as_deref(),
-                                spares: spares.as_deref(),
-                                compact_mb: compact_mb.as_deref(),
-                            },
-                        );
-                        p.adaptive = p.small && p.release && cfg!(target_os = "windows")
-                            && [block_mb, release, spares, compact_mb].iter().all(Option::is_none)
+                        let asked = Asked {
+                            block_mb: block_mb.as_deref(),
+                            release: release.as_deref(),
+                            spares: spares.as_deref(),
+                            compact_mb: compact_mb.as_deref(),
+                        };
+                        let mut p = policy_for(dedicated, asked);
+                        p.adaptive = adaptive_settings(p, asked) && cfg!(target_os = "windows")
                             && host.is_discrete_nvidia() && !crate::host::on_wine();
                         p
                     });
@@ -539,6 +544,22 @@ mod policy_tests {
 
     fn compact(dedicated: u64, value: Option<&str>) -> u64 {
         policy_for(dedicated, Asked { compact_mb: value, ..Asked::default() }).compact >> 20
+    }
+
+    #[test]
+    fn launcher_block_is_default_only_for_the_small_card_policy() {
+        let launcher = ask(Some("16"), None, None);
+        for a in [launcher, Asked::default()] {
+            assert!(adaptive_settings(policy_for(RTX_4050_LAPTOP, a), a));
+            assert!(!adaptive_settings(policy_for(8192 * MIB, a), a));
+        }
+        for a in [
+            ask(Some("32"), None, None), ask(Some("bad"), None, None),
+            ask(Some("16"), Some("on"), None), ask(Some("16"), None, Some("2")),
+            Asked { compact_mb: Some("96"), ..launcher },
+        ] {
+            assert!(!adaptive_settings(policy_for(RTX_4050_LAPTOP, a), a));
+        }
     }
 
     #[test]

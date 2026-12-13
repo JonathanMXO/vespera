@@ -783,6 +783,8 @@ static VIEW_AGE: AtomicU64 = AtomicU64::new(0);
 static BACKLOG: AtomicU64 = AtomicU64::new(0);
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
+static REUSE_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+static REUSE_HITS: AtomicU64 = AtomicU64::new(0);
 static VIEW_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 // CPU-side descriptor refresh, not GPU completion or first visible pixel.
@@ -1970,6 +1972,7 @@ struct Stored {
     kept_frame: u64,
     /// Last transition out of the kept set was a quick hit.
     quick_hit: bool,
+    deferred_once: bool,
     /// Where its memory lies while it is kept, with the giving back
     /// (`crate::texheap::release_on`): the heap that goes back with it.
     piece: Option<crate::texheap::Piece>,
@@ -2058,6 +2061,10 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.deferred_once {
+                s.deferred_once = false;
+                if crate::cardzones::times() { REUSE_HITS.fetch_add(1, Relaxed); }
+            }
             s.quick_hit = crate::frame::current().saturating_sub(s.kept_frame) <= GRACE_FRAMES;
             add(FROM_KEPT, 1);
         } else {
@@ -2090,6 +2097,7 @@ impl Store {
             bytes: 0,
             kept_frame: 0,
             quick_hit: false,
+            deferred_once: false,
             piece: None,
             hashes,
         });
@@ -2148,7 +2156,7 @@ impl Store {
         };
         let cap = kept_cap();
         let squeeze = f.squeeze();
-        self.prefer_reuse = cap.is_none() && squeeze == 0 && crate::texheap::policy().adaptive;
+        self.prefer_reuse = reuse_window(cap, squeeze) && crate::texheap::policy().adaptive;
         self.limit = squeezed_limit(kept_limit(Some(f.target()), cap), squeeze);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -2268,11 +2276,15 @@ impl Store {
         while (self.limit == 0 || self.kept_bytes > self.limit) && !self.graced(frame) {
             let Some((&since, &name)) = self.kept.first_key_value() else { break };
             let mut victim = (since, name);
-            if self.prefer_reuse && let Some(s) = self.by_name.get(&name) && s.quick_hit {
+            if self.prefer_reuse && let Some(s) = self.by_name.get(&name) && s.quick_hit && !s.deferred_once {
                 let candidates = self.kept.iter().skip(1).map(|(&at, &n)| {
                     self.by_name.get(&n).map(|t| ((at, n), t.kept_frame, t.bytes, t.quick_hit))
                 });
                 if let Some(cold) = cold_peer(frame, s.kept_frame, s.bytes, candidates) {
+                    if let Some(hot) = self.by_name.get_mut(&name) {
+                        hot.deferred_once = true;
+                        if crate::cardzones::times() { REUSE_DEFERRALS.fetch_add(1, Relaxed); }
+                    }
                     victim = cold;
                 }
             }
@@ -2320,6 +2332,11 @@ impl Store {
 /// back as a new texture (`COPIES_A_FRAME`).
 const GRACE_FRAMES: u64 = 8;
 
+// The launcher's 160 MiB ceiling still governs the number of bytes.
+fn reuse_window(cap: Option<u64>, squeeze: u64) -> bool {
+    squeeze == 0 && (cap.is_none() || cap == Some(160 << 20))
+}
+
 // Ordinary ceiling only. Trade an expired quick hit for an equally large,
 // expired cold neighbor. Never pin beyond one extra grace interval or
 // change which heaps are explicitly reclaimed under pressure.
@@ -2339,6 +2356,10 @@ fn cold_peer<T>(
 
 #[test]
 fn ceiling_reuse_never_changes_bytes_or_takes_a_graced_peer() {
+    assert!(reuse_window(Some(160 << 20), 0));
+    assert!(!reuse_window(Some(160 << 20), 1));
+    assert!(!reuse_window(Some(0), 0));
+    assert!(!reuse_window(Some(128 << 20), 0));
     let pick = |frame, count| cold_peer(frame, 10, 1024, (0..count).map(|index| {
         Some((index, 11, if index == 0 { 512 } else { 1024 }, index == 1))
     }));
@@ -4286,6 +4307,11 @@ pub(crate) fn line(frames: f64) {
         let max_waiting = BACKLOG.swap(0, Relaxed);
         let planned = PLANNED.swap(0, Relaxed);
         let sent = SENT.swap(0, Relaxed);
+        let reuse_deferrals = REUSE_DEFERRALS.swap(0, Relaxed);
+        let reuse_hits = REUSE_HITS.swap(0, Relaxed);
+        if reuse_deferrals | reuse_hits != 0 {
+            tracing::info!(reuse_deferrals, reuse_hits, "kept mip second chances this interval");
+        }
         let views = VIEW_CHANGES.swap(0, Relaxed);
         if planned | sent | views | max_waiting | head_frames | refresh_frames != 0 {
             tracing::info!(head_frames, refresh_frames, max_waiting, planned, sent, views,
