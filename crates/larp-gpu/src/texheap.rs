@@ -149,6 +149,8 @@ pub(crate) struct Policy {
     /// Empty heaps a pool keeps with the use past the target, and at or
     /// under it (`crate::cardmem::spare_blocks`).
     pub(crate) tight_spares: usize,
+    /// Use the reserve as the compaction floor at full memory pressure.
+    pub(crate) adaptive: bool,
     pub(crate) room_spares: usize,
     /// Bytes a second of shown textures moved out of nearly empty heaps
     /// into fuller ones while the use is past the target (`crate::mips`
@@ -161,6 +163,7 @@ impl Default for Policy {
     fn default() -> Self {
         Policy {
             small: false,
+            adaptive: false,
             block: DEFAULT_BLOCK,
             release: false,
             tight_spares: crate::cardmem::SPARES_TIGHT,
@@ -224,7 +227,7 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
         .filter(|mb| *mb <= COMPACT_MOST_MB)
         .unwrap_or(if small { SMALL_CARD_COMPACT_MB } else { 0 })
         << 20;
-    Policy { small, block, release, tight_spares, room_spares, compact }
+    Policy { small, block, release, tight_spares, room_spares, compact, adaptive: false }
 }
 
 /// The policy chosen at the allocator's making.
@@ -278,7 +281,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                             std::env::var("LARP_TEXHEAP_SPARES").ok(),
                             std::env::var("LARP_TEXHEAP_COMPACT_MB").ok(),
                         );
-                        policy_for(
+                        let mut p = policy_for(
                             dedicated,
                             Asked {
                                 block_mb: block_mb.as_deref(),
@@ -286,13 +289,18 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                                 spares: spares.as_deref(),
                                 compact_mb: compact_mb.as_deref(),
                             },
-                        )
+                        );
+                        p.adaptive = p.small && p.release && cfg!(target_os = "windows")
+                            && [block_mb, release, spares, compact_mb].iter().all(Option::is_none)
+                            && host.is_discrete_nvidia() && !crate::host::on_wine();
+                        p
                     });
                     tracing::info!(
                         dedicated_mb = dedicated >> 20,
                         small = policy.small,
                         block_mb = policy.block >> 20,
                         release = policy.release,
+                        adaptive = policy.adaptive,
                         tight_spares = policy.tight_spares,
                         room_spares = policy.room_spares,
                         compact_mb_per_s = policy.compact >> 20,

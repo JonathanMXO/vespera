@@ -2426,12 +2426,22 @@ struct Pace {
 /// leave is free space spread over fuller ones). With the use near the
 /// wall (`tight`) the marks are [`HURRY_FROM_TIGHT`] and
 /// [`HURRY_UNTIL_TIGHT`].
-fn pace(rate: u64, free: Option<u64>, hurrying: bool, tight: bool) -> (Pace, bool) {
-    let from = match (tight, hurrying) {
-        (false, false) => HURRY_FROM,
-        (false, true) => HURRY_UNTIL,
-        (true, false) => HURRY_FROM_TIGHT,
-        (true, true) => HURRY_UNTIL_TIGHT,
+///
+/// At the wall use the same reserve as Store::trim. Start with two
+/// complete heaps of slack and ease off below one. These are triggers,
+/// not a guarantee that a racing allocation will leave that much free.
+fn pace(
+    rate: u64, free: Option<u64>, hurrying: bool, tight: bool, wall: Option<(u64, u64)>,
+) -> (Pace, bool) {
+    let from = if let Some((reserve, block)) = wall {
+        reserve.saturating_add(block.saturating_mul(if hurrying { 1 } else { 2 }))
+    } else {
+        match (tight, hurrying) {
+            (false, false) => HURRY_FROM,
+            (false, true) => HURRY_UNTIL,
+            (true, false) => HURRY_FROM_TIGHT,
+            (true, true) => HURRY_UNTIL_TIGHT,
+        }
     };
     let hurry = free.is_some_and(|free| free >= from);
     let pace = if hurry {
@@ -2519,16 +2529,19 @@ struct Sparse {
 /// (a quarter but in a hurry, [`pace`]) all of whose bytes can be moved or
 /// dropped, the one with the fewest bytes taken (the least to move for a
 /// whole heap back).
-fn best_heap(units: impl Iterator<Item = Sparse>, block: u64, part: u64) -> Option<(u64, u64)> {
+fn best_heap(
+    units: impl Iterator<Item = Sparse>, block: u64, part: u64, mut kept: impl FnMut(u64) -> u64,
+) -> Option<(u64, u64)> {
     units
-        .filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size && u.movable >= u.live)
+        .filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size)
+        .filter(|u| u.movable >= u.live || kept(u.unit) >= u.live - u.movable)
         .min_by_key(|u| (u.live, u.unit))
         .map(|u| (u.unit, u.live))
 }
 
 #[cfg(test)]
 fn heap_to_empty(units: &[Sparse], block: u64, part: u64) -> Option<u64> {
-    best_heap(units.iter().copied(), block, part).map(|(unit, _)| unit)
+    best_heap(units.iter().copied(), block, part, |_| 0).map(|(unit, _)| unit)
 }
 
 /// The bytes the mover may move after `elapsed_ms` at `rate` bytes a
@@ -2680,14 +2693,18 @@ impl Mover {
         if keys.is_empty() {
             return None;
         }
-        let kept = store.kept_by_heap();
+        let mut kept = None;
         let mut live = vec![0; keys.len()];
         crate::texheap::live(&keys, &mut live);
         let units = keys.into_iter().zip(live).map(|(unit, live)| {
             let seen = &self.by_unit[&unit];
-            Sparse { unit, size: seen.size, live, movable: seen.shown + kept.get(&unit).map_or(0, |k| k.kept) }
+            Sparse { unit, size: seen.size, live, movable: seen.shown }
         });
-        best_heap(units, crate::texheap::block(), pace.part)
+        // Scan cached textures only if a sparse candidate needs them
+        // to cover bytes that cannot be accounted for by shown mips.
+        best_heap(units, crate::texheap::block(), pace.part, |unit| {
+            kept.get_or_insert_with(|| store.kept_by_heap()).get(&unit).map_or(0, |k| k.kept)
+        })
     }
 }
 
@@ -2712,14 +2729,17 @@ fn evacuate(frame: u64) {
     let began = crate::host::now_us();
     let figures = crate::cardmem::figures();
     let over = figures.is_some_and(|f| f.used > f.target());
-    let tight = figures.is_some_and(|f| f.squeeze() >= HURRY_SQUEEZE);
+    let squeeze = figures.map_or(0, |f| f.squeeze());
+    let tight = squeeze >= HURRY_SQUEEZE;
+    let wall = figures.filter(|_| policy.adaptive && squeeze == crate::cardmem::SQUEEZE_FULL)
+        .map(|f| (f.reserve(), policy.block));
     let now = crate::host::now_ms();
     // The heaps' free space, for the pace (asked of the allocator with no
     // lock of the handles' held).
     let free = if over { crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { None };
     let (mut moves, pace) = with_mips(|m| {
         let mover = &mut m.mover;
-        let (pace, hurry) = pace(policy.compact, free, mover.hurrying, tight);
+        let (pace, hurry) = pace(policy.compact, free, mover.hurrying, tight, wall);
         if !over {
             // Nothing carried into the next stretch past the target.
             (mover.tokens, mover.at_ms, mover.current, mover.hurrying) = (0, None, None, false);
@@ -2871,13 +2891,17 @@ mod mover_tests {
     use super::{
         BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_FROM_TIGHT, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL,
         HURRY_UNTIL_TIGHT, MOVE_COPIES_MOST, MOVE_MOST, Mover,
-        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, pace, refill, within_budget,
+        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, refill, within_budget,
         within_copies,
     };
     use std::sync::atomic::AtomicU64;
 
     const MB: u64 = 1 << 20;
     const BLOCK: u64 = 16 * MB;
+
+    fn pace(rate: u64, free: Option<u64>, hurrying: bool, tight: bool) -> (Pace, bool) {
+        super::pace(rate, free, hurrying, tight, None)
+    }
 
     fn sparse(unit: u64, live: u64, movable: u64) -> Sparse {
         Sparse { unit, size: BLOCK, live, movable }
@@ -2933,6 +2957,22 @@ mod mover_tests {
     }
 
     #[test]
+    fn full_pressure_compaction_tracks_the_reserve_without_raising_move_limits() {
+        let rate = 96 * MB;
+        for budget in [3456, 5152, 6000] {
+            let reserve = crate::cardmem::reserve_for(budget * MB, true);
+            let at = |free, active| super::pace(rate, free, active, true, Some((reserve, BLOCK)));
+            let hurried = pace(rate, Some(HURRY_FROM), false, true);
+            let calm = pace(rate, None, false, true);
+            assert_eq!(at(Some(reserve + 2 * BLOCK), false), hurried);
+            assert_eq!(at(Some(reserve + 2 * BLOCK - 1), false), calm);
+            assert_eq!(at(Some(reserve + BLOCK), true), hurried);
+            assert_eq!(at(Some(reserve + BLOCK - 1), true), calm);
+            assert_eq!(at(None, true), calm);
+        }
+    }
+
+    #[test]
     fn a_pass_s_moves_stop_at_its_copies_and_the_first_always_moves() {
         assert!(within_copies(0, 500, MOVE_COPIES_MOST), "the first moves the pass on");
         assert!(within_copies(48, 12, MOVE_COPIES_MOST));
@@ -2951,9 +2991,18 @@ mod mover_tests {
     fn mover_preserves_the_occupancy_floor_and_tie_break_in_one_pass() {
         let units = [sparse(3, MB, MB), sparse(1, MB, MB), sparse(4, MB / 2, 0)];
         for part in [2, 4] {
-            assert_eq!(super::best_heap(units.into_iter(), BLOCK, part), Some((1, MB)));
-            assert_eq!(super::best_heap(units.into_iter().rev(), BLOCK, part), Some((1, MB)));
+            assert_eq!(super::best_heap(units.into_iter(), BLOCK, part, |_| 0), Some((1, MB)));
+            assert_eq!(super::best_heap(units.into_iter().rev(), BLOCK, part, |_| 0), Some((1, MB)));
         }
+    }
+
+    #[test]
+    fn only_sparse_heaps_with_missing_bytes_need_the_cache_index() {
+        let units = [sparse(0, 0, 0), sparse(1, 9 * MB, 0), sparse(2, MB, MB)];
+        assert_eq!(super::best_heap(units.into_iter(), BLOCK, 2, |_| panic!()), Some((2, MB)));
+        let units = [sparse(3, 3 * MB, MB), sparse(4, 2 * MB, MB)];
+        let best = super::best_heap(units.into_iter(), BLOCK, 2, |id| if id == 3 { 2 * MB } else { MB - 1 });
+        assert_eq!(best, Some((3, 3 * MB)));
     }
 
     #[test]
