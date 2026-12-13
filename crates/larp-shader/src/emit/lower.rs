@@ -2048,17 +2048,23 @@ fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
 // The host fills these static, heavily reused entries of the scratch
 // table before dispatch. Their indices do not depend on a lane or branch.
 // Keep the set small: each lifted dword can stay live across several loops.
-fn probe_list_word(hash: u64, offset: u32) -> bool {
+const PARTICLE_SORT: u64 = 0xf1ef_f11f_3156_6a6e;
+
+fn shared_list_word(hash: u64, offset: u32) -> bool {
+    if hash == PARTICLE_SORT { return offset == 32; }
     light_select(hash) && matches!(offset, 544 | 736 | 832 | 2144 | 2656 | 3008)
 }
 
 #[test]
 fn shared_probe_words_are_static_and_program_specific() {
+    assert!(shared_list_word(PARTICLE_SORT, 32));
+    assert!(!shared_list_word(PARTICLE_SORT, 64));
+    assert!(!shared_list_word(PARTICLE_SORT, 0));
     for hash in [0xa53a_7977_fe76_2268, 0x2fe0_7814_6e70_45ff, 0x5a51_983c_7d66_607b] {
         for offset in [544, 736, 832, 2144, 2656, 3008] {
-            assert!(probe_list_word(hash, offset));
-            assert!(!probe_list_word(hash, offset + 4));
-            assert!(!probe_list_word(hash ^ 1, offset));
+            assert!(shared_list_word(hash, offset));
+            assert!(!shared_list_word(hash, offset + 4));
+            assert!(!shared_list_word(hash ^ 1, offset));
         }
     }
 }
@@ -10287,7 +10293,8 @@ impl<'a> Lower<'a> {
     fn shift_at(&mut self, index: V) -> V {
         // A shared list word is invariant. Only hoist its clamped
         // SLOT_SHIFTS lookup. Never load the title's buffer here.
-        let c = if self.max_shift && light_select(super::by_hash::current_hash())
+        let hash = super::by_hash::current_hash();
+        let c = if self.max_shift && (light_select(hash) || hash == PARTICLE_SORT)
             && self.s.m.body_defines(self.s.entry, index)
         {
             self.s.entry
@@ -10478,7 +10485,7 @@ impl<'a> Lower<'a> {
             // and the wrapping carry, including at the 4 GiB boundary.
             // Only the fixed scratch-list SRV (SLOT_TABLES) can move.
             // Keep descriptor creation and all title accesses in place.
-            let c = if probe_list_word(super::by_hash::current_hash(), offset)
+            let c = if shared_list_word(super::by_hash::current_hash(), offset)
                 && self.s.m.body_defines(self.s.entry, addr)
             {
                 self.s.entry
@@ -12569,8 +12576,19 @@ impl<'a> Lower<'a> {
                     "v_max_u32" => pred::IUGT,
                     _ => pred::IULT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                if self.max_shift && super::by_hash::current_hash() == PARTICLE_SORT {
+                    // Vector integer min/max have no carry or SCC side effect.
+                    let op = match p {
+                        pred::SGT => 37,
+                        pred::SLT => 38,
+                        pred::IUGT => 39,
+                        _ => 40,
+                    };
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
+                } else {
+                    let t = self.s.m.cmp(c, p, a, b);
+                    self.s.m.select(c, t, a, b)
+                }
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);

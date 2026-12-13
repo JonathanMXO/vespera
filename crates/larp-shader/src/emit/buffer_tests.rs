@@ -930,6 +930,31 @@ mod gpu {
 
     #[test]
     #[ignore = "requires native wave32 D3D12"]
+    fn particle_min_max_is_exact_across_the_sign_boundary() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        let edge = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, u32::MAX];
+        let cases: Vec<_> = edge.iter().flat_map(|&a| edge.map(|b| [a,b,0,0])).collect();
+        for opcode in 0x11..=0x14 {
+            let build = |hash, wave| {
+                let _hash = super::super::by_hash::enter_hash(hash);
+                let old = lower::TEST_HOST_WAVE32.replace(Some(wave));
+                let cs = build_valu_cs(&[opcode << 25 | 2 << 9 | u32::from(vgpr(1))]);
+                lower::TEST_HOST_WAVE32.set(old);
+                cs
+            };
+            let sort = 0xf1ef_f11f_3156_6a6e;
+            assert_eq!(build(0, false).dxil, build(sort, false).dxil);
+            let expected = run(&host, &build(0, true), &cases, None).expect("original");
+            let optimized = build(sort, true);
+            assert_ne!(optimized.dxil, build(0, true).dxil);
+            let got = run(&host, &optimized, &cases, None).expect("sort");
+            assert_eq!(got, expected, "opcode {opcode}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
     fn scene_integer_rounding_matches_original_on_hardware() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host = device(false).expect("hardware");
