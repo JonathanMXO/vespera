@@ -172,6 +172,16 @@ namespace Larp
             Settings.Apply6GB(preset, "30", true);
             Same("6 GB profile as the first start", Settings.Value(preset, options, "upscaler_mode") + "|" + Settings.Value(preset, options, "fps")
                 + "|" + Settings.Value(preset, options, "framegen"), "performance|30|2x");
+            var small = new Store();
+            Settings.Set6GB(small, "30", true, "AMD Radeon RX 6550M", 4);
+            Same("4 GB auto + FSR", small.Get("stream_budget", "") + "|" + small.Get("upscaler", "") + "|" +
+                small.Get("framegen_by", "") + "|" + small.Get("reflex", ""), "auto|fsr|default|auto");
+            Settings.Set6GB(small, "30", true, "NVIDIA GeForce RTX 4050 Laptop GPU", 5.8);
+            Same("6 GB RTX", small.Get("stream_budget", "") + "|" + small.Get("upscaler", ""), "2600|dlss");
+            Settings.Set6GB(small, "60", false, "NVIDIA GeForce RTX 3080", 10);
+            Same("larger card uses its own budget", small.Get("stream_budget", ""), "auto");
+            Settings.Set6GB(small, "30", false, null, 0);
+            Same("unknown hardware", small.Get("stream_budget", "") + "|" + small.Get("upscaler", ""), "auto|fsr");
             Store noFg = new Store();
             Settings.Apply6GB(noFg, "60", false);
             Same("6 GB profile without frame generation", Settings.Value(noFg, options, "fps") + "|" + Settings.Value(noFg, options, "framegen"), "60|off");
@@ -617,7 +627,7 @@ namespace Larp
         [STAThread]
         static int Main(string[] args)
         {
-            if (args.Length == 1 && args[0] == "--write-preset") { Settings.Apply6GB(Store.Load()); return 0; }
+            if (args.Length == 1 && args[0] == "--write-preset") { Settings.Apply6GB(Store.Load(), "30", true); return 0; }
             if (args.Length == 1 && (args[0] == "--test-play" || args[0] == "--test-follow"))
             {
                 Store fixture = Store.Load();

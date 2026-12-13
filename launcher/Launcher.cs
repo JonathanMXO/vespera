@@ -718,33 +718,37 @@ namespace Larp
             string card = Machine.Card(out vram);
             int most;
             bool fg = Machine.FrameGeneration(card, vram, s.Get("mfg_unlocker", "off") == "on", out most) != null;
-            Apply6GB(s, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
+            Set6GB(s, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg, card, vram);
+            s.Save();
         }
 
         public static Store Preview6GB(Store current)
         {
             int most;
             double vram;
-            bool fg = Machine.FrameGeneration(Machine.Card(out vram), vram, current.Get("mfg_unlocker", "off") == "on", out most) != null;
+            string card = Machine.Card(out vram);
+            bool fg = Machine.FrameGeneration(card, vram, current.Get("mfg_unlocker", "off") == "on", out most) != null;
             Store preview = new Store();
-            Set6GB(preview, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
+            Set6GB(preview, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg, card, vram);
             return preview;
         }
 
         public static void Apply6GB(Store s, string fps, bool frameGeneration)
         {
-            Set6GB(s, fps, frameGeneration);
+            Set6GB(s, fps, frameGeneration, "NVIDIA GeForce RTX", 6);
             s.Save();
         }
 
-        static void Set6GB(Store s, string fps, bool frameGeneration)
+        internal static void Set6GB(Store s, string fps, bool frameGeneration, string card, double vram)
         {
+            bool rtx = !String.IsNullOrEmpty(card) && card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool six = vram >= 5 && vram <= 6.5;
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
             s.Set("fps", fps);
-            s.Set("stream_budget", "2600");
+            s.Set("stream_budget", six ? "2600" : "auto");
             s.Set("raytracing", "series-s-6gb");
-            s.Set("upscaler", "dlss");
+            s.Set("upscaler", rtx ? "dlss" : "fsr");
             s.Set("upscaler_mode", "performance");
             s.Set("sharpening", "0.3");
             s.Set("textures", "1 level down");
@@ -753,7 +757,8 @@ namespace Larp
             s.Set("heap_block", "16");
             s.Set("close_on_play", "on");
             s.Set("framegen", frameGeneration ? "2x" : "off");
-            s.Set("reflex", "on");
+            s.Set("reflex", rtx ? "on" : "auto");
+            if (!rtx) s.Set("framegen_by", "default");
             s.Set("keyboard_driving", "on");
             s.Set("prompts", "keys");
         }
