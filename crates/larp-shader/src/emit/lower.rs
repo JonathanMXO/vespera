@@ -1967,12 +1967,18 @@ fn surface_address_rules_do_not_enable_pose_or_probe_transforms() {
 }
 
 fn shared_table_base(hash: u64) -> bool {
-    surface_offsets(hash) || matches!(hash, 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268)
+    surface_offsets(hash) || city_probe(hash) || strand_or_pose(hash)
+        || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427)
 }
 
 #[test]
 fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
-    assert!(shared_table_base(0xa53a_7977_fe76_2268));
+    for hash in [0xa53a_7977_fe76_2268, 0xd164_4714_f77a_1cc1, 0xc519_f7a7_946e_3702,
+        0xb58e_b3ca_6ee4_6427, 0xae83_305f_523f_4b1b, 0xda16_56ad_2910_e4c7]
+    {
+        assert!(shared_table_base(hash) && compact_character_or_probe(hash));
+    }
+    assert!(!shared_table_base(0x12ea_e112_b559_091c));
     assert!(!shared_table_base(0));
     for k in [0u32, 32, 544, 3008, 0x8000_0000, 0xffff_ffe0] {
         for i in 0..=65535u32 {
@@ -1989,7 +1995,7 @@ pub(super) fn city_probe(hash: u64) -> bool {
 
 pub(super) fn compact_character_or_probe(hash: u64) -> bool {
     strand_or_pose(hash) || city_probe(hash) || matches!(hash,
-        0xc519_f7a7_946e_3702 |
+        0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427 |
         // Standard skinning variants present in the performance traces.
         0x12ea_e112_b559_091c | 0x24f9_89b9_8dcb_03f0 | 0x2bba_29bb_d7c0_19bc |
         0x36e0_10b5_3acf_fd77 | 0x3a79_195f_06d3_ed85 | 0x5124_16d9_75ac_e48b |
@@ -2004,7 +2010,7 @@ pub(super) fn compact_view_shift(hash: u64) -> bool {
         0x3989_71d1_222d_8f95 | 0x5bd9_5fde_c765_c0d6 | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x7c64_9c42_2f62_08e4 | 0x818a_9a0e_c6a5_3abb |
         0x89a6_2261_7919_c92a | 0x940c_2635_dc13_12f4 | 0xadc5_c689_b055_2cc2 |
-        0xb58e_b3ca_6ee4_6427 | 0xc519_3cba_395d_cfd7 | 0xdbbc_6ccc_5696_3935 |
+        0xc519_3cba_395d_cfd7 | 0xdbbc_6ccc_5696_3935 |
         0xf1ef_f11f_3156_6a6e | 0xff2a_fa5e_9a46_0ff0
     )
 }

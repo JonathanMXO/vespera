@@ -492,6 +492,10 @@ impl Module {
             0x8080_af82_aaac_33df | 0xae83_305f_523f_4b1b => self.fold_strand_limit(),
             _ => false,
         };
+        // Keep the original loop shape until the pose/strand matchers run.
+        if super::super::lower::strand_or_pose(hash) {
+            self.bypass_empty_arms();
+        }
         if changed {
             self.prune();
             for _ in 0..3 {
@@ -939,7 +943,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool, aligned_loads: bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, zero_tests: bool, aligned_loads: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
@@ -1080,7 +1084,7 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
-                if probe && matches!(p, pred::EQ | pred::NE) && self.int_k(b) == Some((32, 0))
+                if zero_tests && matches!(p, pred::EQ | pred::NE) && self.int_k(b) == Some((32, 0))
                     && let V::Inst(j) = a
                 {
                     match self.insts[j as usize].op {
@@ -1375,7 +1379,7 @@ impl Module {
         let packed = surface || (narrow && super::super::lower::compact_character_or_probe(hash));
         let aligned_loads = surface || matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
             && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
-        let probe = narrow && super::super::lower::city_probe(hash);
+        let zero_tests = narrow && (super::super::lower::city_probe(hash) || super::super::lower::strand_or_pose(hash));
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
@@ -1476,7 +1480,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe, aligned_loads)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, zero_tests, aligned_loads)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1870,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn city_probe_tests_keep_both_zero_signs_and_require_an_exact_tag_shift() {
+    fn character_and_probe_tests_keep_both_zero_signs_and_require_an_exact_tag_shift() {
         let mut m = Module::default();
         let b = m.new_block();
         let ty = m.int(32);
