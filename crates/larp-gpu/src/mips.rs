@@ -609,7 +609,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 /// The texture copies (uploads, levels a change keeps, moves) the drains
 /// record in a frame before the rest wait for the next submission, in the
 /// order queued. In Test #19 a close-up cutscene at the card's wall had the
-/// title let levels go and ask for them back every few frames: 1,800–2,240
+/// title let levels go and ask for them back every few frames: 1,800â€“2,240
 /// copies a frame and 72 textures made a frame, the card busy copying at
 /// 12 fps. A copy that waits leaves the handle showing its texture before
 /// it (the new one waits behind the handle's entry until a drain sends its
@@ -1824,6 +1824,44 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+fn sparse_victims(kept: &BTreeMap<u64, Name>, sparse: impl Fn(&Name) -> bool) -> Vec<(u64, Name)> {
+    kept.iter().filter(|(_, name)| sparse(name)).map(|(&at, &name)| (at, name)).collect()
+}
+
+// Account together only drops that retire under the exact same two clocks.
+fn record_drop(going: &mut VecDeque<(u64, u64, u64)>, started: u64, frame: u64, bytes: u64) {
+    if let Some((last, at, total)) = going.back_mut()
+        && (*last, *at) == (started, frame)
+        && let Some(sum) = total.checked_add(bytes)
+    {
+        *total = sum;
+        return;
+    }
+    going.push_back((started, frame, bytes));
+}
+
+#[test]
+fn sparse_then_oldest_matches_full_order_and_retirement_boundaries() {
+    let kept: BTreeMap<_, _> = (0..8).map(|i| (11 * i as u64, Name { path: 1, index: i, first: 0 })).collect();
+    for mask in 0..256u32 {
+        let sparse = |n: &Name| mask & (1 << n.index) != 0;
+        let mut expected: Vec<_> = kept.iter().map(|(&k, &v)| (k, v)).collect();
+        expected.sort_unstable_by_key(|(k, v)| (!sparse(v), *k));
+        let mut actual = sparse_victims(&kept, sparse);
+        let mut rest = kept.clone();
+        for (k, _) in &actual {
+            rest.remove(k);
+        }
+        actual.extend(rest);
+        assert_eq!(actual, expected);
+    }
+    let mut q = VecDeque::new();
+    for (started, frame, bytes) in [(4, 8, 1), (4, 8, 2), (5, 8, 4), (5, 9, 8)] {
+        record_drop(&mut q, started, frame, bytes);
+    }
+    assert_eq!(q, [(4, 8, 3), (5, 8, 4), (5, 9, 8)]);
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1980,30 +2018,27 @@ impl Store {
         if free >= asked {
             return;
         }
-        let mut order: Vec<(bool, u64, Name)> = self
-            .kept
-            .iter()
-            .map(|(&since, &name)| {
-                let sparse = self
-                    .by_name
-                    .get(&name)
-                    .and_then(|s| s.piece)
-                    .and_then(|p| units.get(&p.unit))
-                    .is_some_and(|u| nearly_empty(u.live, u.size));
-                (!sparse, since, name)
-            })
-            .collect();
-        order.sort_unstable_by_key(|&(dense, since, _)| (dense, since));
-        for (dense, since, name) in order {
+        // The tree is already oldest first. Snapshot only the sparse
+        // victims. If we run out, all survivors are in dense LRU order.
+        let sparse = sparse_victims(&self.kept, |name| {
+            self.by_name
+                .get(name)
+                .and_then(|s| s.piece)
+                .and_then(|p| units.get(&p.unit))
+                .is_some_and(|u| nearly_empty(u.live, u.size))
+        });
+        for (since, name) in sparse {
             if free >= asked || self.graced(frame) {
-                break;
+                return;
             }
             if let Some(bytes) = self.drop_kept(since, name, frame, true) {
                 free += bytes;
-                if !dense {
-                    crate::cardmem::add(crate::cardmem::SPARSE_DROPPED, 1);
-                }
+                crate::cardmem::add(crate::cardmem::SPARSE_DROPPED, 1);
             }
+        }
+        while free < asked && !self.graced(frame) {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            free += bytes;
         }
     }
 
@@ -2094,7 +2129,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         if as_free {
-            self.going.push_back((crate::host::started(), frame, s.bytes));
+            record_drop(&mut self.going, crate::host::started(), frame, s.bytes);
         }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
