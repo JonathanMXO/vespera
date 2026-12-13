@@ -403,7 +403,11 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             }
         }
         a.all = all;
-        let mut struck: Vec<Value> = Vec::new();
+        // All dependencies on membership are positive. Removing a value now
+        // can only disprove more candidates, never rescue one. Propagate down
+        // SSA chains in this walk instead of rescanning every instruction per
+        // link. Recompute branch and loop facts on the next round as before.
+        let before = a.same.len();
         for &b in &order {
             let block = &p.blocks[b];
             // joins: every lane arrives by the same edge, with a value alike on it
@@ -428,7 +432,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                     let ok = arrive
                         && block.preds.iter().zip(&phi.args).all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
                     if !ok {
-                        struck.push(phi.value);
+                        a.same.remove(&phi.value);
                     }
                 }
             }
@@ -447,7 +451,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                             _ => false,
                         };
                         if !ok && a.same.contains(&w) {
-                            struck.push(w);
+                            a.same.remove(&w);
                         }
                     }
                     continue;
@@ -457,16 +461,13 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                     let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
                     let ok = if compare { bits } else { numbers };
                     if !ok && a.same.contains(&w) {
-                        struck.push(w);
+                        a.same.remove(&w);
                     }
                 }
             }
         }
-        if struck.is_empty() {
+        if a.same.len() == before {
             return Some(a);
-        }
-        for v in struck {
-            a.same.remove(&v);
         }
     }
 }
@@ -818,5 +819,37 @@ mod tests {
             makers(&p, &st, &a, written(&p, 0x18, Reg::S(5))),
             Vec::<usize>::new()
         );
+    }
+}
+
+#[test]
+fn uniformity_propagates_through_joins_without_losing_scalar_inputs() {
+    use crate::ir::{Block, Exit, Phi};
+    let mut blocks = Vec::new();
+    for b in 0..=64 {
+        let mut phis = vec![];
+        if b != 0 {
+            for (k, reg) in [Reg::S(0), Reg::V(0)].into_iter().enumerate() {
+                let n = (2 * b + k) as u32;
+                phis.push(Phi { reg, value: Value(n), args: vec![Value(n - 2)] });
+            }
+        }
+        blocks.push(Block {
+            offset: b * 4,
+            preds: if b == 0 { vec![] } else { vec![b - 1] },
+            phis,
+            insts: vec![],
+            exit: if b == 64 { Exit::End } else { Exit::Jump(b + 1) },
+        });
+    }
+    let p = Program {
+        wave64: true, vgprs: 1, blocks,
+        inputs: vec![(Reg::S(0), Value(0)), (Reg::V(0), Value(1))],
+    };
+    let st = crate::structure::structure(&p).unwrap();
+    let a = find(&p, &st, &[]).unwrap();
+    for b in 0..=64 {
+        assert!(a.holds(Value(2 * b as u32), b));
+        assert!(!a.holds(Value(2 * b as u32 + 1), b));
     }
 }
