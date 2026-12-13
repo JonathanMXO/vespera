@@ -2136,8 +2136,13 @@ impl Store {
         // the target the heaps kept textures alone hold go back first; free
         // space is then held at the reserve only, and the kept textures
         // dropped for it are those of nearly empty heaps first.
-        let units = self.kept_units();
         let over = f.used.saturating_sub(f.target());
+        // Above target even abundant slack may hide an entire releasable
+        // heap. Below target the reserve alone decides whether to scan.
+        if over == 0 && free >= asked {
+            return;
+        }
+        let units = self.kept_units();
         if over > 0 {
             self.give_back_heaps(frame, over, &units);
         }
@@ -2419,11 +2424,18 @@ fn nearly_empty(live: u64, size: u64) -> bool {
 /// least kept for what goes back first.
 fn units_to_give_back(mut units: Vec<Unit>, need: u64, most: usize) -> Vec<(u64, u64)> {
     units.retain(|u| u.live > 0 && u.kept >= u.live);
-    units.sort_by(|a, b| {
+    let order = |a: &Unit, b: &Unit| {
         (u128::from(a.kept) * u128::from(b.size))
             .cmp(&(u128::from(b.kept) * u128::from(a.size)))
             .then(a.unit.cmp(&b.unit))
-    });
+    };
+    // At most four heaps in a frame. Rank only the winning prefix
+    // when there are many candidates, using the same total order.
+    if units.len() > most.max(16) {
+        units.select_nth_unstable_by(most, order);
+        units.truncate(most);
+    }
+    units.sort_unstable_by(order);
     let mut chosen = Vec::new();
     let mut back = 0u64;
     for u in units {
@@ -2444,6 +2456,19 @@ mod give_back_tests {
 
     fn unit(unit: u64, live: u64, kept: u64, size: u64) -> Unit {
         Unit { unit, live: live * MB, kept: kept * MB, size: size * MB }
+    }
+
+    #[test]
+    fn partial_heap_ranking_matches_full_order_with_ties_and_shown_levels() {
+        for count in [0, 4, 16, 17, 64, 255] {
+            let candidates: Vec<_> = (0..count).rev().map(|i| unit(i, i % 5, i % 13, 16 + i % 3)).collect();
+            for need in [0, 1, 43 * MB, u64::MAX] {
+                let all = units_to_give_back(candidates.clone(), need, usize::MAX);
+                for cap in [0, 1, 4, 16, 19] {
+                    assert_eq!(units_to_give_back(candidates.clone(), need, cap), all[..cap.min(all.len())]);
+                }
+            }
+        }
     }
 
     #[test]
