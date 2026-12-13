@@ -218,6 +218,7 @@ const SIX_GB_CARD: std::ops::RangeInclusive<u64> = (5 << 30)..=(6656 << 20);
 const SIX_GB_STREAM_BUDGET: u64 = 2600 << 20;
 static REUSE_AT_LIMIT: AtomicBool = AtomicBool::new(false);
 static REUSED_MAPS: AtomicU64 = AtomicU64::new(0);
+static REUSED_PAIRS: AtomicU64 = AtomicU64::new(0);
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -514,6 +515,8 @@ struct State {
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
+    /// Bit n means the class has pages whose longest free run is n.
+    populated: [u32; 2],
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
@@ -557,6 +560,7 @@ impl State {
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+            populated: [0; 2],
             resting: Vec::new(),
             counted: 0,
         }
@@ -722,11 +726,16 @@ impl State {
         if run == 0 {
             return;
         }
-        let set = &mut self.runs[usize::from(s.gpu)][run];
+        let class = usize::from(s.gpu);
+        let set = &mut self.runs[class][run];
         if on {
             set.insert(page);
+            self.populated[class] |= 1 << run;
         } else {
             set.remove(&page);
+            if set.is_empty() {
+                self.populated[class] &= !(1 << run);
+            }
         }
     }
 
@@ -744,15 +753,43 @@ impl State {
             .min()
     }
 
-    /// Only one chunk per class: the CPU and GPU runs cannot compete.
-    /// The same guard covers this check and both subsequent hand-outs.
+    /// For independent chunks, admission needs no page number. The real
+    /// hand-out below still uses the lowest page and first free slot.
+    fn has_run(&self, n: u32, gpu: bool) -> bool {
+        self.populated[usize::from(gpu)] >> n != 0
+    }
+
+    /// The same lock covers this preflight and both hand-outs. A second
+    /// chunk in the same class may only use what the first actually leaves.
     fn fits_charged(&self, virtuals: usize, physicals: usize, size: impl Fn(usize) -> u64) -> bool {
-        virtuals <= 1 && physicals <= 1 && virtuals + physicals > 0
-            && (0..virtuals + physicals).all(|i| {
-                let bytes = size(i);
-                (1..=15 * SLOT as u64).contains(&bytes)
-                    && self.existing_page(slots_for(bytes), i >= virtuals).is_some()
-            })
+        let count = virtuals + physicals;
+        if !(1..=2).contains(&count) {
+            return false;
+        }
+        let slots = |bytes| (1..=15 * SLOT as u64).contains(&bytes).then(|| slots_for(bytes));
+        let Some(n) = slots(size(0)) else { return false };
+        let gpu = virtuals == 0;
+        if !self.has_run(n, gpu) {
+            return false;
+        }
+        if count == 1 {
+            return true;
+        }
+        let Some(m) = slots(size(1)) else { return false };
+        if virtuals == 1 {
+            return self.has_run(m, true);
+        }
+        let Some(page) = self.existing_page(n, gpu) else { return false };
+        let Some(other) = self.existing_page(m, gpu) else { return false };
+        if page != other {
+            return true;
+        }
+        let used = self.small[&page].used;
+        let Some(at) = first_fit(used, n) else { return false };
+        let after = used | ((((1u32 << n) - 1) as u16) << at);
+        first_fit(after, m).is_some()
+            || self.runs[usize::from(gpu)][m as usize..].iter()
+                .any(|set| set.last().is_some_and(|&p| p != page))
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
@@ -902,7 +939,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             refuse(REFUSED_BUDGET, total);
             false
         };
-        if blocks != 0 || used != budget || virtuals > 1 || physicals > 1 || !REUSE_AT_LIMIT.load(Relaxed) {
+        if blocks != 0 || used != budget || count > 2 || !REUSE_AT_LIMIT.load(Relaxed) {
+            return reject();
+        }
+        // Do not extend reuse to maps with a retained prefix.
+        // SAFETY: the header contains the small-page count at +2.
+        if (virtuals == 2 || physicals == 2) && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
             return reject();
         }
         let Ok(g) = STATE.try_lock() else { return reject() };
@@ -960,7 +1002,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     if over {
         debug_assert_eq!(used, t.used());
-        REUSED_MAPS.fetch_add(1, Relaxed);
+        let counter = if virtuals == 2 || physicals == 2 { &REUSED_PAIRS } else { &REUSED_MAPS };
+        counter.fetch_add(1, Relaxed);
     }
     t.peak();
     // SAFETY: as above; the title's map takes its first chunk's address as
@@ -1279,7 +1322,12 @@ pub(crate) fn line(frames: f64) {
         let from = budget_from(BUDGET_FROM.load(Relaxed));
         tracing::info!("{}", refusals_line(r, since, used, budget, from));
         if REUSE_AT_LIMIT.load(Relaxed) {
-            tracing::info!(maps = REUSED_MAPS.load(Relaxed), "streamed memory: maps served at the limit since start");
+            let same_class_pairs = REUSED_PAIRS.load(Relaxed);
+            tracing::info!(
+                maps = REUSED_MAPS.load(Relaxed) + same_class_pairs,
+                same_class_pairs,
+                "streamed memory: maps served at the limit since start"
+            );
         }
     }
     // The registry walk and allocator lock below are only for the debug
@@ -1382,6 +1430,22 @@ mod tests {
             assert!(!alloc_map(other.as_mut_ptr().cast()));
             free_map(map.as_mut_ptr().cast());
             assert_eq!(Locked::take().used(), limit);
+            for (header, addr) in [(2, cpu), (0x0200, gpu)] {
+                let mut pair = [header, 0, 0, 0, bytes / 2, 0, 0, bytes / 2];
+                let mut retained = pair;
+                retained[0] |= 1 << 16;
+                assert!(!alloc_map(retained.as_mut_ptr().cast()));
+                assert_eq!((retained[1], retained[3], retained[6]), (0, 0, 0));
+                let mut too_large = pair;
+                too_large[7] += 1;
+                assert!(!alloc_map(too_large.as_mut_ptr().cast()));
+                assert_eq!((too_large[1], too_large[3], too_large[6]), (0, 0, 0));
+                assert!(alloc_map(pair.as_mut_ptr().cast()));
+                assert_eq!((pair[3], pair[6]), (addr as u64, addr as u64 + bytes / 2));
+                assert_eq!(Locked::take().used(), limit);
+                free_map(pair.as_mut_ptr().cast());
+                assert_eq!(Locked::take().used(), limit);
+            }
         }
         let guard = state();
         let st = guard.as_ref().unwrap();
@@ -1389,11 +1453,41 @@ mod tests {
         assert_eq!(st.small.len(), 2);
         assert!(st.small.values().all(|s| s.used == 0x0fff));
         assert_eq!(REUSED_MAPS.load(Relaxed), 1);
+        assert_eq!(REUSED_PAIRS.load(Relaxed), 2);
         assert_eq!(BREACHES.load(Relaxed), 0);
     }
 
     #[test]
-    fn two_small_chunks_fit_at_the_limit_only_in_separate_charged_runs() {
+    fn charged_pair_follows_actual_first_fit_without_mutating_either_class() {
+        let mut st = State::new(0x100000, 8);
+        for gpu in [false, true] {
+            for used in [0xff01, 0xffff, 0x0001, 0x0f0f, 0x1111, 0xaaaa, 0xf0f1] {
+                for next in [0xffff, 0x00ff, 0xf0f1] {
+                    st.set_small(3, Small { gpu, used: next });
+                    st.set_small(1, Small { gpu, used });
+                    for n in 1..=15 {
+                        let mut pages = [used, next];
+                        let first = pages.iter_mut().enumerate().find_map(|(i, bits)| {
+                            let slot = first_fit(*bits, n)?;
+                            *bits |= (((1u32 << n) - 1) as u16) << slot;
+                            Some([1, 3][i])
+                        });
+                        assert_eq!(st.existing_page(n, gpu), first);
+                        assert_eq!(st.has_run(n, gpu), first.is_some());
+                        for m in 1..=15 {
+                            let want = first.is_some() && pages.iter().any(|&v| first_fit(v, m).is_some());
+                            let size = |i: usize| u64::from([n, m][i]) * SLOT as u64;
+                            assert_eq!(st.fits_charged(2 * usize::from(!gpu), 2 * usize::from(gpu), size), want);
+                        }
+                    }
+                }
+            }
+            assert!(!st.fits_charged(2, 1, |_| SLOT as u64));
+        }
+    }
+
+    #[test]
+    fn two_small_chunks_need_distinct_space_on_charged_pages() {
         let mut st = State::new(0x100000, 8);
         let chunk = 4 * SLOT as u64;
         let fits = |st: &State| st.fits_charged(1, 1, |_| chunk);
@@ -1407,7 +1501,7 @@ mod tests {
         assert_eq!(st.existing_page(4, false), Some(1));
         assert_eq!(st.existing_page(4, true), Some(2));
         assert!(!st.fits_charged(1, 1, |i| chunk + i as u64));
-        assert!(!st.fits_charged(2, 0, |_| chunk));
+        assert!(st.fits_charged(2, 0, |_| chunk)); // Two separate CPU pages.
         assert!(!st.fits_charged(0, 2, |_| chunk));
         assert!(st.fits_charged(0, 1, |_| chunk));
         assert!(st.fits_charged(1, 0, |_| chunk));
@@ -1418,7 +1512,6 @@ mod tests {
         assert_eq!(st.small[&1].used, 0x0fff); // The checks never consume slots.
     }
 
-    #[test]
     /// An RTX 4060's run (7,188 MB budget, 7,956 MB card): more than a 6 GB
     /// card's 2,600 MB, not the 2,396 MB a third gave it.
     #[test]
