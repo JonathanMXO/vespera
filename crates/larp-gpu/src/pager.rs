@@ -57,8 +57,8 @@
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
-//! sets `g_mem_stream_starved`, except for complete fits in already charged
-//! small pages on the 6 GB NVIDIA profile. A new small page is refused when the
+//! sets `g_mem_stream_starved`, except when the new blocks fit and all small chunks fit
+//! in already charged pages on the 6 GB NVIDIA profile. A new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
@@ -216,6 +216,8 @@ const SIX_GB_CARD: std::ops::RangeInclusive<u64> = (5 << 30)..=(6656 << 20);
 /// [`auto_stream_budget`] on a [`SIX_GB_CARD`]: the launcher's 6 GB preset
 /// (`Apply6GB`, `launcher/Launcher.cs`).
 const SIX_GB_STREAM_BUDGET: u64 = 2600 << 20;
+// Keep admission identical in the existing 2600/2800 MiB launcher A/B.
+const TRIAL_BUDGET: u64 = 2800 << 20;
 static REUSE_AT_LIMIT: AtomicBool = AtomicBool::new(false);
 static REUSED_MAPS: AtomicU64 = AtomicU64::new(0);
 static REUSED_PAIRS: AtomicU64 = AtomicU64::new(0);
@@ -296,7 +298,7 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
-    let reuse = asked == SIX_GB_STREAM_BUDGET
+    let reuse = matches!(asked, SIX_GB_STREAM_BUDGET | TRIAL_BUDGET)
         && cfg!(target_os = "windows")
         && SIX_GB_CARD.contains(&physical)
         && crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
@@ -891,6 +893,14 @@ impl State {
     }
 }
 
+// The estimate charges a whole page even for a small header that fits
+// into a live CPU page. Only admit a single header + one GPU block when
+// that block consumes exactly the remaining budget. No trim prefix.
+fn header_map(virtuals: usize, physicals: usize, cpu: u64, gpu: u64, room: u64) -> bool {
+    virtuals == 1 && physicals == 1 && (1..=15 * SLOT as u64).contains(&cpu)
+        && gpu >= BIG && gpu <= room && round64k(gpu) == room
+}
+
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
 /// size}`; the virtual chunks first.
 ///
@@ -933,23 +943,31 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let over = used.wrapping_add(total) > budget;
     let mut g = if over {
         // Never wait on STATE for a request that would otherwise fail.
-        // Reject blocks and complex maps before consulting the run index.
-        let reject = || {
+        let reject = |reason| {
             t.starve();
-            refuse(REFUSED_BUDGET, total);
+            add(reason, 1);
+            add(REFUSED_BUDGET_BYTES, total);
             false
         };
-        if blocks != 0 || used != budget || count > 2 || !REUSE_AT_LIMIT.load(Relaxed) {
-            return reject();
+        let room = budget.saturating_sub(used);
+        if blocks > room {
+            return reject(OVER_BLOCK);
+        }
+        if count > 2 || used > budget || !REUSE_AT_LIMIT.load(Relaxed) {
+            return reject(OVER_POLICY);
+        }
+        let mixed = blocks != 0;
+        if mixed && (count != 2 || !header_map(virtuals, physicals, size(0), size(1), room)) {
+            return reject(OVER_POLICY);
         }
         // Do not extend reuse to maps with a retained prefix.
         // SAFETY: the header contains the small-page count at +2.
-        if (virtuals == 2 || physicals == 2) && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
-            return reject();
+        if (mixed || virtuals == 2 || physicals == 2) && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
+            return reject(OVER_POLICY);
         }
-        let Ok(g) = STATE.try_lock() else { return reject() };
-        if !g.as_ref().is_some_and(|st| st.fits_charged(virtuals, physicals, size)) {
-            return reject();
+        let Ok(g) = STATE.try_lock() else { return reject(OVER_BUSY) };
+        if !g.as_ref().is_some_and(|st| st.fits_charged(virtuals, if mixed { 0 } else { physicals }, size)) {
+            return reject(OVER_RUN);
         }
         g
     } else {
@@ -1001,7 +1019,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     if over {
-        debug_assert_eq!(used, t.used());
+        debug_assert_eq!(used + blocks, t.used());
+        if blocks > 0 {
+            add(HEADER_FITS, 1);
+        }
         let counter = if virtuals == 2 || physicals == 2 { &REUSED_PAIRS } else { &REUSED_MAPS };
         counter.fetch_add(1, Relaxed);
     }
@@ -1162,7 +1183,13 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+// Replacement for the map refusal counter, not an extra atomic per retry.
+const OVER_BLOCK: usize = 29;
+const OVER_POLICY: usize = 30;
+const OVER_BUSY: usize = 31;
+const OVER_RUN: usize = 32;
+const HEADER_FITS: usize = 33;
+const COUNTS: usize = 34;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1300,7 +1327,13 @@ pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
-    let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
+        tracing::info!(frame = crate::frame::current(), blocks = n[OVER_BLOCK], policy = n[OVER_POLICY],
+            busy = n[OVER_BUSY], no_run = n[OVER_RUN], headers_served = n[HEADER_FITS],
+            "stream map budget per window");
+    }
+    n[REFUSED_BUDGET] += n[OVER_BLOCK..=OVER_RUN].iter().sum::<u64>();
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let refused = Refused {
@@ -1388,6 +1421,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn header_admission_only_charges_the_real_block() {
+        let page = PAGE as u64;
+        for cpu in [0, 1, 4096, 61440, 61441, BIG, u64::MAX] {
+            for gpu in [0, BIG - 1, BIG, page, page + 1, 2 * page, u64::MAX] {
+                for room in [0, page, 2 * page] {
+                    let expected = (1..=61440).contains(&cpu) && gpu >= BIG
+                        && gpu <= room && room - gpu < page;
+                    assert_eq!(header_map(1, 1, cpu, gpu, room), expected);
+                    assert!(!header_map(2, 0, cpu, gpu, room));
+                    assert!(!header_map(0, 2, cpu, gpu, room));
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "run alone: installs the process-wide pager with synthetic title counters"]
     fn charged_run_map_round_trip_at_limit() {
         extern "system" fn noop(_: usize) {}
@@ -1398,8 +1447,11 @@ mod tests {
             lock: 0, lock_fn: noop as *const () as usize, unlock_fn: noop as *const () as usize,
             used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0,
         }).unwrap();
-        let base = 0x100000;
-        let mut st = State::new(base, 2);
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a test-owned reservation, released after all real blocks.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 4);
         for gpu in [false, true] {
             let page = st.buddy.take(0).unwrap();
             st.set_small(page, Small { gpu, used: 0x0fff });
@@ -1447,12 +1499,38 @@ mod tests {
                 assert_eq!(Locked::take().used(), limit);
             }
         }
+        let page = PAGE as u64;
+        let header = [0x0101u64, 0, 0, 0, bytes, 0, 0, page];
+        // SAFETY: two complete records, process-local counters and real reserved pages.
+        unsafe {
+            let mut mix = header;
+            assert!(!alloc_map(mix.as_mut_ptr().cast()));
+            Locked::take().set_used(limit - page);
+            REUSE_AT_LIMIT.store(false, Relaxed);
+            assert!(!alloc_map(mix.as_mut_ptr().cast()));
+            REUSE_AT_LIMIT.store(true, Relaxed);
+            mix[0] |= 1 << 16;
+            assert!(!alloc_map(mix.as_mut_ptr().cast()));
+            mix = header;
+            mix[4] += 1;
+            assert!(!alloc_map(mix.as_mut_ptr().cast()));
+            assert_eq!(mix[3], 0);
+            mix = header;
+            assert!(alloc_map(mix.as_mut_ptr().cast()));
+            assert_eq!(mix[3], cpu as u64);
+            assert_eq!(Locked::take().used(), limit);
+            assert_eq!(state().as_ref().unwrap().counted, 3 * page);
+            free_map(mix.as_mut_ptr().cast());
+            assert_eq!(Locked::take().used(), limit - page);
+        }
+        // SAFETY: no outstanding access to the synthetic arena.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
         let guard = state();
         let st = guard.as_ref().unwrap();
         assert_eq!(st.counted, (2 * PAGE) as u64);
         assert_eq!(st.small.len(), 2);
         assert!(st.small.values().all(|s| s.used == 0x0fff));
-        assert_eq!(REUSED_MAPS.load(Relaxed), 1);
+        assert_eq!(REUSED_MAPS.load(Relaxed), 2);
         assert_eq!(REUSED_PAIRS.load(Relaxed), 2);
         assert_eq!(BREACHES.load(Relaxed), 0);
     }
