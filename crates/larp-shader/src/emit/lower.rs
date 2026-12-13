@@ -1959,19 +1959,24 @@ pub(super) fn scene_pass(hash: u64) -> bool {
     matches!(hash,
         // Indirect lighting, integration, verification and binned tracing.
         0x0a5d_4f90_47b3_dce4 | 0x2dc3_64df_5d32_78b8 |
-        0x5a51_983c_7d66_607b | 0x6d7f_e774_5ab9_c6d8
+        0x5a51_983c_7d66_607b | 0x6d7f_e774_5ab9_c6d8 |
+        // Particle sort, classified scattering, matrix multiply, shadow culling.
+        0xf1ef_f11f_3156_6a6e | 0xbc6c_a78d_5425_c179 |
+        0xf842_5d3c_03df_62a0 | 0x87bf_9e3f_2bf2_f052
     )
 }
 
 // Only round-to-nearest uses the shorter integer path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
-    matches!(hash, 0x0a5d_4f90_47b3_dce4)
+    matches!(hash, 0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0)
 }
 
 #[test]
 fn scene_rounding_is_narrower_than_the_address_rules() {
     assert!(scene_integer_rne(0x0a5d_4f90_47b3_dce4));
     assert!(!scene_integer_rne(0x5a51_983c_7d66_607b));
+    assert!(scene_integer_rne(0xf842_5d3c_03df_62a0));
+    assert!(!scene_integer_rne(0xf1ef_f11f_3156_6a6e));
     for h in [0, 0x0e45_e59e_93b7_36e4, 0xb2b7_82b5_d732_607d] {
         assert!(!scene_pass(h) && !scene_integer_rne(h));
     }
