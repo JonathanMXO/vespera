@@ -493,7 +493,7 @@ impl Module {
             _ => false,
         };
         // Keep the original loop shape until the pose/strand matchers run.
-        if super::super::lower::strand_or_pose(hash) {
+        if super::super::lower::strand_dynamics(hash) {
             self.bypass_empty_arms();
         }
         if changed {
@@ -1379,7 +1379,7 @@ impl Module {
         let packed = surface || (narrow && super::super::lower::compact_character_or_probe(hash));
         let aligned_loads = surface || matches!(hash, 0xcf7a_9d32_8289_d2a8 | 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
             && passes & FOLD != 0 && super::super::lower::host_uses_wave32();
-        let zero_tests = narrow && (super::super::lower::city_probe(hash) || super::super::lower::strand_or_pose(hash));
+        let zero_tests = narrow && (super::super::lower::city_probe(hash) || super::super::lower::strand_dynamics(hash));
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();

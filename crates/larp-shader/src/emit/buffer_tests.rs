@@ -883,7 +883,9 @@ mod gpu {
     fn strand_rounding_is_scoped_to_wave32_animation() {
         let key = 0x269b_802f_878c_24e1;
         assert_eq!(strand_half(0, false).dxil, strand_half(key, false).dxil);
-        assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil, strand_half(0x0e45_e59e_93b7_36e4, true).dxil);
+        for pre_skin in [0x0e45_e59e_93b7_36e4, 0xb2b7_82b5_d732_607d] {
+            assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil, strand_half(pre_skin, true).dxil);
+        }
         let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
         assert_eq!(strand_half(0x12ea_e112_b559_091c, true).dxil != strand_half(key, true).dxil, fold);
     }
@@ -919,7 +921,8 @@ mod gpu {
                 expected.push(half | (sign >> 16));
             }
         }
-        for hash in [0x12ea_e112_b559_091c, 0x269b_802f_878c_24e1, 0x8080_af82_aaac_33df] {
+        for hash in [0x12ea_e112_b559_091c, 0x269b_802f_878c_24e1, 0x8080_af82_aaac_33df,
+                     0x0e45_e59e_93b7_36e4, 0xb2b7_82b5_d732_607d, 0xda16_56ad_2910_e4c7] {
             let got = run(&host, &strand_half(hash, true), &cases, None).expect("dispatch");
             assert_eq!(got, expected, "hash {hash:x}");
         }

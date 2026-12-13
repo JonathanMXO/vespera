@@ -1925,6 +1925,12 @@ pub(super) fn strand_or_pose(hash: u64) -> bool {
     )
 }
 
+// Keep both short PreSkin kernels on the original rounding and
+// address paths. Their wave32 DXIL is checked against ordinary skinning.
+pub(super) fn strand_dynamics(hash: u64) -> bool {
+    strand_or_pose(hash) && !matches!(hash, 0x0e45_e59e_93b7_36e4 | 0xb2b7_82b5_d732_607d)
+}
+
 // Measured foliage, deferred surfaces, vehicles, transforms and final
 // composition. This list only skips empty edges, not view/address folds.
 pub(super) fn city_draw(hash: u64) -> bool {
@@ -1967,7 +1973,7 @@ fn surface_address_rules_do_not_enable_pose_or_probe_transforms() {
 }
 
 fn shared_table_base(hash: u64) -> bool {
-    surface_offsets(hash) || city_probe(hash) || strand_or_pose(hash)
+    surface_offsets(hash) || city_probe(hash) || strand_dynamics(hash)
         || matches!(hash, 0xc519_f7a7_946e_3702 | 0xb58e_b3ca_6ee4_6427)
 }
 
@@ -5283,8 +5289,7 @@ impl<'a> Lower<'a> {
         // Keep PreSkin on its existing conversion. The compact form
         // helped Style, but not the short PreSkin dispatches.
         let hash = super::by_hash::current_hash();
-        let r = if !rtz && self.max_shift && strand_or_pose(hash)
-            && !matches!(hash, 0x0e45_e59e_93b7_36e4 | 0xb2b7_82b5_d732_607d)
+        let r = if !rtz && self.max_shift && strand_dynamics(hash)
         {
             if matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
                 | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec)
