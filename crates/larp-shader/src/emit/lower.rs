@@ -5216,7 +5216,13 @@ impl<'a> Lower<'a> {
         let r = if !rtz && self.max_shift && strand_or_pose(hash)
             && !matches!(hash, 0x0e45_e59e_93b7_36e4 | 0xb2b7_82b5_d732_607d)
         {
-            self.strand_rne(a, rebased, k13)
+            if matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
+                | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec)
+            {
+                self.interpolated_rne(a, rebased, k13)
+            } else {
+                self.strand_rne(a, rebased, k13)
+            }
         } else {
             self.half_magnitude(a, rebased, k13, k31, rtz)
         };
@@ -5228,6 +5234,32 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// At 0.5 the f32 step is exactly the binary16 subnormal step, 2^-24.
+    /// Adding a magnitude below 2^-14 rounds once, ties to even. Subtract
+    /// the bias as bits to get 0..=1024, including carry into the first
+    /// normal. Flushing f32 denormals cannot change a result this small.
+    /// Use the existing integer path for normal rounding and NaN payloads.
+    fn interpolated_rne(&mut self, a: V, rebased: V, k13: V) -> V {
+        let c = self.cur;
+        let (one, bias, inf) = (self.s.m.i32(1), self.s.m.i32(0xfff), self.s.m.i32(0x7c00));
+        let top = self.s.m.bin(c, Bin::LShr, a, k13);
+        let odd = self.s.m.bin(c, Bin::And, top, one);
+        let up = self.s.m.bin(c, Bin::Add, rebased, bias);
+        let up = self.s.m.bin(c, Bin::Add, up, odd);
+        let rounded = self.s.m.bin(c, Bin::LShr, up, k13);
+        let normal = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[rounded, inf]);
+
+        let half = self.s.m.f32(0x3f00_0000);
+        let x = self.as_float(a);
+        let adjusted = self.s.m.bin(c, Bin::Add, x, half);
+        let bits = self.as_int(adjusted);
+        let base = self.s.m.i32(0x3f00_0000);
+        let tiny = self.s.m.bin(c, Bin::Sub, bits, base);
+        let threshold = self.s.m.i32(0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, threshold);
+        self.s.m.select(c, small, tiny, normal)
     }
 
     /// Round once after choosing the significand and its shift. All terms

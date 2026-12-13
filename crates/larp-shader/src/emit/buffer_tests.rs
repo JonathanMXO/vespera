@@ -889,6 +889,18 @@ mod gpu {
     }
 
     #[test]
+    fn interpolated_half_preserves_wave64_and_other_programs() {
+        let reference = strand_half(0, false).dxil;
+        let style = strand_half(0x269b_802f_878c_24e1, true).dxil;
+        let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
+        for key in [0x8080_af82_aaac_33df, 0x5b6e_ed17_c131_f881,
+                    0xae83_305f_523f_4b1b, 0x006d_583a_371f_22ec] {
+            assert_eq!(strand_half(key, false).dxil, reference);
+            assert_eq!(strand_half(key, true).dxil != style, fold);
+        }
+    }
+
+    #[test]
     #[ignore = "requires native wave32 D3D12"]
     fn strand_rounding_matches_half_boundaries_on_hardware() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -907,7 +919,7 @@ mod gpu {
                 expected.push(half | (sign >> 16));
             }
         }
-        for hash in [0x12ea_e112_b559_091c, 0x269b_802f_878c_24e1] {
+        for hash in [0x12ea_e112_b559_091c, 0x269b_802f_878c_24e1, 0x8080_af82_aaac_33df] {
             let got = run(&host, &strand_half(hash, true), &cases, None).expect("dispatch");
             assert_eq!(got, expected, "hash {hash:x}");
         }
