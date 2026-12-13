@@ -536,15 +536,30 @@ mod gpu {
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
                         b.Unmap(0, None);
-                        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: t.format,
-                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
-                            },
-                        };
-                        device.CreateShaderResourceView(&b, Some(&view), at);
+                        if t.stride == 0 {
+                            let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                                BufferLocation: b.GetGPUVirtualAddress(), SizeInBytes: 256,
+                            };
+                            device.CreateConstantBufferView(Some(&cbv), at);
+                        } else {
+                            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: t.format,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV {
+                                        FirstElement: 0, NumElements: 4,
+                                        Flags: if t.format == DXGI_FORMAT_R32_TYPELESS {
+                                            D3D12_BUFFER_SRV_FLAG_RAW
+                                        } else {
+                                            D3D12_BUFFER_SRV_FLAG_NONE
+                                        },
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            device.CreateShaderResourceView(&b, Some(&view), at);
+                        }
                         _source = Some(b);
                     }
                 }
@@ -853,6 +868,44 @@ mod gpu {
             }
         }
         lower::TEST_HOST_WAVE32.set(old);
+    }
+
+    fn scalar_heap_pair(hash: u64, wave32: bool) -> HostShader {
+        let _hash = super::super::by_hash::enter_hash(hash);
+        let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], 0, then observe the second word.
+        body.extend([0x3D << 26 | 0x09 << 18 | 16 << 6 | 6, 125 << 25]);
+        body.push(vop1(1, 0, sgpr(17)));
+        let cs = build_cs(&body, true);
+        lower::TEST_HOST_WAVE32.set(old);
+        cs
+    }
+
+    #[test]
+    fn only_strand_and_pose_wave32_select_the_compact_descriptor_path() {
+        let key = 0x269b_802f_878c_24e1;
+        assert_eq!(scalar_heap_pair(0, false).dxil, scalar_heap_pair(key, false).dxil);
+        let skin = 0x12ea_e112_b559_091c;
+        let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
+        assert_eq!(scalar_heap_pair(skin, true).dxil != scalar_heap_pair(key, true).dxil, fold);
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn strand_heap_dispatch_reads_only_the_matching_descriptor() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        for hash in [0, 0x269b_802f_878c_24e1] {
+            let cs = scalar_heap_pair(hash, true);
+            for stride in [0, 4] {
+                let words = [0x1234_5678, 0xabcd_ef01];
+                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride, read: Some(words) };
+                let got = run(&host, &cs, &[[0, 0, 0, 64]], Some(typed)).expect("dispatch");
+                assert_eq!(got, [words[1]], "hash {hash:x}, stride {stride}");
+            }
+        }
     }
 
     #[test]

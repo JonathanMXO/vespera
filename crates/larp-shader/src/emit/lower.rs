@@ -1917,11 +1917,17 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 
 /// Offline-validated strand, pose, skin, lighting, foliage and composite programs.
 /// Limit integer rewrites to these translations until there are frame timings.
-pub(super) fn compact_character_or_probe(hash: u64) -> bool {
+pub(super) fn strand_or_pose(hash: u64) -> bool {
     matches!(hash,
-        0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec | 0xc519_f7a7_946e_3702 |
+        0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec |
         0xb2b7_82b5_d732_607d | 0x269b_802f_878c_24e1 | 0xda16_56ad_2910_e4c7 |
-        0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881 | 0x0e45_e59e_93b7_36e4 |
+        0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881 | 0x0e45_e59e_93b7_36e4
+    )
+}
+
+pub(super) fn compact_character_or_probe(hash: u64) -> bool {
+    strand_or_pose(hash) || matches!(hash,
+        0xc519_f7a7_946e_3702 |
         // Standard skinning variants present in the performance traces.
         0x12ea_e112_b559_091c | 0x24f9_89b9_8dcb_03f0 | 0x2bba_29bb_d7c0_19bc |
         0x36e0_10b5_3acf_fd77 | 0x3a79_195f_06d3_ed85 | 0x5124_16d9_75ac_e48b |
@@ -8487,9 +8493,20 @@ impl<'a> Lower<'a> {
                 let x = self.as_int(x);
                 raw.push((x, zero));
             }
-            let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
+            // Stride is the same SSA value for both tests. Use the false
+            // successor directly for the CBV arm. Neither handle nor its
+            // load may execute on a lane of the other descriptor kind.
+            let (raw, at) = if self.max_shift && strand_or_pose(super::by_hash::current_hash()) {
+                let (_, cbv) = at.expect("nonzero stride guard");
+                let (srv, join) = (self.cur, self.s.m.new_block());
+                self.s.m.terminate(srv, Term::Br(join));
+                self.cur = cbv;
+                (raw.into_iter().map(|(v, _)| v).collect(), Some((srv, join)))
+            } else {
+                let raw = self.end_guarded(at, &raw);
+                let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+                (raw, self.begin_guarded(Some(other)))
+            };
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
