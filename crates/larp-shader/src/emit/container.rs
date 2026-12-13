@@ -106,9 +106,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    // For inputs sharing a register the validator keeps declaration
+    // For elements sharing a register the validator keeps declaration
     // order, even if a later semantic fills an earlier column (W, XYZ).
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), if input { 0 } else { elements[i].col }));
+    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_inputs_preserve_declaration_order_within_each_register() {
+    fn packed_signatures_preserve_declaration_order_within_each_register() {
         let w = SigElement {
             name: "TEXCOORD".into(), index: 3, kind: 0, comp: 9, interp: 2,
             row: Some(5), col: 3, cols: 1, usage: 1, half: false,
@@ -502,7 +502,8 @@ mod tests {
         assert_eq!([input[32], input[64], input[96]], [1, 8, 7]);
         assert_eq!([input[33], input[65], input[97]], [1, 8, 0]);
         let output = signature(&rows, false);
-        assert_eq!([output[32], output[64], output[96]], [1, 7, 8]);
+        assert_eq!([output[32], output[64], output[96]], [1, 8, 7]);
+        assert_eq!([output[33], output[65], output[97]], [14, 7, 15]);
     }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
