@@ -855,6 +855,22 @@ mod gpu {
         lower::TEST_HOST_WAVE32.set(old);
     }
 
+    #[test]
+    fn compact_shift_keeps_wave64_and_unlisted_programs_byte_identical() {
+        let compile = |hash, wave32| {
+            let _hash = super::super::by_hash::enter_hash(hash);
+            let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            let cs = build_valu_cs(&mubuf(0x0C, 0, 0, 8, false, 64));
+            lower::TEST_HOST_WAVE32.set(old);
+            cs.dxil
+        };
+        let key = 0x269b_802f_878c_24e1;
+        assert_eq!(compile(0, false), compile(key, false));
+        assert_eq!(compile(0, true), compile(0x1234, true));
+        let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
+        assert_eq!(compile(0, true) != compile(key, true), fold);
+    }
+
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.

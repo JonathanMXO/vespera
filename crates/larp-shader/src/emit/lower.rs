@@ -549,6 +549,8 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    /// Use a single unsigned max for the no-wrap select on measured programs.
+    max_shift: bool,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -1909,6 +1911,31 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// Irradiance cache shading and the measured strand, skin and pose variants.
+/// Limit changes to these translations until there are frame timings.
+fn compact_view_shift(hash: u64) -> bool {
+    matches!(hash,
+        0xa53a_7977_fe76_2268 | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec |
+        0xb2b7_82b5_d732_607d | 0x269b_802f_878c_24e1 | 0xda16_56ad_2910_e4c7 |
+        0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881 | 0x0e45_e59e_93b7_36e4
+    )
+}
+
+#[test]
+fn shifted_offsets_never_wrap_into_an_earlier_record() {
+    assert!(compact_view_shift(0xae83_305f_523f_4b1b));
+    assert!(!compact_view_shift(0));
+    for off in [0u32, 1, 4, 15, 16, 336, 0x7fff_ffc0, 0x8000_0000, 0xffff_fffc, u32::MAX] {
+        let carry = off.wrapping_neg();
+        for shift in [0, 1, 4, 12, 16, 336, carry.wrapping_sub(1), carry, carry.wrapping_add(1), u32::MAX] {
+            let sum = off.wrapping_add(shift);
+            let old = if sum < shift { off } else { sum };
+            assert_eq!(sum.max(off), old);
+            assert_eq!(sum.max(off), off.checked_add(shift).unwrap_or(off));
+        }
+    }
+}
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
@@ -3103,6 +3130,8 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            max_shift: compact_view_shift(super::by_hash::current_hash())
+                && host_uses_wave32() && super::shader_opt() & super::bitcode::opt::FOLD != 0,
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -10022,7 +10051,15 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        if self.max_shift && self.s.m.int_value(off) == Some(0) {
+            return shift;
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
+        if self.max_shift {
+            // A wrapping unsigned sum is smaller than BOTH inputs.
+            // Otherwise it is >= both. Keep the ordinary access clamp.
+            return self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[off, biased]);
+        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }
