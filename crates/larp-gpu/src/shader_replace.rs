@@ -1229,6 +1229,30 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn probe_gather_lane_math_requires_wave32_and_preserves_partial_waves() {
+        let source = include_str!("../../../shaders/replace/b58eb3ca6ee46427.compute.hlsl");
+        assert!(source.lines().any(|s| s.trim() == "[WaveSize(32)]"));
+        assert!(source.lines().any(|s| s.trim() == "[numthreads(32, 1, 1)]"));
+        assert!(source.contains("_6891 != 0u && WaveIsFirstLane()"));
+        for lane in 0..32u32 {
+            assert_eq!(((1u32 << lane) - 1).count_ones(), lane);
+            for active in [1 << lane, 0x8080_0000 | (1 << lane), u32::MAX] {
+                assert_eq!(active.trailing_zeros() == lane, active & ((1u32 << lane) - 1) == 0);
+            }
+            for group in [0u32, 1, 2, u32::MAX] {
+                let index = ((group << 5) & 32) + lane;
+                assert_eq!((index << 8) >> 8, index);
+            }
+        }
+        for shift in [0u32, 4, 8, 12, u32::MAX] {
+            let wrap = shift.wrapping_neg();
+            for off in [0, wrap.wrapping_sub(1), wrap, wrap.wrapping_add(1), u32::MAX] {
+                assert_eq!(off.wrapping_add(shift).max(off), off.checked_add(shift).unwrap_or(off));
+            }
+        }
+    }
+
+    #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
         use std::path::Path;
         let repo = Path::new("repo");
