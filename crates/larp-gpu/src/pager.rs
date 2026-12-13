@@ -57,7 +57,8 @@
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
-//! sets `g_mem_stream_starved`; a new small page is refused when the
+//! sets `g_mem_stream_starved`, except for complete fits in already charged
+//! small pages on the 6 GB NVIDIA profile. A new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
@@ -215,6 +216,8 @@ const SIX_GB_CARD: std::ops::RangeInclusive<u64> = (5 << 30)..=(6656 << 20);
 /// [`auto_stream_budget`] on a [`SIX_GB_CARD`]: the launcher's 6 GB preset
 /// (`Apply6GB`, `launcher/Launcher.cs`).
 const SIX_GB_STREAM_BUDGET: u64 = 2600 << 20;
+static REUSE_AT_LIMIT: AtomicBool = AtomicBool::new(false);
+static REUSED_MAPS: AtomicU64 = AtomicU64::new(0);
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -292,6 +295,12 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    let reuse = asked == SIX_GB_STREAM_BUDGET
+        && cfg!(target_os = "windows")
+        && SIX_GB_CARD.contains(&physical)
+        && crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
+        && !crate::host::on_wine();
+    REUSE_AT_LIMIT.store(reuse, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -311,6 +320,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    REUSE_AT_LIMIT.store(false, Relaxed);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -727,15 +737,30 @@ impl State {
         self.index(page, s, true);
     }
 
+    /// The lowest page with a contiguous run, just as in the normal hand-out.
+    fn existing_page(&self, n: u32, gpu: bool) -> Option<u32> {
+        (n as usize..=16)
+            .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
+            .min()
+    }
+
+    /// Only one chunk per class: the CPU and GPU runs cannot compete.
+    /// The same guard covers this check and both subsequent hand-outs.
+    fn fits_charged(&self, virtuals: usize, physicals: usize, size: impl Fn(usize) -> u64) -> bool {
+        virtuals <= 1 && physicals <= 1 && virtuals + physicals > 0
+            && (0..virtuals + physicals).all(|i| {
+                let bytes = size(i);
+                (1..=15 * SLOT as u64).contains(&bytes)
+                    && self.existing_page(slots_for(bytes), i >= virtuals).is_some()
+            })
+    }
+
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
-            if let Some(page) = found {
+            if let Some(page) = self.existing_page(n, gpu) {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
@@ -867,12 +892,27 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return false;
-    }
-    let mut g = state();
+    let (used, budget) = (t.used(), t.budget());
+    let over = used.wrapping_add(total) > budget;
+    let mut g = if over {
+        // Never wait on STATE for a request that would otherwise fail.
+        // Reject blocks and complex maps before consulting the run index.
+        let reject = || {
+            t.starve();
+            refuse(REFUSED_BUDGET, total);
+            false
+        };
+        if blocks != 0 || used != budget || virtuals > 1 || physicals > 1 || !REUSE_AT_LIMIT.load(Relaxed) {
+            return reject();
+        }
+        let Ok(g) = STATE.try_lock() else { return reject() };
+        if !g.as_ref().is_some_and(|st| st.fits_charged(virtuals, physicals, size)) {
+            return reject();
+        }
+        g
+    } else {
+        state()
+    };
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
@@ -917,6 +957,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
+    }
+    if over {
+        debug_assert_eq!(used, t.used());
+        REUSED_MAPS.fetch_add(1, Relaxed);
     }
     t.peak();
     // SAFETY: as above; the title's map takes its first chunk's address as
@@ -1234,6 +1278,9 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = budget_from(BUDGET_FROM.load(Relaxed));
         tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        if REUSE_AT_LIMIT.load(Relaxed) {
+            tracing::info!(maps = REUSED_MAPS.load(Relaxed), "streamed memory: maps served at the limit since start");
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1291,6 +1338,85 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "run alone: installs the process-wide pager with synthetic title counters"]
+    fn charged_run_map_round_trip_at_limit() {
+        extern "system" fn noop(_: usize) {}
+        // The global title outlives this test. Keep its backing words alive.
+        let word = |v: u64| Box::into_raw(Box::new(v)) as usize;
+        let limit = SIX_GB_STREAM_BUDGET;
+        TITLE.set(Title {
+            lock: 0, lock_fn: noop as *const () as usize, unlock_fn: noop as *const () as usize,
+            used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0,
+        }).unwrap();
+        let base = 0x100000;
+        let mut st = State::new(base, 2);
+        for gpu in [false, true] {
+            let page = st.buddy.take(0).unwrap();
+            st.set_small(page, Small { gpu, used: 0x0fff });
+        }
+        st.counted = (2 * PAGE) as u64;
+        let cpu = st.address(st.existing_page(4, false).unwrap()) + 12 * SLOT;
+        let gpu = st.address(st.existing_page(4, true).unwrap()) + 12 * SLOT;
+        *state() = Some(st);
+        // Two header words, then two {source, destination, bytes} records.
+        let bytes = (4 * SLOT) as u64;
+        let original = [0x0101u64, 0, 0, 0, bytes, 0, 0, bytes];
+        let mut map = original;
+        // SAFETY: exactly two initialized chunks and live counters. The
+        // single test thread owns this process's pager. No title data read.
+        unsafe {
+            REUSE_AT_LIMIT.store(false, Relaxed);
+            assert!(!alloc_map(map.as_mut_ptr().cast()));
+            assert_eq!(map, original);
+            REUSE_AT_LIMIT.store(true, Relaxed);
+            map[7] += 1;
+            assert!(!alloc_map(map.as_mut_ptr().cast()));
+            assert_eq!((map[1], map[3], map[6]), (0, 0, 0));
+            map = original;
+            assert!(alloc_map(map.as_mut_ptr().cast()));
+            assert_eq!((map[1], map[3], map[6]), (cpu as u64, cpu as u64, gpu as u64));
+            assert_eq!(Locked::take().used(), limit);
+            let mut other = original;
+            assert!(!alloc_map(other.as_mut_ptr().cast()));
+            free_map(map.as_mut_ptr().cast());
+            assert_eq!(Locked::take().used(), limit);
+        }
+        let guard = state();
+        let st = guard.as_ref().unwrap();
+        assert_eq!(st.counted, (2 * PAGE) as u64);
+        assert_eq!(st.small.len(), 2);
+        assert!(st.small.values().all(|s| s.used == 0x0fff));
+        assert_eq!(REUSED_MAPS.load(Relaxed), 1);
+        assert_eq!(BREACHES.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn two_small_chunks_fit_at_the_limit_only_in_separate_charged_runs() {
+        let mut st = State::new(0x100000, 8);
+        let chunk = 4 * SLOT as u64;
+        let fits = |st: &State| st.fits_charged(1, 1, |_| chunk);
+        st.set_small(3, Small { gpu: false, used: 0x0fff });
+        st.set_small(1, Small { gpu: false, used: 0x0fff });
+        assert!(!fits(&st)); // CPU runs cannot serve GPU chunks.
+        st.set_small(2, Small { gpu: true, used: 0x7777 });
+        assert!(!fits(&st)); // Four isolated slots.
+        st.set_small(2, Small { gpu: true, used: 0x0fff });
+        assert!(fits(&st));
+        assert_eq!(st.existing_page(4, false), Some(1));
+        assert_eq!(st.existing_page(4, true), Some(2));
+        assert!(!st.fits_charged(1, 1, |i| chunk + i as u64));
+        assert!(!st.fits_charged(2, 0, |_| chunk));
+        assert!(!st.fits_charged(0, 2, |_| chunk));
+        assert!(st.fits_charged(0, 1, |_| chunk));
+        assert!(st.fits_charged(1, 0, |_| chunk));
+        assert!(!st.fits_charged(0, 0, |_| chunk));
+        for bad in [0, 61441, BIG, PAGE as u64, u64::MAX] {
+            assert!(!st.fits_charged(1, 0, |_| bad));
+        }
+        assert_eq!(st.small[&1].used, 0x0fff); // The checks never consume slots.
+    }
 
     #[test]
     /// An RTX 4060's run (7,188 MB budget, 7,956 MB card): more than a 6 GB
