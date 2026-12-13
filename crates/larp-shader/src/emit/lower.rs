@@ -1925,8 +1925,12 @@ pub(super) fn strand_or_pose(hash: u64) -> bool {
     )
 }
 
+pub(super) fn city_probe(hash: u64) -> bool {
+    matches!(hash, 0xd164_4714_f77a_1cc1 | 0xa53a_7977_fe76_2268)
+}
+
 pub(super) fn compact_character_or_probe(hash: u64) -> bool {
-    strand_or_pose(hash) || matches!(hash,
+    strand_or_pose(hash) || city_probe(hash) || matches!(hash,
         0xc519_f7a7_946e_3702 |
         // Standard skinning variants present in the performance traces.
         0x12ea_e112_b559_091c | 0x24f9_89b9_8dcb_03f0 | 0x2bba_29bb_d7c0_19bc |
@@ -1938,7 +1942,6 @@ pub(super) fn compact_character_or_probe(hash: u64) -> bool {
 
 pub(super) fn compact_view_shift(hash: u64) -> bool {
     compact_character_or_probe(hash) || matches!(hash,
-        0xa53a_7977_fe76_2268 |
         0x093c_6454_6c55_554e | 0x0a2e_a81c_a59d_6510 | 0x2dc3_64df_5d32_78b8 |
         0x3989_71d1_222d_8f95 | 0x5bd9_5fde_c765_c0d6 | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x7c64_9c42_2f62_08e4 | 0x818a_9a0e_c6a5_3abb |

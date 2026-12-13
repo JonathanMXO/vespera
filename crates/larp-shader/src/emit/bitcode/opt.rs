@@ -877,7 +877,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, narrow: bool, packed: bool, probe: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Call(f, ref args) if narrow && self.funcs[f as usize].name == "dx.op.binary.i32" => {
@@ -1016,6 +1016,31 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                if probe && matches!(p, pred::EQ | pred::NE) && self.int_k(b) == Some((32, 0))
+                    && let V::Inst(j) = a
+                {
+                    match self.insts[j as usize].op {
+                        // Descriptor tag. Test the sign directly, leaving any
+                        // other consumer of the logical shift untouched.
+                        Op::Bin(Bin::LShr, x, k) if self.int_k(k) == Some((32, 31)) => {
+                            let sign = if p == pred::NE { pred::SLT } else { pred::SGE };
+                            self.insts[i as usize].op = Op::Cmp(sign, x, b);
+                            *changed = true;
+                            return None;
+                        }
+                        // The signed-zero fixup for min/max cannot apply if a
+                        // constant sets any magnitude bit. Keep both +/-0.
+                        Op::Bin(Bin::And, V::Inst(v), mask)
+                            if self.int_k(mask) == Some((32, 0x7fff_ffff))
+                                && let Op::Bin(Bin::Or, x, y) = self.insts[v as usize].op
+                                && [x, y].into_iter().any(|k| self.int_k(k)
+                                    .is_some_and(|(_, n)| n & 0x7fff_ffff != 0)) =>
+                        {
+                            return Some(self.bool(p == pred::NE));
+                        }
+                        _ => {}
+                    }
                 }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE
@@ -1282,7 +1307,9 @@ impl Module {
         let narrow = passes & FOLD != 0
             && super::super::lower::compact_view_shift(super::super::by_hash::current_hash())
             && super::super::lower::host_uses_wave32();
-        let packed = narrow && super::super::lower::compact_character_or_probe(super::super::by_hash::current_hash());
+        let hash = super::super::by_hash::current_hash();
+        let packed = narrow && super::super::lower::compact_character_or_probe(hash);
+        let probe = narrow && super::super::lower::city_probe(hash);
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
@@ -1383,7 +1410,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed)
+                    && let Some(v) = self.simplify(i, &mut changed, narrow, packed, probe)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1753,6 +1780,41 @@ fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn city_probe_tests_keep_both_zero_signs_and_require_an_exact_tag_shift() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let x = m.undef(ty);
+        let zero = m.i32(0);
+        let mask = m.i32(0x7fff_ffff);
+        for p in [pred::EQ, pred::NE] {
+            for n in [0, 0x8000_0000, 1, 897988541, 0xff80_0000, 0x7fc0_0001] {
+                let k = m.i32(n);
+                for (a, c) in [(k, x), (x, k)] {
+                    let pair = m.bin(b, Bin::Or, a, c);
+                    let mag = m.bin(b, Bin::And, pair, mask);
+                    let V::Inst(i) = m.cmp(b, p, mag, zero) else { unreachable!() };
+                    assert_eq!(m.simplify(i, &mut false, true, true, false), None);
+                    let expected = (n & 0x7fff_ffff != 0).then(|| m.bool(p == pred::NE));
+                    assert_eq!(m.simplify(i, &mut false, true, true, true), expected);
+                }
+            }
+            for shift in [30, 31] {
+                let k = m.i32(shift);
+                let tag = m.bin(b, Bin::LShr, x, k);
+                let V::Inst(i) = m.cmp(b, p, tag, zero) else { unreachable!() };
+                let mut changed = false;
+                assert_eq!(m.simplify(i, &mut changed, true, true, true), None);
+                assert_eq!(changed, shift == 31);
+                if changed {
+                    let sign = if p == pred::NE { pred::SLT } else { pred::SGE };
+                    assert!(matches!(m.insts[i as usize].op, Op::Cmp(q, v, z) if (q,v,z) == (sign,x,zero)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed_addresses_preserve_truncation_and_wrap() {
         assert_eq!(low_mask(0), 0);
