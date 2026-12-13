@@ -604,13 +604,50 @@ unsafe impl Send for Op {}
 // the same mutex, so repeated submissions over budget only count new work.
 struct Pending<T> {
     ops: Vec<T>,
+    // Profiling only. One stamp per enqueue frame, not per copy.
+    stamps: VecDeque<(u64, usize)>,
     counted: usize,
     waiting: u64,
 }
 
 impl<T> Pending<T> {
     const fn new() -> Self {
-        Self { ops: Vec::new(), counted: 0, waiting: 0 }
+        Self { ops: Vec::new(), stamps: VecDeque::new(), counted: 0, waiting: 0 }
+    }
+
+    fn append(&mut self, ops: impl IntoIterator<Item = T>) {
+        let before = self.ops.len();
+        self.ops.extend(ops);
+        if crate::cardzones::times() && self.ops.len() != before {
+            self.stamp(crate::frame::current(), self.ops.len() - before);
+        }
+    }
+
+    fn stamp(&mut self, frame: u64, n: usize) {
+        if let Some((last, count)) = self.stamps.back_mut() && *last == frame {
+            *count += n;
+        } else {
+            self.stamps.push_back((frame, n));
+        }
+    }
+
+    // Return the enqueue frame of the first view change in this prefix.
+    fn retire_stamps(&mut self, n: usize, first_view: Option<usize>) -> Option<u64> {
+        let mut done = 0;
+        let mut view = None;
+        while done < n {
+            let (frame, count) = self.stamps.front_mut()?;
+            let step = (*count).min(n - done);
+            if first_view.is_some_and(|i| (done..done + step).contains(&i)) {
+                view = Some(*frame);
+            }
+            *count -= step;
+            done += step;
+            if *count == 0 {
+                self.stamps.pop_front();
+            }
+        }
+        view
     }
 
     fn take(&mut self, copies: impl Fn(&T) -> u64, used: u64, most: u64) -> (Vec<T>, u64, u64) {
@@ -633,7 +670,7 @@ impl<T> Pending<T> {
 static OPS: Mutex<Pending<Op>> = Mutex::new(Pending::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).append(ops);
 }
 
 /// The texture copies (uploads, levels a change keeps, moves) the drains
@@ -688,10 +725,10 @@ fn ops_within(copies: &[u64], used: u64, most: u64) -> usize {
 /// What the submission about to start sends, in order: the ops queued, up
 /// to the frame's copies ([`COPIES_A_FRAME`]); the rest stay at the front of
 /// the queue for the next.
-pub(crate) fn take() -> Vec<Op> {
+pub(crate) fn take() -> (Vec<Op>, Option<u64>) {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.ops.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let frame = crate::frame::current();
     let mut taken = FRAME_COPIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -711,7 +748,32 @@ pub(crate) fn take() -> Vec<Op> {
             );
         });
     }
-    ready
+    let mut view = None;
+    if crate::cardzones::times() {
+        if let Some(&(oldest, _)) = queued.stamps.front() {
+            HEAD_AGE.fetch_max(frame.saturating_sub(oldest), Relaxed);
+        }
+        view = queued.retire_stamps(ready.len(), ready.iter().position(|op| matches!(op, Op::Shows { .. })));
+        BACKLOG.fetch_max(waiting, Relaxed);
+        PLANNED.fetch_add(spent, Relaxed);
+    }
+    (ready, view)
+}
+
+static HEAD_AGE: AtomicU64 = AtomicU64::new(0);
+static VIEW_AGE: AtomicU64 = AtomicU64::new(0);
+static BACKLOG: AtomicU64 = AtomicU64::new(0);
+static PLANNED: AtomicU64 = AtomicU64::new(0);
+static SENT: AtomicU64 = AtomicU64::new(0);
+static VIEW_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+// CPU-side descriptor refresh, not GPU completion or first visible pixel.
+pub(crate) fn refreshed(first_view: Option<u64>, sent: u64, views: u64) {
+    SENT.fetch_add(sent, Relaxed);
+    if let Some(frame) = first_view {
+        VIEW_AGE.fetch_max(crate::frame::current().saturating_sub(frame), Relaxed);
+        VIEW_CHANGES.fetch_add(views, Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -736,6 +798,21 @@ mod copies_a_frame_tests {
                 assert_eq!(super::drain_plan(&q, |x| *x, q.iter().sum(), used, 512), (n, spent - used, q[n..].iter().sum()));
             }
         }
+    }
+
+    #[test]
+    fn queued_age_tracks_partial_drains_and_view_boundaries() {
+        let mut p = super::Pending::<u8>::new();
+        p.stamp(1, 2);
+        p.stamp(1, 3);
+        p.stamp(7, 2);
+        assert_eq!(p.stamps.len(), 2);
+        assert_eq!(p.retire_stamps(0, None), None);
+        assert_eq!(p.retire_stamps(3, Some(2)), Some(1));
+        assert_eq!(p.stamps.front(), Some(&(1, 2)));
+        assert_eq!(p.retire_stamps(3, Some(2)), Some(7));
+        assert_eq!(p.retire_stamps(1, None), None);
+        assert!(p.stamps.is_empty());
     }
 
     #[test]
@@ -1808,7 +1885,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.ops.extend(ops);
+    queued.append(ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -3383,7 +3460,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.ops.extend(ops);
+            queued.append(ops);
         }
         handle
     });
@@ -4069,6 +4146,18 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    if crate::cardzones::times() {
+        let head_frames = HEAD_AGE.swap(0, Relaxed);
+        let refresh_frames = VIEW_AGE.swap(0, Relaxed);
+        let max_waiting = BACKLOG.swap(0, Relaxed);
+        let planned = PLANNED.swap(0, Relaxed);
+        let sent = SENT.swap(0, Relaxed);
+        let views = VIEW_CHANGES.swap(0, Relaxed);
+        if planned | sent | views | max_waiting | head_frames | refresh_frames != 0 {
+            tracing::info!(head_frames, refresh_frames, max_waiting, planned, sent, views,
+                "mip queue: peak ages, peak copies left, copies planned/sent and view changes this interval");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

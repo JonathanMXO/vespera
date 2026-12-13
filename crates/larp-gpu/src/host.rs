@@ -1534,7 +1534,8 @@ const PREP_LINGER: usize = 18;
 /// (`crate::texevents::Hosted::texture`); and the list closed and sent.
 const PREP_MIP_MADE: usize = 19;
 const PREP_MIP_SENT: usize = 20;
-const PREP_PARTS: usize = 21;
+const PREP_MIP_SLOTS: usize = 21;
+const PREP_PARTS: usize = 22;
 
 /// Of [`PREP_TEXTURES`], since the last line, by the indices of [`tex`].
 static PREP_TEX: [std::sync::atomic::AtomicU64; tex::COUNTS] =
@@ -1609,9 +1610,29 @@ impl PrepLap {
     }
 }
 
+fn record_prep(part: usize, us: u64) {
+    PREP_US[part].fetch_add(us, Ordering::Relaxed);
+    if us >= 8_000 && crate::cardzones::times() {
+        let phase = match part {
+            PREP_MIPS => "memory check",
+            PREP_MIP_COPIES => "mip total after memory check",
+            PREP_MIP_MADE => "texture creation",
+            PREP_MIP_SENT => "list close and submit",
+            PREP_MIP_SLOTS => "mip slot refresh",
+            PREP_DRAIN_UPLOADS => "event uploads",
+            PREP_DRAIN_SLOTS => "event slots",
+            PREP_DUE => "due mirrors",
+            PREP_LINGER => "slot retirement",
+            PREP_OPEN_USES => "open buffer writes",
+            _ => return,
+        };
+        tracing::info!(frame = crate::frame::current(), thread = thread_id(), phase, us, "long texture preparation");
+    }
+}
+
 impl Drop for PrepLap {
     fn drop(&mut self) {
-        PREP_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        record_prep(self.0, self.1.elapsed().as_micros() as u64);
     }
 }
 
@@ -1633,7 +1654,7 @@ const PREP_COPY_CALLS: usize = COPY_CLASSES;
 fn prep_inside<R>(part: usize, f: impl FnOnce() -> R) -> R {
     let start = std::time::Instant::now();
     let out = f();
-    PREP_US[part].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    record_prep(part, start.elapsed().as_micros() as u64);
     out
 }
 
@@ -1673,7 +1694,7 @@ fn prep_parts_line(
          {:.1} and the copy queue's signal {:.1}), textures {:.1} (of it the mip handles' look and moves {:.1}, their \
          copies recorded and sent {:.1} for {:.0} texture copies and {:.0} slots made again (the copies {:.0} of \
          uploads, {:.0} of levels changes keep, {:.0} of moves out of nearly empty heaps, in {:.0} barrier calls; of \
-         the time {:.1} making {:.0} host textures and {:.1} closing and sending the list), the texture events' \
+         the time {:.1} making {:.0} host textures and {:.1} closing and sending the list, {:.1} refreshing slots), the texture events' \
          uploads {:.1} for {:.0} texture copies, the drain's slots {:.1} for {:.0} ({:.0} of them named again in the \
          same drain), the slots due again {:.1} for \
          {:.0}, the lingered slots made null {:.1} for {:.0}), the card's compare {:.1}; of these, waits for flights \
@@ -1707,6 +1728,7 @@ fn prep_parts_line(
         ms(PREP_MIP_MADE),
         t(tex::MIP_MADE),
         ms(PREP_MIP_SENT),
+        ms(PREP_MIP_SLOTS),
         ms(PREP_DRAIN_UPLOADS),
         t(tex::DRAIN_COPIES),
         ms(PREP_DRAIN_SLOTS),
@@ -1810,6 +1832,7 @@ mod prep_parts_tests {
         us[PREP_LINGER] = 1_000;
         us[PREP_MIP_MADE] = 7_000;
         us[PREP_MIP_SENT] = 2_000;
+        us[super::PREP_MIP_SLOTS] = 1_000;
         let mut texs = [0u64; tex::COUNTS];
         texs[tex::MIP_COPIES] = 3_400;
         texs[tex::MIP_SLOTS] = 120;
@@ -1829,7 +1852,7 @@ mod prep_parts_tests {
                 "textures 5.2 (of it the mip handles' look and moves 0.9, their copies recorded and sent 1.2 for 340 \
                  texture copies and 12 slots made again (the copies 140 of uploads, 80 of levels changes keep, 120 of \
                  moves out of nearly empty heaps, in 45 barrier calls; of the time 0.7 making 25 host textures and 0.2 \
-                 closing and sending the list), the texture events' uploads 1.5 for 205 texture copies, the drain's \
+                 closing and sending the list, 0.1 refreshing slots), the texture events' uploads 1.5 for 205 texture copies, the drain's \
                  slots 0.8 for 90 (31 of them named again in the same drain), the slots due again 0.4 for 4, the \
                  lingered slots made null 0.1 for 1), the card's compare"
             ),
@@ -8275,11 +8298,12 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission
         // (and the moves out of nearly empty heaps, once a frame).
-        let looked = std::time::Instant::now();
+        let looked = PrepLap::start(PREP_MIPS);
         crate::mips::submission();
-        PREP_US[PREP_MIPS].fetch_add(looked.elapsed().as_micros() as u64, Ordering::Relaxed);
+        drop(looked);
         let _copies = PrepLap::start(PREP_MIP_COPIES);
-        let ops = crate::mips::take();
+        let (ops, first_view) = crate::mips::take();
+        let mut recorded = 0;
         if ops.is_empty() {
             return;
         }
@@ -8338,6 +8362,7 @@ impl Host {
                                 barriers.clear();
                             }
                             tex_count(tex::MIP_COPIES, copies.len() as u64);
+                            recorded += copies.len() as u64;
                             tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8365,6 +8390,7 @@ impl Host {
                                 barriers.clear();
                             }
                             tex_count(tex::MIP_COPIES, subresources.len() as u64);
+                            recorded += subresources.len() as u64;
                             tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8428,6 +8454,8 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        let changes = shows.len();
+        let _slots = (!shows.is_empty()).then(|| PrepLap::start(PREP_MIP_SLOTS));
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
@@ -8435,6 +8463,9 @@ impl Host {
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
+        }
+        if crate::cardzones::times() {
+            crate::mips::refreshed(first_view, recorded, changes as u64);
         }
     }
 
