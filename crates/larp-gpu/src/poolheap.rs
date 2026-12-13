@@ -662,6 +662,34 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    // Count only actual overlapping placements on a single heap. Shared
+    // source pages alone are not evidence of an alias in the host layout.
+    if crate::cardzones::times() && cfg!(target_os = "windows") && host.is_discrete_nvidia()
+        && !crate::host::on_wine() && ((5 << 30)..=(6656 << 20)).contains(&host.adapter_memory())
+    {
+        let mut pairs = 0u64;
+        let mut peak = 0;
+        for heap in &placed {
+            for (k, &(from, to, i)) in heap.iter().enumerate() {
+                for &(left, right, j) in &heap[..k] {
+                    let overlap = to.min(right).saturating_sub(from.max(left));
+                    let (a, b) = (&ones[i], &ones[j]);
+                    if overlap == 0 || !partial_float_pair((&a.desc, a.bytes), (&b.desc, b.bytes), common[i][j]) {
+                        continue;
+                    }
+                    pairs += 1;
+                    peak = peak.max(overlap);
+                    if pairs <= 8 {
+                        tracing::info!(overlap, shared = common[i][j],
+                            first = ?(a.desc.Format.0, a.desc.Width, a.desc.Height),
+                            second = ?(b.desc.Format.0, b.desc.Width, b.desc.Height),
+                            "partial float UAV placement (format, width, height)");
+                    }
+                }
+            }
+        }
+        tracing::info!(pairs, peak, held, "partial float UAV overlap per layout, bytes");
+    }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -834,6 +862,21 @@ fn incompatible_float_alias(
     is_shoreline_float_pair(a, b)
 }
 
+fn partial_float_pair(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    let color = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT)
+    };
+    common > 0 && common < bytes_a.max(bytes_b) && a.Format != b.Format && color(a) && color(b)
+}
+
 #[cfg(test)]
 mod overlap_tests {
     use super::{Placing, allowed_overlap, incompatible_float_alias, pack};
@@ -873,6 +916,14 @@ mod overlap_tests {
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+        let half = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..storage };
+        assert!(super::partial_float_pair((&half, full), (&target, part), part));
+        assert!(super::partial_float_pair((&target, part), (&half, full), part));
+        assert!(!super::partial_float_pair((&half, full), (&target, full), full));
+        assert!(!super::partial_float_pair((&half, full), (&target, part), 0));
+        for other in [half, sampled, mask] {
+            assert!(!super::partial_float_pair((&half, full), (&other, part), part));
+        }
     }
 
     fn member(size: u64, address: usize) -> Placing {

@@ -15437,6 +15437,9 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         crate::capture::poll_screenshot_key();
         let screenshot = crate::capture::take_screenshot();
+        if screenshot && crate::cardzones::times() {
+            crate::dlss::screenshot_history(frame);
+        }
         let read_now = screenshot || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is

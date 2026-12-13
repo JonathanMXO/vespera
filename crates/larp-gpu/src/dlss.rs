@@ -1144,6 +1144,49 @@ static FORCED: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+
+// Correlate short-lived colour artifacts with the most recent successful
+// evaluations at screenshot time. CPU frame tokens are not present IDs.
+// No GPU readback, resource references or waits on the submission path.
+#[derive(Clone, Copy, Default, Debug)]
+struct Evaluation {
+    token: u64,
+    dispatch: u64,
+    reset: bool,
+    requested: bool,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    motion: [f32; 2],
+    exposure: f32,
+    texture: bool,
+}
+
+static RECENT: Mutex<[Option<Evaluation>; 4]> = Mutex::new([None; 4]);
+
+fn remember(recent: &mut [Option<Evaluation>; 4], eval: Evaluation) {
+    recent.rotate_left(1);
+    recent[3] = Some(eval);
+}
+
+pub(crate) fn screenshot_history(frame: u64) {
+    let Ok(snapshot) = RECENT.try_lock().map(|s| *s) else { return };
+    for e in snapshot.into_iter().flatten() {
+        tracing::info!(frame, token = e.token, dispatch = e.dispatch, reset = e.reset, requested = e.requested,
+            render = ?e.render, jitter = ?e.jitter, motion = ?e.motion, pre_exposure = e.exposure,
+            exposure_texture = e.texture, "screenshot: recent DLSS evaluation");
+    }
+}
+
+#[test]
+fn screenshot_history_keeps_the_last_four_evaluations_in_order() {
+    let mut q = [None; 4];
+    for dispatch in [1, 2, 4, 5, 6] {
+        remember(&mut q, Evaluation { dispatch, reset: dispatch == 4, ..Default::default() });
+    }
+    assert_eq!(q.map(|v| v.unwrap().dispatch), [2, 4, 5, 6]);
+    assert!(q[1].unwrap().reset);
+}
+
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1710,6 +1753,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
+        let requested = reset;
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1751,6 +1795,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
+            if crate::cardzones::times() && let Ok(mut recent) = RECENT.try_lock() {
+                remember(&mut recent, Evaluation {
+                    token: crate::frame::current(), dispatch, reset, requested, render, jitter,
+                    motion: scale, exposure: pre_exposure, texture: exposure.is_some(),
+                });
+            }
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
