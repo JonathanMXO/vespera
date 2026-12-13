@@ -1888,6 +1888,15 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    /// Correlation token for the lifetime of this copy, not an address.
+    /// Storage can be reused after destruction.
+    pub(crate) fn trace_identity(&self) -> (u64, u64) {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut token = DefaultHasher::new();
+        std::ptr::hash(self, &mut token);
+        (token.finish(), self.bytes)
+    }
+
     /// Only title copies with neither a pool holder nor a layer-owned rest
     /// state are committed here. Streamed mips and depth twins have a rest.
     pub(crate) fn hint_atlas(&self) -> (&'static str, u64) {

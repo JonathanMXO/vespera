@@ -5222,6 +5222,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let trace = plan.gather_trace.filter(|t| compute && staged_here && t.sample());
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5354,6 +5355,41 @@ impl State {
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+            }
+            if let Some(t) = trace && let Some(placed) = starts.last() {
+                let built = self.built_ref(compute, at);
+                let final_words = match placed.source {
+                    Source::Table(n) => &self.built_ref(compute, n).words[..],
+                    Source::Own(start) => &words[start..start + placed.len],
+                };
+                for &k in t.entries(slot) {
+                    let Some(&word) = final_words.get(k as usize) else { continue };
+                    let Some(index) = built.at.get(k as usize).and_then(|&i| usize::from(i).checked_sub(1))
+                        else { continue };
+                    let Some(kind) = built.entries.get(index).copied().map(entry_kind) else { continue };
+                    if !reads.has(k) { continue; }
+                    let view = first.checked_add(k).and_then(|n| heap.handle(n))
+                        .and_then(crate::descriptor::staged_record)
+                        .and_then(|record| crate::descriptor::stage::find(&record, &self.live))
+                        .filter(|taken| taken.index() == word);
+                    let (class, id, offset, bytes, size) = if let Some(((copy, start, bytes), _, _)) =
+                        view.as_ref().and_then(|v| v.answer())
+                    {
+                        let (base, size) = copy.span();
+                        (if copy.dedicated_uav { "dedicated" } else { "buffer" },
+                            copy.id(), start.checked_sub(base), Some(bytes), size)
+                    } else if let Some(tex) = view.as_ref().and_then(|v| v.texture())
+                        .filter(|v| !v.side.cast && v.side.twin.is_none() && v.side.alias.is_none())
+                        .and_then(|v| v.side.copy.as_ref())
+                    {
+                        let (id, size) = tex.trace_identity();
+                        ("texture", id, None, None, size)
+                    } else {
+                        ("unknown", 0, None, None, 0)
+                    };
+                    tracing::info!(frame = crate::frame::current(), hash = t.hash, slot, k, ?kind,
+                        word, class, id, ?offset, ?bytes, size, "sampled Gather binding");
+                }
             }
             // Reuse the staged view that survived substitutions. No new
             // descriptors, barriers, refreshes or retained resource refs.

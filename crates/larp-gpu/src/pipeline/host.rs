@@ -403,6 +403,7 @@ pub(crate) struct Plan {
     /// Immutable first-group word and the classification of a single
     /// indirect record. Never cache the record or its GPU-written counts.
     pub(crate) group: Option<(u32, Option<crate::indirect::Bound>)>,
+    pub(crate) gather_trace: Option<&'static crate::cardzones::irradiance::Trace>,
     /// One attempt per pipeline, after its first matching animation UAV bind.
     pub(crate) animation_pending: std::sync::atomic::AtomicBool,
     /// One attempt per verified irradiance texture entry, table 1 only.
@@ -537,6 +538,7 @@ impl Plan {
             group: host.user_data.iter()
                 .find(|u| u.root == RootType::Other(larp_shader::emit::USER_GROUP_BASE))
                 .map(|u| (u.index, crate::indirect::bounded(hash))),
+            gather_trace: crate::cardzones::irradiance::trace(hash),
             animation_pending: std::sync::atomic::AtomicBool::new(priority && hash == "0e45e59e93b736e4"),
             atlas_pending: std::sync::atomic::AtomicU16::new(
                 if priority { crate::residency::atlas_entries(hash, &t.used) } else { 0 },

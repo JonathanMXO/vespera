@@ -19,6 +19,49 @@ const INDIRECT: [(&str, u64); 4] = [
 ];
 pub(crate) const SKY: &str = "cf7a9d328289d2a8"; // 8 x 8
 pub(super) const COUNT: usize = INDIRECT.len() + 1;
+// Bind samples and GPU samples are independent: correlate by frame window
+// only. Keep the hot path outside CARD_TIMES free of sample counters.
+pub(crate) struct Trace {
+    pub(crate) hash: &'static str,
+    seen: AtomicU64,
+}
+
+impl Trace {
+    const fn new(hash: &'static str) -> Self {
+        Self { hash, seen: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn sample(&self) -> bool {
+        self.seen.fetch_add(1, Ordering::Relaxed).is_multiple_of(67)
+    }
+
+    pub(crate) fn entries(&self, slot: u8) -> &'static [u32] {
+        match (self.hash, slot) {
+            ("c519f7a7946e3702", 1) => &[1, 2, 5, 7, 10],
+            ("b58eb3ca6ee46427", 1) => &[10, 15],
+            (SKY, 0) => &[6, 8],
+            (SKY, 1) => &[2, 3, 4, 5],
+            _ => &[],
+        }
+    }
+}
+
+pub(crate) fn trace(hash: &str) -> Option<&'static Trace> {
+    static PROGRAMS: [Trace; 3] = [Trace::new(INDIRECT[2].0), Trace::new(INDIRECT[3].0), Trace::new(SKY)];
+    if !times() { return None; }
+    PROGRAMS.iter().find(|p| p.hash == hash)
+}
+
+#[test]
+fn sample_different_positions_in_alternating_gather_views() {
+    let trace = Trace::new(INDIRECT[2].0);
+    assert_eq!(trace.entries(1), &[1, 2, 5, 7, 10]);
+    assert!(trace.entries(0).is_empty());
+    assert_eq!((0..135).filter(|_| trace.sample()).collect::<Vec<_>>(), [0, 67, 134]);
+    assert_eq!(Trace::new(INDIRECT[3].0).entries(1), &[10, 15]);
+    assert_eq!(Trace::new(SKY).entries(1), &[2, 3, 4, 5]);
+}
+
 const SLOTS: u32 = 8;
 pub(super) const EXTRA_TIMES: u32 = SLOTS * 2;
 const TIME_BYTES: u64 = EXTRA_TIMES as u64 * 8;
