@@ -13,11 +13,15 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts { h.update(part); }
         CacheKey(h.finalize())
     }
 
@@ -42,8 +46,12 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + hex.len() + 2);
+        path.push(&self.root);
+        path.push(&hex[..2]);
+        path.push(&hex[2..]);
+        path
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -64,13 +72,30 @@ impl Cache {
     /// Consumers of bytes can open once on a hit, and use the conversion
     /// result directly after atomic publication on a miss.
     pub fn read_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<(PathBuf, Vec<u8>)> {
-        let path = self.path_for(&CacheKey::new(converter, input));
+        self.read_or_convert_parts(converter, &[input])
+    }
+
+    /// Same input and key as concatenation, without copying a shader on a hit.
+    pub fn read_or_convert_parts(
+        &self, converter: &dyn Converter, parts: &[&[u8]],
+    ) -> Result<(PathBuf, Vec<u8>)> {
+        let path = self.path_for(&CacheKey::from_parts(converter, parts));
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match self.fill(converter, input, &path)? {
-                Some(bytes) => bytes,
-                None => std::fs::read(&path)?,
-            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let joined;
+                let input = match parts {
+                    [one] => *one,
+                    _ => {
+                        joined = parts.concat();
+                        &joined
+                    }
+                };
+                match self.fill(converter, input, &path)? {
+                    Some(bytes) => bytes,
+                    None => std::fs::read(&path)?,
+                }
+            }
             Err(e) => return Err(e.into()),
         };
         Ok((path, bytes))
@@ -207,6 +232,30 @@ mod tests {
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             (self.0)(input)
         }
+    }
+
+    #[test]
+    fn segmented_input_preserves_keys_paths_and_conversion() {
+        let dir = TestDir::new();
+        let bytes = (0..4099).map(|i| i as u8).collect::<Vec<_>>();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(input, bytes);
+            Ok(input.to_vec())
+        });
+        let mut old = blake3::Hasher::new();
+        old.update(b"test.cache\0").update(&1u32.to_le_bytes()).update(&bytes);
+        let hex = old.finalize().to_hex();
+        let path = dir.0.root.join(&hex[..2]).join(&hex[2..]);
+        for n in [66, 0, 63, 1023, 1024, 4099] {
+            let parts = [&bytes[..n], &[], &bytes[n..]];
+            let (hit, output) = dir.0.read_or_convert_parts(&converter, &parts).unwrap();
+            assert_eq!(hit, path);
+            assert_eq!(output, bytes);
+        }
+        assert_eq!(dir.0.read_or_convert(&converter, &bytes).unwrap().0, path);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

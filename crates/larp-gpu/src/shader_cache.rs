@@ -181,8 +181,9 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let marks = [u8::from(wave32), u8::from(diagnostics)];
+    let input = [&build[..], &marks[..], &rules[..], container];
+    debug_assert_eq!(input.iter().map(|part| part.len()).sum::<usize>(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
@@ -191,7 +192,7 @@ fn cached(
     for _ in 0..2 {
         let (path, bytes) = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            cache.read_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?
+            cache.read_or_convert_parts(&converter, &input).map_err(|e| format!("{e:#}"))?
         };
         if let Some(shader) = decode(&bytes) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
