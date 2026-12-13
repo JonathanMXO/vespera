@@ -2824,6 +2824,13 @@ struct KeySticks {
 }
 
 impl KeySticks {
+    // A vehicle prompt can ask the left stick to hold a position while
+    // the right returns to centre. Keep precision for that entire hold,
+    // but return ordinary driving to the steering ramps without a tail.
+    fn accepts_input(driving: bool, fine: bool, right_active: bool) -> bool {
+        !driving || fine || right_active
+    }
+
     fn approach(pos: Stick, keys: Stick, dt: f32, fine: bool) -> Stick {
         let (x, y) = normalize_unit_circle(keys.0, keys.1);
         let limit = if fine { 0.50 } else { 1.0 };
@@ -3482,7 +3489,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let sticks = ramps.1.poll(
             now,
             captured && !map_open && !pause_open && !wheel_open && !flying && !flight_mouse
-                && !left_drag_held && !right_drag_held && (!driving || rs_keys_active),
+                && !left_drag_held && !right_drag_held
+                && KeySticks::accepts_input(driving, rs_mouse_held, rs_keys_active),
             rs_mouse_held,
             (pad.left_x, pad.left_y),
             rs_keys,
@@ -4096,6 +4104,22 @@ mod tests {
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
+    }
+
+    #[test]
+    fn releasing_right_in_a_vehicle_keeps_precision_until_the_modifier_is_up() {
+        let mut keys = KeySticks::default();
+        let start = Instant::now();
+        let mut poll = |ms, fine, right: Stick| {
+            let enabled = KeySticks::accepts_input(true, fine, right != (0.0, 0.0));
+            keys.poll(start + std::time::Duration::from_millis(ms), enabled, fine, (0.0, 1.0), right)
+        };
+        assert_eq!(poll(0, true, (0.0, 1.0)).unwrap().0.1, 0.16);
+        let (left, right) = poll(50, true, (0.0, 0.0)).unwrap();
+        assert!((left.1 - 0.21).abs() < 1e-5);
+        assert_eq!(right, (0.0, 0.0));
+        assert!(poll(60, false, (0.0, 0.0)).is_none());
+        assert!(poll(70, false, (1.0, 0.0)).is_some());
     }
 
     #[test]
