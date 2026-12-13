@@ -5469,8 +5469,57 @@ fn across(
 
 /// Whether `ranges` (sorted and joined, of one host copy) meet any of
 /// `other`'s.
-fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
+fn ranges_meet(mut ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
+    // Both lists are joined by Touch::of. Reject separated spans in O(1).
+    // Keep binary search for sparse probes into a much larger list.
+    if other.len() < 2 {
+        return other.first().is_some_and(|&(from, to)| touches(ranges, from, to));
+    }
+    if ranges.is_empty() || ranges[0].0 >= other[other.len() - 1].1
+        || other[0].0 >= ranges[ranges.len() - 1].1
+    {
+        return false;
+    }
+    if ranges.len() / 8 > other.len() {
+        return other.iter().any(|&(from, to)| touches(ranges, from, to));
+    }
+    // A range ending before this query cannot touch any later one.
+    for &(from, to) in other {
+        if from >= to { continue; }
+        while let Some(&(a, b)) = ranges.first() {
+            if b > from {
+                if a < to { return true; }
+                break;
+            }
+            ranges = &ranges[1..];
+        }
+        if ranges.is_empty() { break; }
+    }
+    false
+}
+
+#[test]
+fn flight_ranges_keep_the_same_waits_as_independent_searches() {
+    let mut seed = 15u32;
+    for i in 0..4096 {
+        let mut make = |n: usize, base: usize| {
+            let mut pos = base;
+            (0..n).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let start = pos + 1 + ((seed >> 20) % 19) as usize;
+                pos = start + (seed >> 30) as usize;
+                (start, pos)
+            }).collect::<Vec<_>>()
+        };
+        let a = make(i % 97, 0);
+        let b = make(i % 43, i % 937);
+        for (ranges, probes) in [(&a, &b), (&b, &a)] {
+            let reference = probes.iter().any(|&(lo, hi)| touches(ranges, lo, hi));
+            assert_eq!(ranges_meet(ranges, probes), reference, "case {i}");
+        }
+    }
+    assert!(!ranges_meet(&[(0, 4), (8, 9)], &[(4, 8), (9, 10)]));
+    assert!(ranges_meet(&[(0, 4), (8, 9)], &[(4, 5), (8, 10)]));
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
