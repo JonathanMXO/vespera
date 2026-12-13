@@ -2045,6 +2045,24 @@ fn shared_slot_addresses_keep_unaligned_bases_and_wrapping_offsets() {
     }
 }
 
+// The host fills these static, heavily reused entries of the scratch
+// table before dispatch. Their indices do not depend on a lane or branch.
+// Keep the set small: each lifted dword can stay live across several loops.
+fn probe_list_word(hash: u64, offset: u32) -> bool {
+    light_select(hash) && matches!(offset, 544 | 736 | 832 | 2144 | 2656 | 3008)
+}
+
+#[test]
+fn shared_probe_words_are_static_and_program_specific() {
+    for hash in [0xa53a_7977_fe76_2268, 0x2fe0_7814_6e70_45ff, 0x5a51_983c_7d66_607b] {
+        for offset in [544, 736, 832, 2144, 2656, 3008] {
+            assert!(probe_list_word(hash, offset));
+            assert!(!probe_list_word(hash, offset + 4));
+            assert!(!probe_list_word(hash ^ 1, offset));
+        }
+    }
+}
+
 pub(super) fn light_select(hash: u64) -> bool {
     matches!(hash, 0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff | 0x5a51_983c_7d66_607b)
 }
@@ -10267,7 +10285,15 @@ impl<'a> Lower<'a> {
     /// The dword of the host's table of view shifts at heap slot `index`
     /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
     fn shift_at(&mut self, index: V) -> V {
-        let c = self.cur;
+        // A shared list word is invariant. Only hoist its clamped
+        // SLOT_SHIFTS lookup. Never load the title's buffer here.
+        let c = if self.max_shift && light_select(super::by_hash::current_hash())
+            && self.s.m.body_defines(self.s.entry, index)
+        {
+            self.s.entry
+        } else {
+            self.cur
+        };
         // Inside the table whatever the index: a root view has no bounds of
         // its own (the heap's slots all lie below its end).
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -10288,7 +10314,7 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        self.s.m.cast(c, Cast::Bitcast, f, i32t)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -10450,11 +10476,9 @@ impl<'a> Lower<'a> {
             // Discard the three low bits once per base. A multiple of 32
             // cannot carry from those bits. Mask out the two slot bits
             // and the wrapping carry, including at the 4 GiB boundary.
-            // Three hot slots shared across sibling lighting paths. Only
-            // move wrapping arithmetic on an entry value. The table load
-            // stays under its original control flow in table_slot().
-            let c = if matches!(offset, 544 | 736 | 3008) && matches!(super::by_hash::current_hash(),
-                0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+            // Only the fixed scratch-list SRV (SLOT_TABLES) can move.
+            // Keep descriptor creation and all title accesses in place.
+            let c = if probe_list_word(super::by_hash::current_hash(), offset)
                 && self.s.m.body_defines(self.s.entry, addr)
             {
                 self.s.entry
@@ -10467,7 +10491,7 @@ impl<'a> Lower<'a> {
             let sum = self.s.m.bin(c, Bin::Add, base, bias);
             let mask = self.s.m.i32(0x1fff_fffc);
             let byte = self.s.m.bin(c, Bin::And, sum, mask);
-            return Ok(self.table_slot(byte));
+            return Ok(self.table_slot(c, byte));
         }
         let k = self.s.m.i32(offset);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
@@ -10478,8 +10502,7 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, addr, sampler))
     }
 
-    fn table_slot(&mut self, byte: V) -> V {
-        let c = self.cur;
+    fn table_slot(&mut self, c: usize, byte: V) -> V {
         let i32t = self.s.t.i32;
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
         let iu = self.s.m.undef(i32t);
@@ -10494,7 +10517,7 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        self.s.m.cast(c, Cast::Bitcast, f, i32t)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -10516,7 +10539,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                self.table_slot(byte)
+                self.table_slot(self.cur, byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,

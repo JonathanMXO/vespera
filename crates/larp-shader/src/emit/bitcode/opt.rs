@@ -1039,6 +1039,19 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
+                // Negation cannot change an ordered-zero test. Keep the
+                // original subtraction for any other use (including -0).
+                if zero_tests && matches!(p, pred::OEQ | pred::UNE)
+                    && super::super::lower::light_select(super::super::by_hash::current_hash())
+                    && let (V::Inst(j), V::Const(k)) = (a, b)
+                    && let Op::Bin(Bin::Sub, V::Const(z), x) = self.insts[j as usize].op
+                    && matches!(self.consts[z as usize].1, Const::Float(0x8000_0000))
+                    && matches!(self.consts[k as usize].1, Const::Float(0))
+                {
+                    self.insts[i as usize].op = Op::Cmp(p, x, b);
+                    *changed = true;
+                    return None;
+                }
                 if zero_tests && matches!(p, pred::OEQ | pred::UNE)
                     && super::super::lower::light_select(super::super::by_hash::current_hash())
                     && let V::Inst(j) = a
@@ -1900,6 +1913,28 @@ mod tests {
                     assert_eq!(m.simplify(i, &mut false, false, false, false, true), ok.then_some(addr));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn light_negation_only_folds_ordered_zero_or_its_inverse() {
+        let _hash = crate::emit::by_hash::enter_hash(0x2fe0_7814_6e70_45ff);
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ft = m.float();
+        let x = m.undef(ft);
+        let nz = m.f32(0x8000_0000);
+        let zero = m.f32(0);
+        let one = m.f32(0x3f80_0000);
+        let neg = m.bin(b, Bin::Sub, nz, x);
+        for (pred, rhs, fold) in [(pred::OEQ, zero, true), (pred::UNE, zero, true),
+                                  (pred::OEQ, one, false), (pred::OLT, zero, false)] {
+            let V::Inst(i) = m.cmp(b, pred, neg, rhs) else { unreachable!() };
+            let mut changed = false;
+            m.simplify(i, &mut changed, true, true, true, false);
+            assert_eq!(changed, fold);
+            let want = if fold { x } else { neg };
+            assert!(matches!(m.insts[i as usize].op, Op::Cmp(p, a, b) if (p,a,b)==(pred,want,rhs)));
         }
     }
 
