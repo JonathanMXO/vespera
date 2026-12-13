@@ -477,7 +477,11 @@ impl Module {
         if passes & MODULE != MODULE || !super::super::lower::host_uses_wave32() {
             return;
         }
-        let changed = match super::super::by_hash::current_hash() {
+        let hash = super::super::by_hash::current_hash();
+        if super::super::lower::city_probe(hash) {
+            self.bypass_empty_arms();
+        }
+        let changed = match hash {
             0xda16_56ad_2910_e4c7 => {
                 let expanded = self.expand_pose_influences();
                 self.skip_empty_pose_countdown() || expanded
@@ -494,6 +498,48 @@ impl Module {
                 }
             }
             self.drop_dead();
+        }
+    }
+
+    /// Skip a single-entry trampoline on one arm of a branch. Preserve
+    /// its exact incoming value at every join, including divergent lanes.
+    /// Only forward edges; never collapse two edges from the same block.
+    fn bypass_empty_arms(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let (order, preds, _) = self.analyze();
+        let mut rank = vec![usize::MAX; self.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            rank[b] = i;
+        }
+        for b in order {
+            let [from] = preds[b].as_slice() else { continue };
+            let from = *from;
+            let Some(Term::CondBr(c, t, f)) = self.blocks[from].term else { continue };
+            let arm = &self.blocks[b];
+            let Some(Term::Br(to)) = arm.term else { continue };
+            if !arm.body.is_empty() || !arm.phis.is_empty()
+                || rank[from] >= rank[b] || rank[b] >= rank[to]
+                || to == t || to == f
+            {
+                continue;
+            }
+            self.blocks[from].term = Some(if b == t {
+                Term::CondBr(c, to, f)
+            } else {
+                debug_assert_eq!(b, f);
+                Term::CondBr(c, t, to)
+            });
+            for &i in &self.blocks[to].phis {
+                if let Op::Phi(args) = &mut self.insts[i as usize].op {
+                    for (_, source) in args {
+                        if *source == b {
+                            *source = from;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2161,6 +2207,28 @@ mod tests {
         m
     }
 
+    #[test]
+    fn empty_arm_preserves_incoming_values_and_keeps_distinct_edges() {
+        let mut m = Module::default();
+        let (entry, left, right, end) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (one, two, ty) = (m.i32(1), m.i32(2), m.int(32));
+        let c = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Br(end));
+        m.terminate(right, Term::Br(end));
+        let p = m.phi(end, ty);
+        m.set_phi(p, vec![(one, left), (two, right)]);
+        m.terminate(end, Term::Ret);
+        m.bypass_empty_arms();
+        let Some(Term::CondBr(cond, t, f)) = m.blocks[entry].term else { panic!() };
+        assert_eq!(cond, c);
+        assert!(matches!((t, f), (x, y) if (x, y) == (left, end) || (x, y) == (end, right)));
+        let V::Inst(i) = p else { panic!() };
+        let Op::Phi(args) = &m.insts[i as usize].op else { panic!() };
+        assert_eq!(args, &[(one, if t == end { entry } else { t }), (two, if f == end { entry } else { f })]);
+        assert_eq!(m.reached().iter().filter(|&&b| b).count(), 3);
+    }
+
     fn strand_nodes(mask: u32, min: u32, step: u32, cap: u32, same_count: bool) -> Module {
         let mut m = Module::default();
         let (entry, pre, h, latch) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
@@ -2366,7 +2434,7 @@ mod tests {
         }
         let elapsed_mod = t0.elapsed();
 
-        // 3) Benchmark large single-shader lowering + opt + write (200 shaders × 400 loop steps).
+        // 3) Benchmark large single-shader lowering + opt + write (200 shaders Ã— 400 loop steps).
         let mut big_digest = blake3::Hasher::new();
         let t1 = Instant::now();
         let mut big_bytes = 0usize;
