@@ -595,7 +595,9 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// Only a loaded handle owns an unsent upload for CPU readback.
+    /// The producer knows this for the lifetime of this generation.
+    Shows { handle: u64, hosted: Arc<Hosted>, loaded: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -1928,7 +1930,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, hosted: hosted.clone(), loaded: r.loaded.is_some() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
@@ -3548,7 +3550,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            ops.push(Op::Shows { handle: 0, hosted: hosted.clone(), loaded: true });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
@@ -3811,15 +3813,92 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+pub(crate) fn sent(handle: u64, loaded: bool) {
+    // Streamed level exchanges never own Loading. Avoid contending with
+    // placement and detiling on MIPS for a provable no-op.
+    if loaded {
+        with_mips(|m| mark_sent(m, handle));
+    }
+}
+
+fn mark_sent(m: &mut Mips, handle: u64) {
+    // A load may have been released and its index reused since enqueue.
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
+}
+
+#[cfg(test)]
+mod sent_tests {
+    use super::*;
+
+    fn fixture(loaded: bool) -> Record {
+        Record {
+            range: Range {
+                kind: Kind::Whole, texinfo: 0, class: 0, desc: [0; 14], first: 0, size: 0,
+                cpu_read: false, shifted: false, content: None,
+            },
+            key: [0; 14], shown: None, shown_name: None, shown_whole: false, shown_hashes: None,
+            target: 0, changes: VecDeque::new(), next_change: 0, cpu_slices: BTreeMap::new(), cpu_image: None,
+            loaded: loaded.then(|| Box::new(Loading {
+                field: false, told: false, objects: 0, row_prefix: None, unsent: None, sent: false,
+            })),
         }
-    });
+    }
+
+    #[test]
+    fn test40_only_the_live_loaded_generation_is_notified() {
+        let mut m = Mips::default();
+        let plain = insert(&mut m, fixture(false));
+        let loaded = insert(&mut m, fixture(true));
+        let (i, generation) = parts(loaded).unwrap();
+        mark_sent(&mut m, handle_of(i, generation + 1));
+        mark_sent(&mut m, plain);
+        assert!(!record(&mut m, loaded).unwrap().loaded.as_ref().unwrap().sent);
+        mark_sent(&mut m, loaded);
+        assert!(record(&mut m, loaded).unwrap().loaded.as_ref().unwrap().sent);
+        assert!(record(&mut m, plain).unwrap().loaded.is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated CPU cost of sent notifications"]
+    fn test40_bench_sent() {
+        use std::hint::black_box;
+        for every in [0, 16, 1] {
+            let mut m = Mips::default();
+            let items: Vec<_> = (0..4096).map(|i| {
+                let loaded = every != 0 && i % every == 0;
+                (insert(&mut m, fixture(loaded)), loaded)
+            }).collect();
+            let lock = Mutex::new(m);
+            let mut samples = [Vec::new(), Vec::new()];
+            for pass in 0..11 {
+                for mode in [pass % 2, 1 - pass % 2] {
+                    let now = std::time::Instant::now();
+                    for _ in 0..32 {
+                        for &(h, loaded) in black_box(&items) {
+                            if mode == 0 || loaded {
+                                mark_sent(&mut lock.lock().unwrap(), h);
+                            }
+                        }
+                    }
+                    samples[mode].push(now.elapsed().as_micros());
+                    let mut m = lock.lock().unwrap();
+                    for &(h, _) in &items {
+                        if let Some(l) = record(&mut m, h).unwrap().loaded.as_mut() {
+                            assert!(l.sent);
+                            l.sent = false;
+                        }
+                    }
+                }
+            }
+            for s in &mut samples { s.sort_unstable(); }
+            println!("loaded every={every} us {} -> {}", samples[0][5], samples[1][5]);
+        }
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle

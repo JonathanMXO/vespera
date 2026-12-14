@@ -8615,9 +8615,9 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Shows { handle, hosted } => {
+                        Op::Shows { handle, hosted, loaded } => {
                             let _ = find(&mut seen, hosted);
-                            shows.push((*handle, hosted.clone()));
+                            shows.push((*handle, hosted.clone(), *loaded));
                         }
                     }
                 }
@@ -8645,7 +8645,7 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (handle, hosted, loaded) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
             // the handle's entry: it is the entry from here on, before the
@@ -8653,7 +8653,7 @@ impl Host {
             crate::texevents::handle_sent(*handle, hosted);
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            crate::mips::sent(*handle, *loaded);
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
@@ -8672,7 +8672,7 @@ impl Host {
         let mut lookup = std::time::Duration::ZERO;
         let mut longest = std::time::Duration::ZERO;
         let mut rebuilt = 0usize;
-        for (handle, _) in shows {
+        for (handle, _, _) in shows {
             let start = timed.then(std::time::Instant::now);
             crate::texevents::slots_showing_into(handle, &mut slots);
             if let Some(start) = start { lookup += start.elapsed(); }
