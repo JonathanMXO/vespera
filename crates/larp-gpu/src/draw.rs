@@ -75,6 +75,7 @@ thread_local! {
     /// itself (`crate::formatviews`).
     static CAST_USE: std::cell::RefCell<CastUse> = const {
         std::cell::RefCell::new(CastUse {
+            probe: 0,
             written: Vec::new(),
             #[cfg(feature = "diagnostics")]
             read: Vec::new(),
@@ -3500,6 +3501,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+        }
+        let probe = CAST_USE.with_borrow(|c| c.probe);
+        if probe != 0 {
+            crate::poolheap::probe_bind(probe, p);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -7553,6 +7558,9 @@ fn readable(
             #[cfg(not(feature = "diagnostics"))]
             let _ = aliased;
             if let Some(copy) = &side.copy {
+                if copy.float_probe != 0 {
+                    CAST_USE.with_borrow_mut(|c| c.probe |= copy.float_probe);
+                }
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
@@ -7605,6 +7613,9 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
+                if copy.float_probe != 0 {
+                    CAST_USE.with_borrow_mut(|c| c.probe |= copy.float_probe << 2);
+                }
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
@@ -7681,6 +7692,7 @@ const QUAD_STRIP: u32 = 20;
 /// What one draw or dispatch does with textures it may also read through
 /// a view in another format ([`CAST_USE`]).
 struct CastUse {
+    probe: u8,
     written: Vec<usize>,
     /// Diagnostics: those read through such a view, and whether one is
     /// both (counted, `crate::formatviews::both_ways`).
@@ -7692,6 +7704,7 @@ struct CastUse {
 
 impl CastUse {
     fn clear(&mut self) {
+        self.probe = 0;
         self.written.clear();
         #[cfg(feature = "diagnostics")]
         {

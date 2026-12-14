@@ -86,6 +86,7 @@ struct Member {
 
 /// Where a member's host copy lies.
 struct Place {
+    probe: u8,
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
@@ -178,7 +179,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u8)> {
     let found = place(address, desc, 0);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -189,7 +190,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size), 1);
+    let found = place(address, &buffer_desc(size), 1).map(|(heap, offset, _)| (heap, offset));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -324,7 +325,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 /// `kind`: 0 a texture, 1 a buffer (for [`Layout::placed`]).
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3D12Heap, u64, u8)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -373,7 +374,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    let found = (layout.heaps[place.heap].clone(), place.offset);
+    let found = (layout.heaps[place.heap].clone(), place.offset, place.probe);
     layout.placed[kind] += 1;
     Some(found)
 }
@@ -627,6 +628,38 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let heaps_n = if one_heap { 1 } else { 3 };
     let (offsets, placed) = pack(&placing, heaps_n, allow);
+    let watch = crate::cardzones::times() && cfg!(target_os = "windows") && host.is_discrete_nvidia()
+        && !crate::host::on_wine() && ((5 << 30)..=(6656 << 20)).contains(&host.adapter_memory());
+    // Identify the actual, unique overlapping pair before any experiment.
+    // Equal-size textures elsewhere, committed fallbacks and buffers stay unmarked.
+    let mut subject = None;
+    if watch {
+        let mut matches = 0;
+        for (heap, there) in placed.iter().enumerate() {
+            for (k, &(from, to, i)) in there.iter().enumerate() {
+                let a = &ones[i];
+                if !half_surface(&a.desc) { continue; }
+                for &(left, right, j) in there {
+                    let b = &ones[j];
+                    let overlap = to.min(right).saturating_sub(from.max(left));
+                    if suspect_pair((&a.desc, a.bytes), (&b.desc, b.bytes), common[i][j], overlap) {
+                        matches += 1;
+                        subject = Some((heap, k, i, j));
+                    }
+                }
+            }
+        }
+        if matches != 1 {
+            subject = None;
+        }
+        if let Some((heap, k, i, j)) = subject {
+            let tail = private_tail(&placed[heap], k, j, &placing);
+            tracing::info!(matches, small_bytes = ones[i].size, large_bytes = ones[j].size,
+                safe_tail = tail.is_some(), isolated = false, "float pair probe");
+        } else {
+            tracing::info!(matches, "float pair probe skipped");
+        }
+    }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -664,9 +697,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     // Count only actual overlapping placements on a single heap. Shared
     // source pages alone are not evidence of an alias in the host layout.
-    if crate::cardzones::times() && cfg!(target_os = "windows") && host.is_discrete_nvidia()
-        && !crate::host::on_wine() && ((5 << 30)..=(6656 << 20)).contains(&host.adapter_memory())
-    {
+    if watch {
         let mut pairs = 0u64;
         let mut peak = 0;
         for heap in &placed {
@@ -709,7 +740,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| {
+            let probe = subject.map_or(0, |(_, _, a, b)| u8::from(i == a) | (u8::from(i == b) << 1));
+            (o.address, Place { probe, heap: o.heap, offset: offsets[i], desc: o.desc })
+        })
         .collect();
     Ok(Layout { range, placement, heaps, places, placed: [0; 2] })
 }
@@ -875,6 +909,85 @@ fn partial_float_pair(
             && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT)
     };
     common > 0 && common < bytes_a.max(bytes_b) && a.Format != b.Format && color(a) && color(b)
+}
+
+fn half_surface(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (d.Width, d.Height) == (128, 128)
+}
+
+fn suspect_pair(a: (&D3D12_RESOURCE_DESC, u64), b: (&D3D12_RESOURCE_DESC, u64), shared: u64, overlap: u64) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+    shared == 3 * PAGE as u64 && shared == overlap && half_surface(a.0)
+        && b.0.Format == DXGI_FORMAT_R32G32B32A32_FLOAT && (b.0.Width, b.0.Height) == (512, 512)
+        && partial_float_pair(a, b, shared)
+}
+
+// A possible A/B changes no other overlap. Refuse another neighbour,
+// unusually large alignment or more than 1 MiB extra heap space.
+fn private_tail(there: &[(u64, u64, usize)], k: usize, partner: usize, placing: &[Placing]) -> Option<u64> {
+    let (from, to, i) = there[k];
+    if there.iter().any(|&(l, r, j)| i != j && j != partner && l < to && from < r) {
+        return None;
+    }
+    let high = there.iter().map(|p| p.1).max()?;
+    let align = there.iter().map(|p| placing[p.2].alignment).max()?;
+    if align != PAGE as u64 { return None; }
+    let tail = high.checked_next_multiple_of(align)?;
+    let end = tail.checked_add(placing[i].size)?.checked_next_multiple_of(align)?;
+    (end - tail <= 1 << 20).then_some(tail)
+}
+
+// A bind is not proof of execution or a store. Report the last observed
+// stage prefix and counts per view class; never expose object addresses.
+static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PROGRAM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn probe_bind(mask: u8, p: &crate::pipeline::host::HostPipeline) {
+    let Some(stage) = p.stages.last() else { return };
+    let Some(prefix) = stage.shader.hash.get(..16) else { return };
+    let Ok(id) = u64::from_str_radix(prefix, 16) else { return };
+    for i in 0..4 {
+        if mask & (1 << i) != 0 {
+            PROGRAM[i].store(id, Relaxed);
+            BINDS[i].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn probe_report() {
+    for (i, view) in ["half_srv", "full_srv", "half_uav", "full_uav"].into_iter().enumerate() {
+        let binds = BINDS[i].swap(0, Relaxed);
+        if binds != 0 {
+            let id = PROGRAM[i].load(Relaxed);
+            tracing::info!(frame = crate::frame::current(), view, binds, last_stage = %format_args!("{id:016x}"), "float pair binds");
+        }
+    }
+}
+
+#[test]
+fn test40_float_pair_requires_exact_real_overlap_and_no_collateral() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let a = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 128, Height: 128,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let b = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: 512, Height: 512, ..a };
+    let n = 3 * PAGE as u64;
+    assert!(suspect_pair((&a, n), (&b, 4 << 20), n, n));
+    assert!(!suspect_pair((&a, n), (&b, n), n, n));
+    assert!(!suspect_pair((&a, n), (&b, 4 << 20), n, 0));
+    assert!(!suspect_pair((&a, n), (&b, 4 << 20), n - 1, n));
+    let mut members = [n, 4 << 20, n].map(|size| Placing { size, alignment: PAGE as u64, heap: 0, address: 0 });
+    let mut there = vec![(0, 4 << 20, 1), (0, n, 0)];
+    assert_eq!(private_tail(&there, 1, 1, &members), Some(4 << 20));
+    there.push((n - 1, 2 * n, 2));
+    assert_eq!(private_tail(&there, 1, 1, &members), None);
+    there[2].0 = n;
+    members[0].size = 2 << 20;
+    assert_eq!(private_tail(&there, 1, 1, &members), None);
 }
 
 #[cfg(test)]
