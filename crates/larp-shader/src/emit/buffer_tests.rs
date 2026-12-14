@@ -1818,4 +1818,136 @@ mod gpu {
         assert_eq!(got_old, expected, "quadReadLaneAt");
         assert_eq!(got_new, expected, "quadOp");
     }
+
+    #[test]
+    fn srv_sbuffer_load_vec_preserves_wave64_and_dynamic_offsets() {
+        // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10 (const offset) vs dynamic soffset s0.
+        let load_const = |hash: u64, wave32: bool, offset: u32, dynamic: bool| -> (HostShader, Vec<String>) {
+            let _hash = super::super::by_hash::enter_hash(hash);
+            let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            let soff = if dynamic { 0u32 } else { 125u32 };
+            // s_buffer_load_dwordx4 (opcode 0x0a) dst=16, sbase=8 (code=4), offset, soffset.
+            let body = [
+                0x3D << 26 | 0x0A << 18 | 16 << 6 | 4,
+                soff << 25 | (offset & 0x1f_ffff),
+                vop1(1, 0, sgpr(19)),
+            ];
+            let (cs, ops) = super::super::shader::recording(|| {
+                build_cs_full(&body, false, [1, 1, 1], false, false, None, |_| {})
+            });
+            lower::TEST_HOST_WAVE32.set(old);
+            (cs, ops)
+        };
+        let a53a = 0xa53a_7977_fe76_2268u64;
+        // Wave64 must stay byte-identical.
+        assert_eq!(load_const(0, false, 16, false).0.dxil, load_const(a53a, false, 16, false).0.dxil);
+        // Unlisted wave32 stays byte-identical.
+        assert_eq!(load_const(0, true, 16, false).0.dxil, load_const(0x1234, true, 16, false).0.dxil);
+        // Dynamic soffset on a53a stays scalar (4 rawBufferLoad calls, no wrap hazard),
+        // while constant offset coalesces into 1 rawBufferLoad call.
+        let count_raw = |ops: &[String]| ops.iter().filter(|s| *s == "rawBufferLoad.f32").count();
+        let (_, ops_const) = load_const(a53a, true, 16, false);
+        let (_, ops_dyn) = load_const(a53a, true, 16, true);
+        assert!(count_raw(&ops_dyn) >= count_raw(&ops_const) + 3, "const={ops_const:?} dyn={ops_dyn:?}");
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn srv_raw_load_vec4_matches_scalar_including_partial_oob_and_bench() {
+        use super::super::bitcode::{Attr, Bin, Cast, Term};
+        use super::super::shader::Shader;
+        use std::time::Instant;
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        // Build a compute shader doing `reps` iterations of 16-dword SRV reads either as
+        // 16x scalar rawBufferLoad(mask=1) or 4x vectorized rawBufferLoad(mask=15).
+        let make = |vectorized: bool, reps: u32| -> HostShader {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let (k0, k4) = (s.m.i32(0), s.m.i32(4));
+            let ud = s.user_data_handle();
+            let cbuf_ret = s.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let row0 = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+            let shift = s.m.extract(b, row0, 0);
+            let k2 = s.m.i32(2);
+            let h_in = s.heap_handle(b, k2, false, false, (11, 0));
+            let h_out = s.heap_handle(b, k0, false, false, (11 | 0x1000, 0));
+            let iu = s.m.undef(i32t);
+            let mut acc = k0;
+            for r in 0..reps {
+                let mut k = 0u32;
+                let base_off = (r % 2) * 0;
+                while k < 4 {
+                    let w = if vectorized { 4 } else { 1 };
+                    let off = s.m.i32(base_off + 4 * k);
+                    let biased = s.m.bin(b, Bin::Add, off, shift);
+                    let a = s.op(b, "binary.i32", Attr::ReadNone, i32t, 39, &[off, biased]);
+                    let mask = s.m.i8((1u8 << w) - 1);
+                    let res = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_in, a, iu, mask, k4]);
+                    for lane in 0..w {
+                        let f = s.m.extract(b, res, lane);
+                        let bits = s.m.cast(b, Cast::Bitcast, f, i32t);
+                        let mul = s.m.i32(1 + k + lane);
+                        let term = s.m.bin(b, Bin::Mul, bits, mul);
+                        acc = s.m.bin(b, Bin::Xor, acc, term);
+                    }
+                    k += w;
+                }
+            }
+            let m1 = s.m.i8(1);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_out, k0, iu, acc, iu, iu, iu, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            let mut dxil = s.finish();
+            if let Ok(mut val) = super::super::validator::Validator::load(Some(std::path::Path::new(
+                r"D:\GAME_TITLE_DEV\toolchain\dxc\bin\x64\dxil.dll",
+            ))) {
+                val.validate(&mut dxil).expect("valid dxil");
+            }
+            HostShader {
+                stage: crate::native::HwStage::Cs,
+                dxil,
+                user_data: vec![
+                    super::super::UserData { index: 0, slot: 0, root: crate::RootType::Constants, dword: 0 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            }
+        };
+        let scalar = make(false, 1);
+        let vec4 = make(true, 1);
+        // Typed slot 2 creates a 4-dword (16 byte) raw SRV with words[0..2] populated.
+        // Testing shifts 0, 4, 8, 12, 16 exercises full in-bounds, partial OOB (3, 2, 1 dwords), and full OOB!
+        let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride: 4, read: Some([0x1234_5678, 0xabcd_ef01]) };
+        let cases: Vec<[u32; 4]> = [0, 4, 8, 12, 16].into_iter().map(|sh| [sh, 0, 0, 0]).collect();
+        let got_scalar = run(&host, &scalar, &cases, Some(typed)).expect("scalar");
+        let got_vec4 = run(&host, &vec4, &cases, Some(typed)).expect("vec4");
+        assert_eq!(got_vec4, got_scalar, "partial OOB / shifted vec4 mismatch");
+
+        // Synthetic A/B timing over 63 unrolled loads x 64 cases on RTX 4050 (odd count keeps XOR non-zero).
+        let s_bench = make(false, 63);
+        let v_bench = make(true, 63);
+        let bench_cases = vec![[0u32, 0, 0, 0]; 64];
+        let mut times = [Vec::new(), Vec::new()];
+        for r in 0..9 {
+            for mode in [r % 2, 1 - r % 2] {
+                let t0 = Instant::now();
+                let out = run(&host, if mode == 0 { &s_bench } else { &v_bench }, &bench_cases, Some(typed)).expect("bench");
+                assert_eq!(out[0], got_scalar[0]);
+                times[mode].push(t0.elapsed().as_micros());
+            }
+        }
+        for v in &mut times { v.sort_unstable(); }
+        println!("srv_raw_load_vec4_bench median us: scalar {} -> vec4 {}", times[0][4], times[1][4]);
+    }
 }

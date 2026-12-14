@@ -8779,15 +8779,30 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let hash = super::by_hash::current_hash();
+            // Coalesce multi-dword constant-offset SRV loads into 64/128-bit
+            // rawBufferLoad calls on profiled wave32 shaders. Constant offsets
+            // <= 0x7fff_ffb4 cannot wrap across dwords, and D3D12 rawBufferLoad
+            // performs per-dword bounds checking identically to scalar loads.
+            let vec_chunks = count > 1
+                && self.max_shift
+                && (light_select(hash) || scene_pass(hash) || city_probe(hash))
+                && self.s.m.int_value(addr).is_some_and(|base| {
+                    (base as u32)
+                        .checked_add(4 * (count - 1))
+                        .is_some_and(|end| end <= 0x7fff_ffb4)
+                });
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let mut k = 0u32;
+            while k < count {
+                let w = if vec_chunks { (count - k).min(4) } else { 1 };
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8((1u8 << w) - 1);
                 let r = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -8796,9 +8811,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for lane in 0..w {
+                    let x = self.s.m.extract(c, r, lane);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + lane) as u8), x, None);
+                }
+                k += w;
             }
             return Ok(());
         }
