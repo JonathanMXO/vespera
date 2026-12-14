@@ -89,7 +89,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -323,6 +323,8 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    POPULATED[0].store(0, Relaxed);
+    POPULATED[1].store(0, Relaxed);
     REUSE_AT_LIMIT.store(false, Relaxed);
     lower_budget();
     tracing::debug!(
@@ -763,18 +765,17 @@ impl State {
         self.index(page, s, true);
     }
 
-    /// The lowest page with a contiguous run, just as in the normal hand-out.
+    /// The lowest page in the smallest fitting free-run bucket (best fit),
+    /// preserving larger contiguous runs for bigger small chunks and letting
+    /// nearly-empty pages empty back into the budget.
     fn existing_page(&self, n: u32, gpu: bool) -> Option<u32> {
         let class = usize::from(gpu);
-        let mut runs = self.populated[class] & (u32::MAX << n);
-        let mut first = None;
-        while runs != 0 {
-            let run = runs.trailing_zeros() as usize;
-            let page = *self.runs[class][run].first().expect("populated run");
-            first = Some(first.map_or(page, |p: u32| p.min(page)));
-            runs &= runs - 1;
+        let runs = self.populated[class] & (u32::MAX << n);
+        if runs == 0 {
+            return None;
         }
-        first
+        let run = runs.trailing_zeros() as usize;
+        self.runs[class][run].first().copied()
     }
 
     /// For independent chunks, admission needs no page number. The real
@@ -940,6 +941,33 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SHORT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// Lock-free mirror of the global `State::populated` bitmasks, initialized to
+// all-ones (conservative: falls through to `STATE`) until synced under `Locked`.
+static POPULATED: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
+
+#[inline]
+fn sync_populated(st: &State) {
+    POPULATED[0].store(st.populated[0], Relaxed);
+    POPULATED[1].store(st.populated[1], Relaxed);
+}
+
+#[inline]
+fn populated_fits(virtuals: usize, physicals: usize, size: impl Fn(usize) -> u64) -> bool {
+    let count = virtuals + physicals;
+    if !(1..=2).contains(&count) {
+        return false;
+    }
+    let slots = |bytes| (1..=15 * SLOT as u64).contains(&bytes).then(|| slots_for(bytes));
+    let Some(n) = slots(size(0)) else { return false };
+    if POPULATED[usize::from(virtuals == 0)].load(Relaxed) >> n == 0 {
+        return false;
+    }
+    if count == 1 {
+        return true;
+    }
+    let Some(m) = slots(size(1)) else { return false };
+    POPULATED[usize::from(virtuals <= 1)].load(Relaxed) >> m != 0
+}
 
 // Shortfall of the title's conservative estimate at first observed
 // rejection. Neither physical VRAM nor a prediction of later success.
@@ -1047,8 +1075,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         if (mixed || virtuals == 2 || physicals == 2) && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
             return reject(OVER_POLICY);
         }
+        let check_physicals = if mixed { 0 } else { physicals };
+        if !populated_fits(virtuals, check_physicals, size) {
+            return reject(OVER_RUN);
+        }
         let Ok(g) = STATE.try_lock() else { return reject(OVER_BUSY) };
-        if !g.as_ref().is_some_and(|st| st.fits_charged(virtuals, if mixed { 0 } else { physicals }, size)) {
+        if !g.as_ref().is_some_and(|st| {
+            sync_populated(st);
+            st.fits_charged(virtuals, check_physicals, size)
+        }) {
             return reject(OVER_RUN);
         }
         g
@@ -1087,9 +1122,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        sync_populated(st);
         add(REFUSED_MAPS, 1);
         return false;
     }
+    sync_populated(st);
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
@@ -1175,6 +1212,7 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    sync_populated(st);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1528,7 +1566,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn test40_lookup_preserves_lowest_first_across_mutation_and_emptying() {
+    fn test40_lookup_preserves_best_fit_across_mutation_and_emptying() {
         let mut st = State::new(0, 512);
         let mut seed = 113u32;
         for step in 0..8192 {
@@ -1542,7 +1580,7 @@ mod tests {
             for gpu in [true, false] {
                 for n in 1..=16 {
                     let expected = st.runs[usize::from(gpu)][n..].iter()
-                        .filter_map(|set| set.first().copied()).min();
+                        .find_map(|set| set.first().copied());
                     assert_eq!(st.existing_page(n as u32, gpu), expected);
                     assert_eq!(st.has_run(n as u32, gpu), expected.is_some());
                 }
@@ -1696,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn charged_pair_follows_actual_first_fit_without_mutating_either_class() {
+    fn charged_pair_follows_actual_best_fit_without_mutating_either_class() {
         let mut st = State::new(0x100000, 8);
         for gpu in [false, true] {
             for used in [0xff01, 0xffff, 0x0001, 0x0f0f, 0x1111, 0xaaaa, 0xf0f1] {
@@ -1705,10 +1743,14 @@ mod tests {
                     st.set_small(1, Small { gpu, used });
                     for n in 1..=15 {
                         let mut pages = [used, next];
-                        let first = pages.iter_mut().enumerate().find_map(|(i, bits)| {
-                            let slot = first_fit(*bits, n)?;
-                            *bits |= (((1u32 << n) - 1) as u16) << slot;
-                            Some([1, 3][i])
+                        let pick = [(0usize, 1u32, longest_free(used)), (1usize, 3u32, longest_free(next))]
+                            .into_iter()
+                            .filter(|&(_, _, run)| run >= n as usize)
+                            .min_by_key(|&(_, p, run)| (run, p));
+                        let first = pick.map(|(i, p, _)| {
+                            let slot = first_fit(pages[i], n).unwrap();
+                            pages[i] |= (((1u32 << n) - 1) as u16) << slot;
+                            p
                         });
                         assert_eq!(st.existing_page(n, gpu), first);
                         assert_eq!(st.has_run(n, gpu), first.is_some());
@@ -1722,6 +1764,171 @@ mod tests {
             }
             assert!(!st.fits_charged(2, 1, |_| SLOT as u64));
         }
+    }
+
+    #[test]
+    fn test41_best_fit_small_pages_reduce_fragmentation_and_fast_reject_matches() {
+        // Compare lowest-page-first vs best-fit-run on mixed 1..12-slot churn at
+        // ~90% small-page occupancy (simulating the 2600 MiB pressure limit).
+        fn simulate(best_fit: bool) -> (usize, usize) {
+            let mut st = State::new(0x100000, 128);
+            for p in 0..16u32 {
+                st.set_small(p, Small { gpu: true, used: 0x0001 }); // 15 free slots each = 240 slots
+            }
+            let mut live: Vec<(u32, u32, u32)> = Vec::new();
+            let mut seed = 0x51a7_9e37u32;
+            let mut no_runs = 0usize;
+            let mut admitted = 0usize;
+            for step in 0..8000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if live.len() > 55 && (step & 1) == 0 {
+                    let idx = (seed as usize) % live.len();
+                    let (page, slot, n) = live.swap_remove(idx);
+                    let mut s = st.small[&page];
+                    s.used &= !((((1u32 << n) - 1) as u16) << slot);
+                    st.set_small(page, s);
+                } else {
+                    // Mix of 1-2 slot headers and 4-12 slot small textures/chunks.
+                    let n = match (seed >> 24) % 10 {
+                        0..=5 => 1 + ((seed >> 16) % 2),
+                        6..=8 => 4 + ((seed >> 16) % 4),
+                        _ => 8 + ((seed >> 16) % 5),
+                    };
+                    let page = if best_fit {
+                        st.existing_page(n, true)
+                    } else {
+                        st.runs[1][n as usize..].iter().filter_map(|set| set.first().copied()).min()
+                    };
+                    if let Some(page) = page {
+                        let mut s = st.small[&page];
+                        let slot = first_fit(s.used, n).unwrap();
+                        s.used |= (((1u32 << n) - 1) as u16) << slot;
+                        st.set_small(page, s);
+                        live.push((page, slot, n));
+                        admitted += 1;
+                    } else {
+                        no_runs += 1;
+                    }
+                }
+            }
+            (admitted, no_runs)
+        }
+        let (admit_low, fail_low) = simulate(false);
+        let (admit_best, fail_best) = simulate(true);
+        assert!(
+            fail_best < fail_low && admit_best > admit_low,
+            "best-fit should beat lowest-page-first under pressure: low=({admit_low},{fail_low}) best=({admit_best},{fail_best})"
+        );
+
+        // Verify lock-free `populated_fits` never falsely rejects when `fits_charged` accepts.
+        let mut st = State::new(0x100000, 16);
+        st.set_small(1, Small { gpu: false, used: 0x0fff }); // 4 free CPU slots
+        st.set_small(2, Small { gpu: true, used: 0xf0ff });  // 4 free GPU slots
+        let saved = [POPULATED[0].load(Relaxed), POPULATED[1].load(Relaxed)];
+        sync_populated(&st);
+        for (v, p) in [(1, 0), (0, 1), (1, 1), (2, 0), (0, 2)] {
+            for s0 in [0, 4096, 16384, 20480, 61440, 61441] {
+                for s1 in [0, 4096, 16384, 20480] {
+                    let size = |i: usize| if i == 0 { s0 } else { s1 };
+                    let exact = st.fits_charged(v, p, size);
+                    let fast = populated_fits(v, p, size);
+                    if exact {
+                        assert!(fast, "populated_fits falsely rejected v={v} p={p} s0={s0} s1={s1}");
+                    }
+                }
+            }
+        }
+        POPULATED[0].store(saved[0], Relaxed);
+        POPULATED[1].store(saved[1], Relaxed);
+    }
+
+    #[test]
+    #[ignore = "synthetic A/B benchmark for best-fit fragmentation and lock-free OVER_RUN reject"]
+    fn test41_bench_pager_best_fit_and_fast_reject() {
+        let mut st_low = State::new(0x100000, 128);
+        let mut st_best = State::new(0x100000, 128);
+        for p in 0..16u32 {
+            st_low.set_small(p, Small { gpu: true, used: 0x0001 });
+            st_best.set_small(p, Small { gpu: true, used: 0x0001 });
+        }
+        let run_churn = |st: &mut State, best_fit: bool| -> (usize, usize) {
+            let mut live: Vec<(u32, u32, u32)> = Vec::new();
+            let mut seed = 0x51a7_9e37u32;
+            let (mut admitted, mut no_runs) = (0usize, 0usize);
+            for step in 0..8000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if live.len() > 55 && (step & 1) == 0 {
+                    let idx = (seed as usize) % live.len();
+                    let (page, slot, n) = live.swap_remove(idx);
+                    let mut s = st.small[&page];
+                    s.used &= !((((1u32 << n) - 1) as u16) << slot);
+                    st.set_small(page, s);
+                } else {
+                    let n = match (seed >> 24) % 10 {
+                        0..=5 => 1 + ((seed >> 16) % 2),
+                        6..=8 => 4 + ((seed >> 16) % 4),
+                        _ => 8 + ((seed >> 16) % 5),
+                    };
+                    let page = if best_fit {
+                        st.existing_page(n, true)
+                    } else {
+                        st.runs[1][n as usize..].iter().filter_map(|set| set.first().copied()).min()
+                    };
+                    if let Some(page) = page {
+                        let mut s = st.small[&page];
+                        let slot = first_fit(s.used, n).unwrap();
+                        s.used |= (((1u32 << n) - 1) as u16) << slot;
+                        st.set_small(page, s);
+                        live.push((page, slot, n));
+                        admitted += 1;
+                    } else {
+                        no_runs += 1;
+                    }
+                }
+            }
+            (admitted, no_runs)
+        };
+        let (a_low, f_low) = run_churn(&mut st_low, false);
+        let (a_best, f_best) = run_churn(&mut st_best, true);
+        println!("churn_ab: lowest_first=({a_low} admit, {f_low} no_run) best_fit=({a_best} admit, {f_best} no_run)");
+
+        // Alternating 13-round A/B microbenchmark: STATE.try_lock + fits_charged vs lock-free populated_fits
+        let lock = Mutex::new(st_best);
+        let saved = [POPULATED[0].load(Relaxed), POPULATED[1].load(Relaxed)];
+        POPULATED[0].store(0b1110, Relaxed); // max run 3
+        POPULATED[1].store(0b1110, Relaxed);
+        let iters = 2_000_000usize;
+        let mut t_old = Vec::new();
+        let mut t_new = Vec::new();
+        let size = |_i: usize| 8 * SLOT as u64; // asks 8 slots -> OVER_RUN
+        for r in 0..13 {
+            let run_old = || {
+                let t0 = Instant::now();
+                let mut rej = 0usize;
+                for _ in 0..iters {
+                    let g = lock.try_lock().unwrap();
+                    if !g.fits_charged(1, 0, size) { rej += 1; }
+                }
+                std::hint::black_box(rej);
+                t0.elapsed().as_micros() as u64
+            };
+            let run_new = || {
+                let t0 = Instant::now();
+                let mut rej = 0usize;
+                for _ in 0..iters {
+                    if !populated_fits(1, 0, size) { rej += 1; }
+                }
+                std::hint::black_box(rej);
+                t0.elapsed().as_micros() as u64
+            };
+            if r % 2 == 0 { t_old.push(run_old()); t_new.push(run_new()); }
+            else { t_new.push(run_new()); t_old.push(run_old()); }
+        }
+        POPULATED[0].store(saved[0], Relaxed);
+        POPULATED[1].store(saved[1], Relaxed);
+        t_old.sort_unstable();
+        t_new.sort_unstable();
+        println!("fast_reject_ab (2M OVER_RUN retries): try_lock+fits={} us -> populated_fits={} us", t_old[6], t_new[6]);
     }
 
     #[test]
