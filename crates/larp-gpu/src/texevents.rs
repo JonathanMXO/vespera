@@ -5334,3 +5334,204 @@ mod filled_tests {
         assert_eq!(shown_from_levels(2, 12, 12), 2);
     }
 }
+
+/// `Host::mips_send` publishes every drained exchange ([`handles_sent`])
+/// and only then takes one snapshot of the slots showing the handles
+/// ([`slots_showing_batch`]). A slot judged before the publication is noted
+/// under the same registry lock (as [`hold`] does), so the snapshot finds
+/// it and its remake shows the new entry; one judged after it sees the new
+/// entry itself. Neither may end on the old texture.
+#[cfg(test)]
+mod drain_snapshot_tests {
+    use super::*;
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::sync::atomic::AtomicU32;
+
+    fn shape() -> Arc<Shape> {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        Arc::new(Shape {
+            layout,
+            base: 0,
+            held: 0,
+            levels: 1,
+            size: 64,
+            runs: vec![(0, 64)],
+            len: 64,
+            desc: [0; 14],
+            footprints: OnceLock::new(),
+        })
+    }
+
+    fn hosted() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: Default::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            present: AtomicU32::new(NEVER_READ),
+        })
+    }
+
+    fn entry(hosted: &Arc<Hosted>) -> Entry {
+        hosted.enter();
+        Entry {
+            watch: Milestones(std::cell::Cell::new(0)),
+            key: [0; 14],
+            first: 0,
+            serial: 0,
+            kind: LEVELS,
+            shape: shape(),
+            hosted: hosted.clone(),
+            hash: None,
+            frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        }
+    }
+
+    /// Handles of their own for each use (the registry is the process's).
+    fn handles(n: u64) -> Vec<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(0x0710_0000);
+        let first = NEXT.fetch_add(n, Relaxed);
+        (first..first + n).map(|i| crate::mips::HANDLE | i).collect()
+    }
+
+    fn current(handle: u64) -> Arc<Hosted> {
+        with_registry(|r| r.entries[&handle].hosted.clone())
+    }
+
+    fn forget(handles: &[u64]) {
+        with_registry(|r| {
+            for h in handles {
+                if let Some(e) = r.entries.remove(h) {
+                    e.hosted.leave();
+                }
+                r.waiting.remove(h);
+                r.by_address.remove(h);
+            }
+        });
+    }
+
+    /// The registry a drain of `shows` leaves, by [`handles_sent`] and by
+    /// one [`handle_sent`] per exchange as before it: the same entries,
+    /// nobody left waiting, the same textures left, and the same slots to
+    /// make again.
+    #[test]
+    fn batched_exchanges_end_as_one_at_a_time() {
+        // Shows(A), Shows(B), Shows(A) again: A's second exchange passes
+        // over its first; B's alone becomes its entry.
+        let run = |batched: bool| {
+            let hs = handles(2);
+            let (a, b) = (hs[0], hs[1]);
+            let (a0, a1, a2, b0, b1) = (hosted(), hosted(), hosted(), hosted(), hosted());
+            with_registry(|r| {
+                r.entries.insert(a, entry(&a0));
+                r.entries.insert(b, entry(&b0));
+                r.waiting.insert(a, vec![entry(&a1), entry(&a2)]);
+                r.waiting.insert(b, vec![entry(&b1)]);
+                r.by_address.insert(a, vec![(1, a0.clone()), (2, a0.clone())]);
+                r.by_address.insert(b, vec![(3, b0.clone())]);
+            });
+            let shows = vec![(a, a1.clone(), false), (b, b1.clone(), false), (a, a2.clone(), false)];
+            if batched {
+                handles_sent(&shows);
+            } else {
+                for (h, hosted, _) in &shows {
+                    handle_sent(*h, hosted);
+                }
+            }
+            let mut slots = Vec::new();
+            slots_showing_batch(&[a, b], &mut slots);
+            let state = (
+                Arc::ptr_eq(&current(a), &a2),
+                Arc::ptr_eq(&current(b), &b1),
+                with_registry(|r| r.waiting.contains_key(&a) || r.waiting.contains_key(&b)),
+                [&a0, &a1, &a2, &b0, &b1].map(|h| h.left.load(Relaxed)),
+                slots,
+            );
+            forget(&hs);
+            state
+        };
+        let batched = run(true);
+        assert_eq!(batched, run(false));
+        assert_eq!(batched, (true, true, false, [true, true, false, true, false], vec![1, 2, 3]));
+    }
+
+    /// Writers make slots of handle A on other threads while a drain sends
+    /// A's new texture: every slot ends on it, whichever side of the
+    /// publication its judgement fell. (A slot's lock is held from the
+    /// judgement to the write, as the making holds the made keys' lock,
+    /// and the drain's remake takes it too.)
+    #[test]
+    fn slots_made_during_a_drain_never_keep_the_old_texture() {
+        const WRITERS: usize = 3;
+        const PER: usize = 24;
+        for _ in 0..64 {
+            let a = handles(1)[0];
+            let (old, new) = (hosted(), hosted());
+            with_registry(|r| {
+                r.entries.insert(a, entry(&old));
+                r.waiting.insert(a, vec![entry(&new)]);
+            });
+            let shown: Arc<Vec<Mutex<Option<Arc<Hosted>>>>> =
+                Arc::new((0..WRITERS * PER).map(|_| Mutex::new(None)).collect());
+            let start = Arc::new(std::sync::Barrier::new(WRITERS + 1));
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let (shown, start) = (shown.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for i in 0..PER {
+                            let slot = w * PER + i;
+                            let mut made = shown[slot].lock().unwrap();
+                            let judged = with_registry(|r| {
+                                let judged = r.entries[&a].hosted.clone();
+                                r.by_address.entry(a).or_default().push((slot as u64, judged.clone()));
+                                judged
+                            });
+                            std::thread::yield_now();
+                            *made = Some(judged);
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            std::thread::yield_now();
+            handles_sent(&[(a, new.clone(), false), (a, new.clone(), false)]);
+            let mut slots = Vec::new();
+            slots_showing_batch(&[a], &mut slots);
+            for slot in slots {
+                let mut made = shown[slot as usize].lock().unwrap();
+                *made = Some(current(a));
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+            for (slot, made) in shown.iter().enumerate() {
+                let made = made.lock().unwrap();
+                assert!(
+                    made.as_ref().is_some_and(|h| Arc::ptr_eq(h, &new)),
+                    "slot {slot} kept the texture the drain replaced"
+                );
+            }
+            forget(&[a]);
+        }
+    }
+}
