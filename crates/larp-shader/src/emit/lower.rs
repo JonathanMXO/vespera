@@ -2203,8 +2203,9 @@ fn aligned_dynamic_sbuffer_coalescing_preserves_wrap_and_bounds() {
     let b = m.new_block();
     let i32t = m.int(32);
     let x = m.undef(i32t);
-    let (k9, k32, k16, k64, k4) = (m.i32(9), m.i32(32), m.i32(16), m.i32(64), m.i32(4));
-    let sh = m.bin(b, Bin::Shl, x, k9);
+    let (k9, k31, k32, k16, k64, k4) = (m.i32(9), m.i32(31), m.i32(32), m.i32(16), m.i32(64), m.i32(4));
+    let masked_sh = m.bin(b, Bin::And, k9, k31);
+    let sh = m.bin(b, Bin::Shl, x, masked_sh);
     let light_rec = m.bin(b, Bin::Or, sh, k32);
     let mul64 = m.bin(b, Bin::Mul, x, k64);
     let off16 = m.bin(b, Bin::Add, mul64, k16);

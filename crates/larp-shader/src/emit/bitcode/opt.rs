@@ -1075,9 +1075,22 @@ impl Module {
 
     /// Conservative count of trailing low bits provably equal to 0 in `v` (0..=32).
     /// Exact across 32-bit wrap: `low_zero_bits(a + b) >= min(lz(a), lz(b))`.
+    /// Also folds trivial constant `And` masks on shift amounts emitted before `opt::FOLD`.
     pub(crate) fn low_zero_bits(&self, v: V, depth: u8) -> u32 {
-        if let Some((32, n)) = self.int_k(v) {
-            return (n as u32).trailing_zeros();
+        let const_u32 = |x: V| -> Option<u32> {
+            if let Some((32, n)) = self.int_k(x) {
+                return Some(n as u32);
+            }
+            if let V::Inst(idx) = x
+                && let Op::Bin(Bin::And, a, b) = self.insts[idx as usize].op
+                && let (Some((32, ka)), Some((32, kb))) = (self.int_k(a), self.int_k(b))
+            {
+                return Some((ka & kb) as u32);
+            }
+            None
+        };
+        if let Some(n) = const_u32(v) {
+            return n.trailing_zeros();
         }
         if depth == 0 {
             return 0;
@@ -1085,8 +1098,8 @@ impl Module {
         let V::Inst(i) = v else { return 0 };
         match self.insts[i as usize].op {
             Op::Bin(Bin::Shl, x, k) => {
-                if let Some((32, n)) = self.int_k(k) && n < 32 {
-                    return (self.low_zero_bits(x, depth - 1) + n as u32).min(32);
+                if let Some(n) = const_u32(k) && n < 32 {
+                    return (self.low_zero_bits(x, depth - 1) + n).min(32);
                 }
                 0
             }
