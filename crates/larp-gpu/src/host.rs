@@ -1242,6 +1242,48 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+// Completion can race enqueue: a later fence may precede an earlier
+// one in this vector. Keep both subsequences stable. Never drop a
+// completion callback or COM object under either retirement lock.
+fn take_finished<T>(items: &mut Vec<T>, finished: u64, fence: impl Fn(&T) -> u64) -> Vec<T> {
+    let Some(first) = items.iter().position(|e| fence(e) <= finished) else {
+        return Vec::new();
+    };
+    if first == 0 && items[1..].iter().all(|e| fence(e) <= finished) {
+        return std::mem::take(items);
+    }
+    let done = items.extract_if(first.., |e| fence(e) <= finished).collect();
+    if items.capacity() * std::mem::size_of::<T>() > KEEP_BYTES && items.len() < items.capacity() / 4 {
+        items.shrink_to_fit();
+    }
+    done
+}
+
+#[test]
+fn test40_completion_is_stable_with_out_of_order_fences_and_single_drops() {
+    use std::cell::RefCell;
+    struct Token<'a>(u64, &'a RefCell<Vec<u64>>);
+    impl Drop for Token<'_> {
+        fn drop(&mut self) { self.1.borrow_mut().push(self.0); }
+    }
+    let drops = RefCell::new(Vec::new());
+    let mut q: Vec<_> = [5, 1, 3, 5, 2, 1].into_iter().enumerate()
+        .map(|(i, at)| (at, Token(i as u64, &drops))).collect();
+    let storage = q.as_ptr();
+    assert!(take_finished(&mut q, 0, |e| e.0).is_empty());
+    assert_eq!(q.as_ptr(), storage);
+    let done = take_finished(&mut q, 2, |e| e.0);
+    assert!(drops.borrow().is_empty());
+    assert_eq!(q.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [5, 3, 5]);
+    drop(done);
+    assert_eq!(*drops.borrow(), [1, 4, 5]);
+    let last = take_finished(&mut q, 5, |e| e.0);
+    assert!(q.is_empty());
+    assert_eq!(last.as_ptr(), storage);
+    drop(last);
+    assert_eq!(*drops.borrow(), [1, 4, 5, 0, 2, 3]);
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
@@ -1250,27 +1292,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
-        }
+        take_finished(&mut retired, finished, |e| e.0)
     };
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        take_finished(&mut retired, finished, |e| e.0)
     };
     if release_done.is_empty() {
         return;
