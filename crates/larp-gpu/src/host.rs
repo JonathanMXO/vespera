@@ -1665,6 +1665,26 @@ impl PrepLap {
     }
 }
 
+// Match the existing long preparation threshold. Differences add up to
+// the batch time, unlike the overlapping counters in the frame summary.
+fn slow_mip_phases(stamps: [u64; 6]) -> Option<[u64; 6]> {
+    if stamps[5] < 8_000 { return None; }
+    let mut previous = 0;
+    Some(stamps.map(|now| {
+        let part = now.saturating_sub(previous);
+        previous = now;
+        part
+    }))
+}
+
+#[test]
+fn slow_mip_phase_breakdown_does_not_double_count_creation_or_slots() {
+    assert_eq!(slow_mip_phases([0, 0, 0, 0, 0, 7999]), None);
+    let parts = slow_mip_phases([100, 100, 2500, 6000, 6800, 8000]).unwrap();
+    assert_eq!(parts, [100, 0, 2400, 3500, 800, 1200]);
+    assert_eq!(parts.iter().sum::<u64>(), 8000);
+}
+
 fn record_prep(part: usize, us: u64) {
     PREP_US[part].fetch_add(us, Ordering::Relaxed);
     if us >= 8_000 && crate::cardzones::times() {
@@ -8805,11 +8825,17 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        // Only profile nonempty drains. Stamp cumulative CPU time at phase
+        // boundaries, never once per op. Includes any waiting on this thread.
+        let profile = crate::cardzones::times();
+        let elapsed = || if profile { _copies.1.elapsed().as_micros() as u64 } else { 0 };
+        let taken = elapsed();
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        let opened = elapsed();
         let mut seen: Vec<Seen<'_>> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -8833,6 +8859,8 @@ impl Host {
                 }
             }
         }
+        let found = elapsed();
+        let mut encoded = 0;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8903,6 +8931,7 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
+                encoded = elapsed();
                 let _sending = PrepLap::start(PREP_MIP_SENT);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8915,6 +8944,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        let submitted = elapsed();
         for s in &seen {
             s.hosted.drained();
         }
@@ -8966,8 +8996,16 @@ impl Host {
                     "slow mip view refresh, registry snapshots and longest descriptor");
             }
         }
-        if crate::cardzones::times() {
+        if profile {
+            let total = elapsed();
             crate::mips::refreshed(first_view, recorded, changes as u64);
+            if let Some([take_us, open_us, resolve_us, record_us, submit_us, finish_us]) =
+                slow_mip_phases([taken, opened, found, encoded, submitted, total])
+            {
+                tracing::info!(frame = crate::frame::current(), thread = thread_id(), recorded, changes,
+                    take_us, open_us, resolve_us, record_us, submit_us, finish_us,
+                    "slow mip batch CPU phases, resolve includes creation, finish includes slots");
+            }
         }
     }
 
