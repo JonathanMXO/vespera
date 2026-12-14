@@ -3431,14 +3431,30 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// leaving out what taken buffers hold (issue #266): the title no longer
+    /// keeps the GPU's bytes there, so copying them would put stale bytes
+    /// over the copy, and `card_changed` would send them up.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        if !crate::regions::touches_taken(from, to - from) {
+            return self.copy_range(from, to);
+        }
+        untaken_pieces(from, to, &crate::regions::taken_ranges(from, to - from))
+            .map(|(a, b)| self.copy_range(a, b))
+            .sum()
+    }
+
+    /// Copies title memory `[from, to)` into the copy: the caller cut it to
+    /// the buffer and away from taken buffers.
+    fn copy_range(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -5157,6 +5173,37 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 /// its own range `[address, end)`, or, for an ask without a length (a root
 /// view, which reads on to its copy's end), from its address to the
 /// window's end.
+/// The pieces of `[from, to)` outside `taken` (ranges in order of start, as
+/// `crate::regions::taken_ranges` gives them), in order (issue #266).
+fn untaken_pieces(from: usize, to: usize, taken: &[(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut piece = from;
+    let mut rest = taken.iter();
+    std::iter::from_fn(move || {
+        while piece < to {
+            let Some(&(taken_from, taken_to)) = rest.next() else {
+                let last = (piece, to);
+                piece = to;
+                return Some(last);
+            };
+            let before = (piece, taken_from.min(to));
+            piece = piece.max(taken_to);
+            if before.0 < before.1 {
+                return Some(before);
+            }
+        }
+        None
+    })
+}
+
+/// The window `[start, start + len)` cut to the span free of taken buffers
+/// `[gap_lo, gap_hi)` around an ask `[address, ask_end)`: `None` if the cut
+/// is empty or no longer holds the ask (issue #266).
+fn clip_window_to_gap(start: u64, len: u64, address: u64, ask_end: u64, gap_lo: u64, gap_hi: u64) -> Option<(u64, u64)> {
+    let (clipped_start, clipped_end) = (start.max(gap_lo), (start + len).min(gap_hi));
+    (clipped_start < clipped_end && clipped_start <= address && ask_end <= clipped_end)
+        .then(|| (clipped_start, clipped_end - clipped_start))
+}
+
 fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
     let until = if unsized_ask { window_end } else { end };
     (address, until.max(address.saturating_add(1)) - address)
@@ -5166,6 +5213,28 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
+    // Memory the GPU owns is never mirrored from title memory (issue #266):
+    // a window meeting a taken buffer is cut to the span between taken
+    // buffers around the ask; an ask that itself meets one gets no window
+    // (callers leave the view null or the range unbound). Taken under the
+    // lock, so a window made here and one found here agree.
+    let (start, len) = if start >= NULL_PAGE && crate::regions::touches_taken(start as usize, len as usize) {
+        let gap = crate::regions::taken_gap(address as usize, (end - address) as usize);
+        match gap.and_then(|(lo, hi)| clip_window_to_gap(start, len, address, end, lo as u64, hi as u64)) {
+            Some(clipped) => clipped,
+            None => {
+                drop(map);
+                crate::regions::refused(
+                    crate::regions::Refused::WindowPart,
+                    address as usize,
+                    (end - address) as usize,
+                );
+                return None;
+            }
+        }
+    } else {
+        (start, len)
+    };
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -5653,5 +5722,45 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod taken_cut_tests {
+    use super::{clip_window_to_gap, untaken_pieces};
+
+    /// Issue #266: a copy of title memory leaves out what taken buffers hold.
+    #[test]
+    fn copies_leave_out_taken_buffers() {
+        let pieces = |from, to, taken: &[(usize, usize)]| untaken_pieces(from, to, taken).collect::<Vec<_>>();
+        assert_eq!(pieces(0x1000, 0x5000, &[]), vec![(0x1000, 0x5000)]);
+        // One in the middle; buffers past either end of the range.
+        assert_eq!(pieces(0x1000, 0x5000, &[(0x2000, 0x3000)]), vec![(0x1000, 0x2000), (0x3000, 0x5000)]);
+        assert_eq!(pieces(0x1000, 0x5000, &[(0x800, 0x1800), (0x4800, 0x6000)]), vec![(0x1800, 0x4800)]);
+        // Two side by side leave no empty piece between them.
+        assert_eq!(
+            pieces(0x1000, 0x5000, &[(0x2000, 0x3000), (0x3000, 0x4000)]),
+            vec![(0x1000, 0x2000), (0x4000, 0x5000)]
+        );
+        // The whole range taken: nothing copied (the 42,120-byte read of Test 41).
+        assert!(pieces(0x1_5dd1_f100, 0x1_5dd1_f100 + 42_120, &[(0x1_5dd0_0000, 0x1_5de0_0000)]).is_empty());
+    }
+
+    /// Issue #266: a window is cut to the span between taken buffers, and
+    /// refused if that no longer holds the ask.
+    #[test]
+    fn windows_are_cut_to_the_span_between_taken_buffers() {
+        const W: u64 = 4 << 20;
+        let base = 0x1000_0000;
+        assert_eq!(clip_window_to_gap(base, W, base + 0x1000, base + 0x2000, 0, u64::MAX), Some((base, W)));
+        // A buffer above the ask cuts the window's top; one below raises its start.
+        assert_eq!(clip_window_to_gap(base, W, base + 0x1000, base + 0x2000, 0, base + 0x20_0000), Some((base, 0x20_0000)));
+        assert_eq!(
+            clip_window_to_gap(base, W, base + 0x30_1000, base + 0x30_2000, base + 0x20_0000, u64::MAX),
+            Some((base + 0x20_0000, 0x20_0000))
+        );
+        // The ask outside the span (a take raced the query), or an empty cut: refused.
+        assert_eq!(clip_window_to_gap(base, W, base + 0x1000, base + 0x2000, base + 0x20_0000, u64::MAX), None);
+        assert_eq!(clip_window_to_gap(base, W, base + 0x1000, base + 0x2000, base + W, base + W), None);
     }
 }
