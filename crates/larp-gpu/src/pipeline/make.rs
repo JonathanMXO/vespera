@@ -65,7 +65,9 @@ pub(crate) struct Pending {
     maker: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
-    key: String,
+    key: [u8; 32],
+    // Diagnostic period of the last successful ready(), zero if never.
+    used_period: AtomicU32,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -107,7 +109,7 @@ impl Pending {
         graphics: Option<Arc<GraphicsState>>,
         described: &str,
     ) -> Pending {
-        let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let key = inline_key(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         Pending {
             shaders,
             graphics,
@@ -115,6 +117,7 @@ impl Pending {
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key,
+            used_period: AtomicU32::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -135,7 +138,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key: quad_key(base.key()),
+            used_period: AtomicU32::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -148,7 +152,7 @@ impl Pending {
 
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
-        &self.key
+        std::str::from_utf8(&self.key).expect("generated hex key")
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -163,7 +167,7 @@ impl Pending {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
-            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            tracing::info!(pipeline = %self.key(), reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,7 +198,7 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let guessed_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let guessed_drawn = !compute && keep_drawn_pipeline(self.key());
         let guessed_world =
             !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         // Kept by guess only while the card is not pressed (module comment,
@@ -218,7 +222,7 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming { super::manifest::expected(self.key()) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -234,14 +238,14 @@ impl Pending {
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
+                        super::manifest::verified(self.key(), expected, name.as_deref())
                     }
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key(), name, super::samplers::take_run_own());
                 } else if !checked {
-                    super::manifest::forget(&self.key);
+                    super::manifest::forget(self.key());
                 }
                 (made, passed)
             },
@@ -251,7 +255,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key(), name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -357,13 +361,22 @@ pub(crate) fn key_of_described<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)>,
     described: &str,
 ) -> String {
+    String::from_utf8(inline_key(shaders, described).to_vec()).expect("generated hex key")
+}
+
+// Avoid a second heap allocation for every pending pipeline. External
+// consumers (manifest, blobs and diagnostics) still see the same hex.
+fn inline_key<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    described: &str,
+) -> [u8; 32] {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
     key.update(described.as_bytes());
-    key.finalize().to_hex()[..32].to_owned()
+    key.finalize().to_hex().as_bytes()[..32].try_into().unwrap()
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -595,11 +608,72 @@ fn card_pressed_now() -> bool {
     pressed
 }
 
+// One epoch per memory line. Count only successful ready() calls, never
+// preload, failures or skipped draws. Each pipeline contributes once per
+// epoch. Racing calls can land on either side of the reporting boundary.
+// This is observation only: no SHARED scan, locks or lifetime changes.
+static USE_PERIOD: AtomicU32 = AtomicU32::new(1);
+static GRAPHICS_USE: Usage = Usage::new();
+static COMPUTE_USE: Usage = Usage::new();
+
+struct Usage {
+    first: AtomicU32,
+    adjacent: AtomicU32,
+    returning: AtomicU32,
+}
+
+impl Usage {
+    const fn new() -> Self {
+        Self { first: AtomicU32::new(0), adjacent: AtomicU32::new(0), returning: AtomicU32::new(0) }
+    }
+
+    fn touch(&self, last: &AtomicU32, period: u32) {
+        let prev = last.fetch_max(period, Ordering::Relaxed);
+        if prev >= period { return; }
+        let bucket = if prev == 0 { &self.first }
+            else if prev + 1 == period { &self.adjacent }
+            else { &self.returning };
+        bucket.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [u32; 3] {
+        let first = self.first.swap(0, Ordering::Relaxed);
+        let back = self.returning.swap(0, Ordering::Relaxed);
+        let adjacent = self.adjacent.swap(0, Ordering::Relaxed);
+        [first + adjacent + back, first, back]
+    }
+}
+
+#[test]
+fn reuse_counts_distinct_successes_and_gaps_without_rolling_back() {
+    let usage = Usage::new();
+    let a = AtomicU32::new(0);
+    let b = AtomicU32::new(0);
+    usage.touch(&a, 1);
+    usage.touch(&a, 1);
+    usage.touch(&b, 1);
+    assert_eq!(usage.take(), [2, 2, 0]);
+    usage.touch(&b, 2);
+    assert_eq!(usage.take(), [1, 0, 0]);
+    usage.touch(&a, 3);
+    usage.touch(&a, 2);
+    usage.touch(&b, 3);
+    assert_eq!(usage.take(), [2, 0, 1]);
+    assert_eq!(usage.take(), [0; 3]);
+}
+
 /// Host pipelines kept for draws (graphics) and kept (compute), released
 /// as soon as made because nothing had asked, and of those released as the
 /// card was pressed ([`speculative_kept`]): for the memory line
 /// (`crate::shadow::memory_line`).
 pub(crate) fn resident() -> [u64; 4] {
+    if crate::cardzones::times() {
+        let period = USE_PERIOD.fetch_add(1, Ordering::Relaxed);
+        let [graphics, first_g, back_g] = GRAPHICS_USE.take();
+        let [compute, first_c, back_c] = COMPUTE_USE.take();
+        tracing::info!(period, graphics, first_g, back_g, compute, first_c, back_c,
+            "pipelines: distinct ready in memory interval, first-ever and returning after a gap");
+    }
     [&KEPT_FOR_DRAWS, &KEPT_COMPUTE, &RELEASED, &PRESSED_RELEASED].map(|c| c.load(Ordering::Relaxed))
 }
 
@@ -694,11 +768,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_quad(base.key());
         }
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
+            super::created::note_drawn(p.key());
         }
     }
     if p.made.get().is_none() {
@@ -737,7 +811,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?.as_ref()?;
+    if crate::cardzones::times() {
+        let period = USE_PERIOD.load(Ordering::Relaxed);
+        if p.used_period.load(Ordering::Relaxed) < period {
+            let usage = if p.computes() { &COMPUTE_USE } else { &GRAPHICS_USE };
+            usage.touch(&p.used_period, period);
+        }
+    }
+    Some(made)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1332,19 +1414,19 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+fn quad_key(key: &str) -> [u8; 32] {
+    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex().as_bytes()[..32].try_into().unwrap()
 }
 
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<[u8; 32], Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<[u8; 16], Arc<Pending>>>> = Mutex::new(None);
 
-// Both key_of_described and quad_key produce exactly 32 ASCII hex
-// bytes. Keep them inline in this index. Disk keys and scopes are unchanged.
-pub(super) fn index_key(key: &str) -> [u8; 32] {
-    key.as_bytes().try_into().expect("32-byte pipeline key")
+// The generated key is exactly 32 lowercase hex digits. Keep every
+// bit of it in SHARED without storing another text copy in each bucket.
+pub(super) fn index_key(key: &str) -> [u8; 16] {
+    super::manifest::hex16(key).expect("generated 128-bit pipeline key")
 }
 
 /// The one pipeline with `p`'s key.
@@ -2867,8 +2949,12 @@ mod tests {
     fn in_memory_index_keeps_every_byte_of_base_and_quad_keys() {
         let a = pending("pixel", "a");
         let b = Pending::quad_of(&a);
-        assert_eq!(index_key(a.key()).as_slice(), a.key().as_bytes());
-        assert_eq!(index_key(b.key()).as_slice(), b.key().as_bytes());
+        let plain = blake3::hash(b"pixela");
+        assert_eq!(a.key(), &plain.to_hex()[..32]);
+        let quad = blake3::hash(format!("{} quad mask", a.key()).as_bytes());
+        assert_eq!(b.key(), &quad.to_hex()[..32]);
+        assert_eq!(index_key(a.key()), plain.as_bytes()[..16]);
+        assert_eq!(index_key(b.key()), quad.as_bytes()[..16]);
         assert_ne!(index_key(a.key()), index_key(b.key()));
     }
 
