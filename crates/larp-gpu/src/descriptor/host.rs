@@ -3240,8 +3240,18 @@ fn buffer_uav(
 /// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
 /// seven unordered access views of two 128x512 textures).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    let d = description(texture);
+    in_description(&d, words, at, unordered)
+}
+
+// The immutable description of the actual host resource, including any
+// substituted format, plane twin or driver-resolved level count.
+fn description(texture: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    unsafe { texture.GetDesc() }
+}
+
+fn in_description(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3284,6 +3294,77 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     ok
 }
 
+#[test]
+fn test40_actual_description_checks_srv_and_uav_bounds() {
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 128, Height: 128,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 4, DepthOrArraySize: 3, ..Default::default()
+    };
+    let mut view = [0u32; 10];
+    view[1] = 5;
+    view[4..8].copy_from_slice(&[2, 2, 1, 2]);
+    assert!(in_description(&d, &view, 4, false));
+    view[5] = 3;
+    assert!(!in_description(&d, &view, 4, false));
+    view[2..5].copy_from_slice(&[3, 1, 2]);
+    assert!(in_description(&d, &view, 2, true));
+    view[4] = 3;
+    assert!(!in_description(&d, &view, 2, true));
+    let mut format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert!(fits(&d, Some(&mut format), false, &[]));
+    let denied = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..d };
+    assert!(!fits(&denied, Some(&mut format), false, &[]));
+}
+
+#[test]
+#[ignore = "D3D12 resource description A/B, no draw or game"]
+fn test40_bench_view_description() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use std::hint::black_box;
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: default adapter, owned device and valid texture parameters.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+    let device = device.unwrap();
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 8, DepthOrArraySize: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: owned output, non-MSAA color texture with no optimized clear.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+    }.unwrap();
+    let texture = texture.unwrap();
+    let mut runs = [Vec::new(), Vec::new()];
+    for pass in 0..13 {
+        for mode in [pass % 2, 1 - pass % 2] {
+            let start = std::time::Instant::now();
+            let mut accepted = 0;
+            for i in 0..262144 {
+                let mut view = [0u32; 10];
+                view[1] = 4;
+                view[4] = i % 8;
+                view[5] = u32::MAX;
+                let mut format = black_box(d.Format);
+                let actual = description(black_box(&texture));
+                if fits(&actual, Some(&mut format), false, &[]) && if mode == 0 {
+                    in_texture(&texture, black_box(&view), 4, false)
+                } else {
+                    in_description(&actual, black_box(&view), 4, false)
+                } {
+                    accepted += 1;
+                }
+            }
+            assert_eq!(accepted, 262144);
+            runs[mode].push(start.elapsed().as_micros());
+        }
+    }
+    for v in &mut runs { v.sort_unstable(); }
+    println!("view checks us {} -> {}", runs[0][6], runs[1][6]);
+}
+
 /// A view's description as dwords.
 pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     let mut words = [0u32; 10];
@@ -3303,10 +3384,8 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -3515,6 +3594,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
+                let actual = description(texture);
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -3523,8 +3603,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 // "inside a room" bit from it).
                 #[cfg(feature = "diagnostics")]
                 {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
+                    let own = actual.Format.0;
                     if matches!(own, 19..=22 | 44..=47) {
                         static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
                         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -3540,11 +3619,11 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                if !fits(&actual, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
                 if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                    && !in_description(&actual, &view_words(d), 4, false)
                 {
                     return None;
                 }
@@ -3607,11 +3686,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            let actual = description(texture);
+            if !fits(&actual, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
             if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+                && !in_description(&actual, &view_words(d), 2, true)
             {
                 return None;
             }
@@ -3727,7 +3807,8 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let actual = description(texture);
+    if !fits(&actual, Some(&mut desc.Format), false, &[]) || !in_description(&actual, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
