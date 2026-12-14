@@ -1135,6 +1135,116 @@ impl Module {
         self.possible_bits(base, 2, false) & 3 == 0
     }
 
+    /// Whether float value `v` is provably never `-0.0` (`0x8000_0000`).
+    /// Never claims this for `Sqrt` (`sqrt(-0.0) == -0.0`) or arbitrary arithmetic.
+    fn cannot_be_neg_zero(&self, v: V, depth: u8) -> bool {
+        match v {
+            V::Const(k) => matches!(
+                self.consts[k as usize].1,
+                Const::Float(bits) if bits != 0x8000_0000
+            ),
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp, _) => true,
+                Op::Cast(Cast::Bitcast, iv) => {
+                    self.possible_bits(*iv, depth.min(2), true) & 0x8000_0000 == 0
+                }
+                Op::Bin(Bin::Mul, a, b) => a == b,
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.unary.f32" {
+                        matches!(
+                            args.first().and_then(|&c| self.int_k(c)),
+                            Some((32, 6 | 7 | 21))
+                        )
+                    } else if depth > 0 && name == "dx.op.binary.f32" {
+                        args.as_slice().len() == 3
+                            && matches!(self.int_k(args[0]), Some((32, 35 | 36)))
+                            && self.cannot_be_neg_zero(args[1], depth - 1)
+                            && self.cannot_be_neg_zero(args[2], depth - 1)
+                    } else {
+                        false
+                    }
+                }
+                Op::Select(_, a, b) if depth > 0 => {
+                    self.cannot_be_neg_zero(*a, depth - 1)
+                        && self.cannot_be_neg_zero(*b, depth - 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether integer value `iv` is the exact bit representation of float `fv`.
+    fn float_bits_of(&self, iv: V, fv: V) -> bool {
+        if let V::Inst(i) = iv
+            && let Op::Cast(Cast::Bitcast, x) = self.insts[i as usize].op
+            && x == fv
+        {
+            return true;
+        }
+        if let V::Inst(i) = fv
+            && let Op::Cast(Cast::Bitcast, x) = self.insts[i as usize].op
+            && x == iv
+        {
+            return true;
+        }
+        if let (Some((32, bits)), V::Const(k)) = (self.int_k(iv), fv)
+            && let Const::Float(fb) = self.consts[k as usize].1
+        {
+            return bits as u32 == fb;
+        }
+        false
+    }
+
+    /// If `select(c, t, f)` is `max_min`'s signed-zero fixup around `FMax`/`FMin(a, b)`
+    /// and neither operand can be `-0.0` (or `a == b`), return `f` directly.
+    fn fold_max_min_signed_zero(&self, c: V, t: V, f: V) -> Option<V> {
+        let V::Inst(r_idx) = f else { return None };
+        let Op::Call(rf, ref r_args) = self.insts[r_idx as usize].op else { return None };
+        if self.funcs[rf as usize].name != "dx.op.binary.f32" {
+            return None;
+        }
+        let &[code, a, b] = r_args.as_slice() else { return None };
+        let op_code = match self.int_k(code) {
+            Some((32, n @ (35 | 36))) => n,
+            _ => return None,
+        };
+        let V::Inst(z_idx) = c else { return None };
+        let Op::Cmp(pred::EQ, V::Inst(mag_idx), zero) = self.insts[z_idx as usize].op else {
+            return None;
+        };
+        if self.int_k(zero) != Some((32, 0)) {
+            return None;
+        }
+        let (or_val, mask) = match self.insts[mag_idx as usize].op {
+            Op::Bin(Bin::And, x, y) if self.int_k(y) == Some((32, 0x7fff_ffff)) => (x, y),
+            Op::Bin(Bin::And, x, y) if self.int_k(x) == Some((32, 0x7fff_ffff)) => (y, x),
+            _ => return None,
+        };
+        let _ = mask;
+        let V::Inst(or_idx) = or_val else { return None };
+        let Op::Bin(Bin::Or, ia, ib) = self.insts[or_idx as usize].op else { return None };
+        let pair_matches = (self.float_bits_of(ia, a) && self.float_bits_of(ib, b))
+            || (self.float_bits_of(ia, b) && self.float_bits_of(ib, a));
+        if !pair_matches {
+            return None;
+        }
+        let V::Inst(s_idx) = t else { return None };
+        let Op::Cast(Cast::Bitcast, V::Inst(sgn_idx)) = self.insts[s_idx as usize].op else {
+            return None;
+        };
+        let expected_op = if op_code == 35 { Bin::And } else { Bin::Or };
+        let Op::Bin(got_op, sa, sb) = self.insts[sgn_idx as usize].op else { return None };
+        if got_op != expected_op || !((sa == ia && sb == ib) || (sa == ib && sb == ia)) {
+            return None;
+        }
+        if a == b || (self.cannot_be_neg_zero(a, 4) && self.cannot_be_neg_zero(b, 4)) {
+            return Some(f);
+        }
+        None
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -1416,6 +1526,11 @@ impl Module {
                     self.insts[i as usize].op = Op::Cmp(opposite(p), x, y);
                     *changed = true;
                     return None;
+                }
+                if super::super::lower::host_uses_wave32()
+                    && let Some(direct) = self.fold_max_min_signed_zero(c, t, f)
+                {
+                    return Some(direct);
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -3113,5 +3228,89 @@ mod tests {
         }
         for v in &mut times { v.sort_unstable(); }
         println!("phi_set 2k*64phis median us: {} -> {}", times[0][6], times[1][6]);
+    }
+
+    #[test]
+    fn max_min_signed_zero_fold_requires_non_negative_or_identical_wave32() {
+        let build = |make_operands: fn(&mut Module, usize, V) -> (V, V), is_max: bool, wave32: bool| {
+            let old = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            let mut m = Module::default();
+            let b = m.new_block();
+            let f32t = m.float();
+            let i32t = m.int(32);
+            let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+            let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+            let un_ty = m.func_ty(f32t, vec![i32t, f32t]);
+            let un_fn = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+            let (a, bb) = make_operands(&mut m, b, un_fn);
+            let op_code = m.i32(if is_max { 35 } else { 36 });
+            let r = m.call(b, bin_fn, vec![op_code, a, bb]);
+            let ia = m.cast(b, Cast::Bitcast, a, i32t);
+            let ib = m.cast(b, Cast::Bitcast, bb, i32t);
+            let orv = m.bin(b, Bin::Or, ia, ib);
+            let mask = m.i32(0x7fff_ffff);
+            let mag = m.bin(b, Bin::And, orv, mask);
+            let zero = m.i32(0);
+            let zeros = m.cmp(b, pred::EQ, mag, zero);
+            let sign = m.bin(b, if is_max { Bin::And } else { Bin::Or }, ia, ib);
+            let signed = m.cast(b, Cast::Bitcast, sign, f32t);
+            let V::Inst(sel) = m.select(b, zeros, signed, r) else { unreachable!() };
+            let got = m.simplify(sel, &mut false, false, false, false, false);
+            crate::emit::lower::TEST_HOST_WAVE32.set(old);
+            (got, r)
+        };
+        let fabs_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (x, y, c6) = (m.undef(ft), m.undef(ft), m.i32(6));
+            (m.call(b, un_fn, vec![c6, x]), m.call(b, un_fn, vec![c6, y]))
+        };
+        let abs_mask_pair = |m: &mut Module, b: usize, _: V| {
+            let (it, ft) = (m.int(32), m.float());
+            let (x, y, mask) = (m.undef(it), m.undef(it), m.i32(0x7fff_ffff));
+            let ax = m.bin(b, Bin::And, x, mask);
+            let ay = m.bin(b, Bin::And, y, mask);
+            (m.cast(b, Cast::Bitcast, ax, ft), m.cast(b, Cast::Bitcast, ay, ft))
+        };
+        let sat_ui_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let (it, ft) = (m.int(32), m.float());
+            let (x, u, c7) = (m.undef(ft), m.undef(it), m.i32(7));
+            (m.call(b, un_fn, vec![c7, x]), m.cast(b, Cast::UiToFp, u, ft))
+        };
+        let sqrt_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (u, k1, k2, c24) = (m.undef(ft), m.f32(0x3f80_0000), m.f32(0x4000_0000), m.i32(24));
+            let x = m.bin(b, Bin::Add, u, k1);
+            let y = m.bin(b, Bin::Add, u, k2);
+            (m.call(b, un_fn, vec![c24, x]), m.call(b, un_fn, vec![c24, y]))
+        };
+        let neg_zero_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (x, c6) = (m.undef(ft), m.i32(6));
+            (m.call(b, un_fn, vec![c6, x]), m.f32(0x8000_0000))
+        };
+        let unknown_pair = |m: &mut Module, b: usize, _: V| {
+            let ft = m.float();
+            let (u, k1, k2) = (m.undef(ft), m.f32(0x3f80_0000), m.f32(0x4000_0000));
+            (m.bin(b, Bin::Add, u, k1), m.bin(b, Bin::Add, u, k2))
+        };
+        let same_pair = |m: &mut Module, b: usize, _: V| {
+            let ft = m.float();
+            let x = m.undef(ft);
+            let z = m.f32(0x3f80_0000);
+            let v = m.bin(b, Bin::Add, x, z);
+            (v, v)
+        };
+        for is_max in [true, false] {
+            for ok_fn in [fabs_pair, abs_mask_pair, sat_ui_pair, same_pair] {
+                let (got32, r32) = build(ok_fn, is_max, true);
+                assert_eq!(got32, Some(r32));
+                let (got64, _) = build(ok_fn, is_max, false);
+                assert_eq!(got64, None);
+            }
+            for bad_fn in [sqrt_pair, neg_zero_pair, unknown_pair] {
+                let (got32, _) = build(bad_fn, is_max, true);
+                assert_eq!(got32, None);
+            }
+        }
     }
 }
