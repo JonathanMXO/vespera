@@ -1002,11 +1002,12 @@ mod gpu {
 
     #[test]
     fn only_strand_and_pose_wave32_select_the_compact_descriptor_path() {
-        let key = 0x269b_802f_878c_24e1;
-        assert_eq!(scalar_heap_pair(0, false).dxil, scalar_heap_pair(key, false).dxil);
         let skin = 0x12ea_e112_b559_091c;
         let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
-        assert_eq!(scalar_heap_pair(skin, true).dxil != scalar_heap_pair(key, true).dxil, fold);
+        for key in [0x269b_802f_878c_24e1u64, 0xa53a_7977_fe76_2268, 0xbc6c_a78d_5425_c179, 0x3b8e_20bf_bc47_af72] {
+            assert_eq!(scalar_heap_pair(0, false).dxil, scalar_heap_pair(key, false).dxil);
+            assert_eq!(scalar_heap_pair(skin, true).dxil != scalar_heap_pair(key, true).dxil, fold);
+        }
     }
 
     #[test]
@@ -1014,7 +1015,7 @@ mod gpu {
     fn strand_heap_dispatch_reads_only_the_matching_descriptor() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host = device(false).expect("hardware");
-        for hash in [0, 0x269b_802f_878c_24e1] {
+        for hash in [0, 0x269b_802f_878c_24e1, 0xa53a_7977_fe76_2268, 0xbc6c_a78d_5425_c179] {
             let cs = scalar_heap_pair(hash, true);
             for stride in [0, 4] {
                 let words = [0x1234_5678, 0xabcd_ef01];

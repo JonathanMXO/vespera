@@ -8749,7 +8749,10 @@ impl<'a> Lower<'a> {
             // Stride is the same SSA value for both tests. Use the false
             // successor directly for the CBV arm. Neither handle nor its
             // load may execute on a lane of the other descriptor kind.
-            let (raw, at) = if self.max_shift && strand_or_pose(super::by_hash::current_hash()) {
+            let hash = super::by_hash::current_hash();
+            let (raw, at) = if self.max_shift
+                && (strand_or_pose(hash) || light_select(hash) || scene_pass(hash) || city_probe(hash))
+            {
                 let (_, cbv) = at.expect("nonzero stride guard");
                 let (srv, join) = (self.cur, self.s.m.new_block());
                 self.s.m.terminate(srv, Term::Br(join));
