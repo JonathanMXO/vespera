@@ -5534,4 +5534,129 @@ mod drain_snapshot_tests {
             forget(&[a]);
         }
     }
+
+    fn quantile(v: &mut [u64], q: f64) -> u64 {
+        if v.is_empty() {
+            return 0;
+        }
+        v.sort_unstable();
+        v[((v.len() - 1) as f64 * q).round() as usize]
+    }
+
+    /// The drain's registry part, as `Host::mips_send` had it (one
+    /// `handle_sent` per exchange, then one `slots_showing_into` per
+    /// exchange) and as `7ab0f07` has it (`handles_sent`, the handles once,
+    /// one `slots_showing_batch`, the slots once), for 1, 16, 335 and 512
+    /// exchanges of distinct handles or of each handle twice, two slots per
+    /// handle, with two threads judging slots (a registry lookup, as `hold`)
+    /// meanwhile. Per drain: median and p99 microseconds; the readers' p99
+    /// nanoseconds per lookup; the slots each way makes again. Descriptor
+    /// remakes and resource retirement need a device and are not timed.
+    #[test]
+    #[ignore = "CPU A/B benchmark of the mip drain's registry part"]
+    fn bench_mip_drain_registry_ab() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Instant;
+        const ROUNDS: usize = 300;
+        for n in [1usize, 16, 335, 512] {
+            for repeated in [false, true] {
+                let distinct = if repeated { n.div_ceil(2) } else { n };
+                let mut times = [Vec::new(), Vec::new()];
+                let mut reads = [Vec::new(), Vec::new()];
+                let mut remade = [0usize; 2];
+                for round in 0..ROUNDS * 2 {
+                    // A B B A: each way as often first as second.
+                    let batched = (round % 4 == 1) || (round % 4 == 2);
+                    let hs = handles(distinct as u64);
+                    let olds: Vec<_> = hs.iter().map(|_| hosted()).collect();
+                    let news: Vec<_> = hs.iter().map(|_| [hosted(), hosted()]).collect();
+                    with_registry(|r| {
+                        for (i, &h) in hs.iter().enumerate() {
+                            r.entries.insert(h, entry(&olds[i]));
+                            r.waiting.insert(h, news[i].iter().map(entry).collect());
+                            let slot = 0x5100_0000_0000u64 + 2 * h;
+                            r.by_address.insert(h, vec![(slot, olds[i].clone()), (slot + 1, olds[i].clone())]);
+                        }
+                    });
+                    let shows: Vec<(u64, Arc<Hosted>, bool)> = (0..n)
+                        .map(|k| {
+                            let i = k % distinct;
+                            (hs[i], news[i][if k >= distinct { 1 } else { 0 }].clone(), false)
+                        })
+                        .collect();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let reading = Arc::new(AtomicU64::new(0));
+                    let readers: Vec<_> = (0..2)
+                        .map(|t| {
+                            let (stop, hs, reading) = (stop.clone(), hs.clone(), reading.clone());
+                            std::thread::spawn(move || {
+                                let mut lat = Vec::new();
+                                let mut i = t;
+                                while !stop.load(SeqCst) {
+                                    let h = hs[i % hs.len()];
+                                    let t0 = Instant::now();
+                                    let seen = with_registry(|r| r.entries.get(&h).map(|e| Arc::as_ptr(&e.hosted) as usize));
+                                    lat.push(t0.elapsed().as_nanos() as u64);
+                                    std::hint::black_box(seen);
+                                    if i == t {
+                                        reading.fetch_add(1, SeqCst);
+                                    }
+                                    i += 1;
+                                }
+                                lat
+                            })
+                        })
+                        .collect();
+                    // Both readers at work before the drain starts.
+                    while reading.load(SeqCst) < 2 {
+                        std::hint::spin_loop();
+                    }
+                    let t0 = Instant::now();
+                    let count = if batched {
+                        handles_sent(&shows);
+                        let mut handles: Vec<u64> = shows.iter().map(|(h, _, _)| *h).collect();
+                        crate::host::once_each(&mut handles);
+                        let mut slots = Vec::new();
+                        slots_showing_batch(&handles, &mut slots);
+                        crate::host::once_each(&mut slots);
+                        slots.len()
+                    } else {
+                        for (h, hosted, _) in &shows {
+                            handle_sent(*h, hosted);
+                        }
+                        let (mut slots, mut count) = (Vec::new(), 0);
+                        for (h, _, _) in &shows {
+                            slots_showing_into(*h, &mut slots);
+                            count += slots.len();
+                            std::hint::black_box(&slots);
+                        }
+                        count
+                    };
+                    let us = t0.elapsed().as_nanos() as u64;
+                    stop.store(true, SeqCst);
+                    let way = usize::from(batched);
+                    for r in readers {
+                        reads[way].extend(r.join().unwrap());
+                    }
+                    times[way].push(us);
+                    remade[way] = count;
+                    forget(&hs);
+                }
+                let [old, new] = &mut times;
+                let [old_r, new_r] = &mut reads;
+                println!(
+                    "drain n={n:>3} {}: median {:>8.1} -> {:>8.1} us, p99 {:>8.1} -> {:>8.1} us; readers p99 {} -> {} ns; remade {} -> {}",
+                    if repeated { "twice   " } else { "distinct" },
+                    quantile(old, 0.5) as f64 / 1e3,
+                    quantile(new, 0.5) as f64 / 1e3,
+                    quantile(old, 0.99) as f64 / 1e3,
+                    quantile(new, 0.99) as f64 / 1e3,
+                    quantile(old_r, 0.99),
+                    quantile(new_r, 0.99),
+                    remade[0],
+                    remade[1],
+                );
+            }
+        }
+    }
 }

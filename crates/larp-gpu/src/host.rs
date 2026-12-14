@@ -1727,7 +1727,7 @@ fn tex_count(at: usize, n: u64) {
 
 /// Leaves out of `handles` those named again after their first time, the
 /// rest in their order; the number left out.
-fn once_each(handles: &mut Vec<u64>) -> u64 {
+pub(crate) fn once_each(handles: &mut Vec<u64>) -> u64 {
     if handles.len() < 2 {
         return 0;
     }
