@@ -1117,6 +1117,93 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "read-only A/B on an existing private LARP_LIST_BENCH_DIR"]
+    fn test40_compare_native_writes() {
+        use crate::pipeline::Writes;
+        use larp_shader::{Container, FourCC};
+        let dir = std::env::var_os("LARP_LIST_BENCH_DIR").expect("pipeline catalog");
+        let bytes = std::fs::read(Path::new(&dir).join(SHADERS_FILE)).unwrap();
+        let mut sets = Vec::new();
+        let whole = visit_shaders(&bytes, |_, data| {
+            let c = Container::parse(data).unwrap();
+            let programs = c.part(FourCC::DXIL).map(|p| larp_shader::native_programs(p.data).unwrap()).unwrap_or_default();
+            sets.push(programs);
+        });
+        assert_eq!(whole, bytes.len() as u64);
+        assert!(!sets.is_empty());
+        drop(bytes);
+        let run = |single: bool| {
+            let start = std::time::Instant::now();
+            let flags: Vec<_> = sets.iter().map(|p| {
+                if single { Writes::of(p) } else {
+                    Writes {
+                        buffers: p.is_empty() || p.iter().any(stores),
+                        addresses: p.is_empty() || p.iter().any(stores_by_address),
+                        images: p.is_empty() || p.iter().any(stores_images),
+                    }
+                }
+            }).collect();
+            (flags, start.elapsed().as_micros())
+        };
+        for pass in 0..5 {
+            let (a, b) = if pass % 2 == 0 { (run(false), run(true)) } else {
+                let b = run(true);
+                (run(false), b)
+            };
+            assert_eq!(a.0, b.0);
+            println!("containers={} before_us={} after_us={}", sets.len(), a.1, b.1);
+        }
+        fn stores(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Mubuf
+                    | Encoding::Mtbuf
+                    | Encoding::Smem
+                    | Encoding::Flat
+                    | Encoding::Global => name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }),
+                    Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                    _ => false,
+                }
+            })
+        }
+
+        fn stores_images(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            })
+        }
+
+        fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                        name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                    }
+                    Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                    _ => false,
+                }
+            })
+        }
+
+    }
+
+    #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_catalog_peak() {
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
