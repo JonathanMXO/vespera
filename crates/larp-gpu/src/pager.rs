@@ -45,8 +45,8 @@
 //!   that fits is taken.
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
-//!   the GPU (a physical chunk) never share a page. The first run of free
-//!   slots that fits is taken, in the lowest page that has one.
+//!   the GPU (a physical chunk) never share a page. Prefer an exact hole
+//!   in the lowest page of the smallest fitting run class, then first fit.
 //! - A map with a page count (`small_pages`, the trim of its last virtual
 //!   chunk) gives back all of that chunk but its first slots: its page
 //!   becomes a small page whose first `small_pages` slots stay handed out.
@@ -440,7 +440,7 @@ fn longest_free(used: u16) -> usize {
 
 /// Start positions for runs of exactly the requested minimum width.
 /// Double the tested width up to n, overlapping the last pair as needed.
-fn first_fit(used: u16, n: u32) -> Option<u32> {
+fn run_starts(used: u16, n: u32) -> u16 {
     debug_assert!((1..=16).contains(&n));
     let mut starts = !used;
     let mut width = 1;
@@ -449,9 +449,22 @@ fn first_fit(used: u16, n: u32) -> Option<u32> {
         starts &= starts >> step;
         width += step;
     }
+    starts
+}
+
+fn first_fit(used: u16, n: u32) -> Option<u32> {
+    let starts = run_starts(used, n);
     (starts != 0).then(|| starts.trailing_zeros())
 }
 
+// A run of exactly n has a single valid start, with no neighbouring
+// start on either side. Consume it before cutting up a wider hole.
+fn fit_slot(used: u16, n: u32) -> Option<u32> {
+    let starts = run_starts(used, n);
+    let exact = starts & !(starts << 1 | starts >> 1);
+    let choices = if exact != 0 { exact } else { starts };
+    (choices != 0).then(|| choices.trailing_zeros())
+}
 #[test]
 fn bitmap_runs_match_first_fit_for_every_small_page() {
     for used in 0..=u16::MAX {
@@ -460,6 +473,12 @@ fn bitmap_runs_match_first_fit_for_every_small_page() {
             let mask = ((1u32 << n) - 1) as u16;
             let expected = (0..=16 - n).find(|&at| used & (mask << at) == 0);
             assert_eq!(first_fit(used, n), expected);
+            let exact = (0..=16 - n).find(|&at| {
+                used & (mask << at) == 0
+                    && (at == 0 || used & (1 << (at - 1)) != 0)
+                    && (at + n == 16 || used & (1 << (at + n)) != 0)
+            });
+            assert_eq!(fit_slot(used, n), exact.or(expected));
             if expected.is_some() { best = n as usize; }
         }
         assert_eq!(longest_free(used), best);
@@ -779,7 +798,7 @@ impl State {
     }
 
     /// For independent chunks, admission needs no page number. The real
-    /// hand-out below still uses the lowest page and first free slot.
+    /// hand-out below uses the same page and hole policy as the preflight.
     fn has_run(&self, n: u32, gpu: bool) -> bool {
         self.populated[usize::from(gpu)] >> n != 0
     }
@@ -810,7 +829,7 @@ impl State {
             return true;
         }
         let used = self.small[&page].used;
-        let Some(at) = first_fit(used, n) else { return false };
+        let Some(at) = fit_slot(used, n) else { return false };
         let after = used | ((((1u32 << n) - 1) as u16) << at);
         first_fit(after, m).is_some()
             || self.runs[usize::from(gpu)][m as usize..].iter()
@@ -824,7 +843,7 @@ impl State {
         if n <= 15 {
             if let Some(page) = self.existing_page(n, gpu) {
                 let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot = fit_slot(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1734,6 +1753,21 @@ mod tests {
     }
 
     #[test]
+    fn a_small_header_does_not_split_the_only_large_hole() {
+        let mut st = State::new(0x100000, 8);
+        // Four free slots at 0, two at 8. Both requests fit without
+        // committing a new page only if the header takes the latter.
+        for gpu in [false, true] {
+            let used = 0xfcf0;
+            st.set_small(1, Small { gpu, used });
+            assert_eq!(fit_slot(used, 2), Some(8));
+            assert!(st.fits_charged(2 * usize::from(!gpu), 2 * usize::from(gpu),
+                |i| [2, 4][i] * SLOT as u64));
+            assert_eq!(st.small[&1].used, used);
+        }
+    }
+
+    #[test]
     fn charged_pair_follows_actual_best_fit_without_mutating_either_class() {
         let mut st = State::new(0x100000, 8);
         for gpu in [false, true] {
@@ -1748,7 +1782,7 @@ mod tests {
                             .filter(|&(_, _, run)| run >= n as usize)
                             .min_by_key(|&(_, p, run)| (run, p));
                         let first = pick.map(|(i, p, _)| {
-                            let slot = first_fit(pages[i], n).unwrap();
+                            let slot = fit_slot(pages[i], n).unwrap();
                             pages[i] |= (((1u32 << n) - 1) as u16) << slot;
                             p
                         });
