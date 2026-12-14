@@ -155,6 +155,14 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+/// Real host gamepad input hid the Windows cursor until real mouse movement or
+/// a mouse button takes control again (adapted from vodka-0.7.3 `menumouse.rs` / `mnk.rs`).
+static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Relative Raw Input accumulated while captured on the open world map under
+/// gamepad control; capture is released only once squared motion reaches
+/// `crate::mapmouse::MAP_CURSOR_ACTIVATE_SQ`.
+static MAP_RAW_DX: AtomicI32 = AtomicI32::new(0);
+static MAP_RAW_DY: AtomicI32 = AtomicI32::new(0);
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2465,6 +2473,119 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 #[cfg(windows)]
+fn should_hide_active_pad_cursor(
+    pad_hidden: bool,
+    captured: bool,
+    menu_open: bool,
+    on_map: bool,
+    map_cursor_active: bool,
+) -> bool {
+    pad_hidden && !captured && !menu_open && (!on_map || !map_cursor_active)
+}
+
+#[cfg(windows)]
+fn map_pad_let_go_on_message(pad_driving_map: bool, message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if !pad_driving_map {
+        return true;
+    }
+    matches!(
+        message,
+        wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    )
+}
+
+#[cfg(windows)]
+fn map_raw_motion_activates(acc_x: &AtomicI32, acc_y: &AtomicI32, dx: i32, dy: i32) -> bool {
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    let nx = acc_x.fetch_add(dx, Ordering::Relaxed).saturating_add(dx);
+    let ny = acc_y.fetch_add(dy, Ordering::Relaxed).saturating_add(dy);
+    let dist_sq = i64::from(nx) * i64::from(nx) + i64::from(ny) * i64::from(ny);
+    if dist_sq >= i64::from(crate::mapmouse::MAP_CURSOR_ACTIVATE_SQ) {
+        acc_x.store(0, Ordering::Relaxed);
+        acc_y.store(0, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Posts a `WM_SETCURSOR` refresh to our foreground game window so a stationary
+/// Windows cursor updates or map-close re-capture runs without waiting for
+/// mouse movement (adapted from vodka-0.7.3 `mnk.rs::update_pad_cursor`).
+#[cfg(windows)]
+fn post_cursor_refresh(require_cursor_in_client: bool) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    // SAFETY: plain Win32 queries/post scoped to our own foreground process window.
+    unsafe {
+        let hwnd = wm::GetForegroundWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pid = 0;
+        wm::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != std::process::id() {
+            return;
+        }
+        if require_cursor_in_client {
+            let mut point = POINT::default();
+            let mut rect = RECT::default();
+            if wm::GetCursorPos(&mut point) == 0
+                || wm::WindowFromPoint(point) != hwnd
+                || ScreenToClient(hwnd, &mut point) == 0
+                || wm::GetClientRect(hwnd, &mut rect) == 0
+                || point.x < 0
+                || point.y < 0
+                || point.x >= rect.right
+                || point.y >= rect.bottom
+            {
+                return;
+            }
+        }
+        wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize);
+    }
+}
+
+/// Real host gamepad input arrived: yield any active map mouse cursor back to
+/// the controller and hide a stationary Windows cursor over the client area.
+pub(super) fn on_pad_activity() {
+    crate::mapmouse::on_pad_activity();
+    MAP_RAW_DX.store(0, Ordering::Relaxed);
+    MAP_RAW_DY.store(0, Ordering::Relaxed);
+    let was_hidden = PAD_CURSOR_HIDDEN.swap(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    if !was_hidden && !CAPTURED.load(Ordering::Relaxed) && !crate::settings::is_open() {
+        post_cursor_refresh(true);
+    }
+    #[cfg(not(windows))]
+    let _ = was_hidden;
+}
+
+/// Refreshes the cached map-open flag from the 8 ms input poll (including while
+/// playing on a gamepad) and wakes the window thread to restore capture when
+/// the map closes without mouse movement.
+pub(super) fn sync_map_poll() {
+    let map_open = crate::mapmouse::is_map_active();
+    let was_open = MAP_OPEN_HINT.swap(map_open, Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    #[cfg(windows)]
+    if was_open && !map_open && MAP_RELEASED.load(Ordering::Relaxed) && !crate::settings::is_open() {
+        post_cursor_refresh(false);
+    }
+    #[cfg(not(windows))]
+    let _ = was_open;
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -2519,22 +2640,63 @@ pub fn handle_window_message(
     }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
-            set_capture(hwnd, false);
-            MAP_RELEASED.store(true, Ordering::Relaxed);
+        let pad_driving_map =
+            PAD_CURSOR_HIDDEN.load(Ordering::Relaxed) && !crate::mapmouse::cursor_active();
+        if route.let_go && map_pad_let_go_on_message(pad_driving_map, message) {
+            PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+            MAP_RAW_DX.store(0, Ordering::Relaxed);
+            MAP_RAW_DY.store(0, Ordering::Relaxed);
+            if CAPTURED.load(Ordering::Relaxed) {
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+            }
         }
         if route.to_map {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            let activated = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            if activated {
+                PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                MAP_RAW_DX.store(0, Ordering::Relaxed);
+                MAP_RAW_DY.store(0, Ordering::Relaxed);
+                if route.let_go && CAPTURED.load(Ordering::Relaxed) {
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+            }
             return false;
         }
-    } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
-        && !menu_open
+    } else {
+        MAP_RAW_DX.store(0, Ordering::Relaxed);
+        MAP_RAW_DY.store(0, Ordering::Relaxed);
+        if !menu_open {
+            if MAP_RELEASED.load(Ordering::Relaxed)
+                && !matches!(message, wm::WM_KILLFOCUS | wm::WM_ACTIVATE)
+            {
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                set_capture(hwnd, true);
+            } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+                && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+            {
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                set_capture(hwnd, true);
+            }
+        }
+    }
+
+    if message == wm::WM_SETCURSOR
+        && should_hide_active_pad_cursor(
+            PAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+            CAPTURED.load(Ordering::Relaxed),
+            menu_open,
+            on_map,
+            crate::mapmouse::cursor_active(),
+        )
     {
-        MAP_RELEASED.store(false, Ordering::Relaxed);
-        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-        set_capture(hwnd, true);
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
     }
 
     if !menu_open && !on_map && CAPTURED.load(Ordering::Relaxed) {
@@ -2545,6 +2707,9 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+            MAP_RAW_DX.store(0, Ordering::Relaxed);
+            MAP_RAW_DY.store(0, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
@@ -2553,12 +2718,16 @@ pub fn handle_window_message(
             if (wparam & 0xFFFF) == 0 {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                MAP_RAW_DX.store(0, Ordering::Relaxed);
+                MAP_RAW_DY.store(0, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
             false
         }
         wm::WM_LBUTTONDOWN => {
+            PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
             if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
@@ -2705,6 +2874,15 @@ pub fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
+                        if on_map && !crate::mapmouse::wheel_only() {
+                            if map_raw_motion_activates(&MAP_RAW_DX, &MAP_RAW_DY, m.lLastX, m.lLastY) {
+                                PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                                set_capture(hwnd, false);
+                                MAP_RELEASED.store(true, Ordering::Relaxed);
+                                crate::mapmouse::activate_cursor();
+                            }
+                            return false;
+                        }
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
@@ -5029,6 +5207,111 @@ mod tests {
         // The last try ends ~1.36 s after the menu showed (1.32 s before), then lets go.
         assert_eq!(s.phase, MapPhase::Idle);
         assert_eq!(s.opened, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gamepad_map_open_keeps_capture_until_real_mouse_motion_and_recaptures_on_close() {
+        use std::sync::Mutex;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        static MAP_PAD_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = MAP_PAD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            captured: bool,
+            registered: bool,
+            menu_open: bool,
+            map_released: bool,
+            pad_hidden: bool,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURED.store(self.captured, Ordering::Relaxed);
+                REGISTERED.store(self.registered, Ordering::Relaxed);
+                crate::settings::set_menu_open_for_test(self.menu_open);
+                MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+                PAD_CURSOR_HIDDEN.store(self.pad_hidden, Ordering::Relaxed);
+                MAP_RAW_DX.store(0, Ordering::Relaxed);
+                MAP_RAW_DY.store(0, Ordering::Relaxed);
+                crate::mapmouse::set_map_active_for_test(None);
+            }
+        }
+        let _reset = Reset {
+            captured: CAPTURED.load(Ordering::Relaxed),
+            registered: REGISTERED.load(Ordering::Relaxed),
+            menu_open: crate::settings::is_open(),
+            map_released: MAP_RELEASED.load(Ordering::Relaxed),
+            pad_hidden: PAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+        };
+
+        let xy = |x: i16, y: i16| -> isize {
+            ((u16::from_ne_bytes(x.to_ne_bytes()) as usize)
+                | ((u16::from_ne_bytes(y.to_ne_bytes()) as usize) << 16)) as isize
+        };
+
+        REGISTERED.store(true, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        crate::mapmouse::set_map_active_for_test(Some(false));
+        let hwnd = std::ptr::null_mut();
+
+        // 1. Gamepad activity marks pad control; opening the map keeps capture
+        // and does not show the Windows cursor on stationary/non-mouse events.
+        on_pad_activity();
+        assert!(PAD_CURSOR_HIDDEN.load(Ordering::Relaxed));
+        crate::mapmouse::set_map_active_for_test(Some(true));
+
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(!crate::mapmouse::cursor_active());
+
+        // Stationary or sub-threshold (< 2 px) WM_MOUSEMOVE leaves capture intact.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(500, 300)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(501, 300)));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(!crate::mapmouse::cursor_active());
+
+        // Sub-threshold Raw Input while captured does not release capture either;
+        // real motion (>= MAP_CURSOR_ACTIVATE_SQ) activates and resets accumulators.
+        assert!(!map_raw_motion_activates(&MAP_RAW_DX, &MAP_RAW_DY, 1, 0));
+        assert!(map_raw_motion_activates(&MAP_RAW_DX, &MAP_RAW_DY, 1, 0));
+        assert_eq!(MAP_RAW_DX.load(Ordering::Relaxed), 0);
+
+        // 2. Real mouse movement on the map releases capture and activates cursor.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(503, 300)));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(crate::mapmouse::cursor_active());
+        assert!(!PAD_CURSOR_HIDDEN.load(Ordering::Relaxed));
+
+        // 3. Gamepad activity on the open map yields the cursor and hides the arrow.
+        on_pad_activity();
+        assert!(!crate::mapmouse::cursor_active());
+        assert!(PAD_CURSOR_HIDDEN.load(Ordering::Relaxed));
+        assert!(should_hide_active_pad_cursor(true, false, false, true, false));
+        assert!(!should_hide_active_pad_cursor(true, false, true, true, false));
+
+        // 4. Closing the map without touching the mouse restores capture on the
+        // next non-focus message (such as the WM_SETCURSOR posted by sync_map_poll).
+        crate::mapmouse::set_map_active_for_test(Some(false));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // 5. Re-opening and closing the map purely on gamepad never drops capture.
+        on_pad_activity();
+        crate::mapmouse::set_map_active_for_test(Some(true));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(500, 300)));
+        assert!(mouse_captured());
+        crate::mapmouse::set_map_active_for_test(Some(false));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(mouse_captured());
     }
 
     #[test]
