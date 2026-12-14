@@ -5536,7 +5536,7 @@ enum Late {
 }
 
 struct Line {
-    line: Vec<Late>,
+    line: std::collections::VecDeque<Late>,
     /// The title memory the flights' shaders and read-backs may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
@@ -5572,7 +5572,7 @@ struct Line {
 unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
+    line: std::collections::VecDeque::new(),
     written: Vec::new(),
     by_copy: Vec::new(),
     lists: 0,
@@ -6647,7 +6647,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push_back(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6852,7 +6852,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let (lists, entries, landing) = (line.lists, line.line.len(), line.settling);
+    let mut wakes = 0u64;
     while !done(&line) {
+        wakes += 1;
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
@@ -6862,6 +6865,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+    if us >= 16_000 && crate::cardzones::times() {
+        tracing::info!(frame = crate::frame::current(), why, us, lists, entries, landing, wakes, "long relay wait");
+    }
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
@@ -6877,6 +6883,77 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+}
+
+// Remove just the completed prefix. Neither writes nor signals can
+// pass an unfinished flight, even when the ring wraps.
+fn take_landed<T>(line: &mut std::collections::VecDeque<T>, n: usize, ready: &mut Vec<T>) {
+    debug_assert!(ready.is_empty());
+    ready.extend(line.drain(..n));
+}
+
+#[test]
+fn test40_landing_wrap_keeps_the_unfinished_tail() {
+    let mut q = std::collections::VecDeque::with_capacity(8);
+    let mut ready = Vec::new();
+    q.extend(0..8);
+    take_landed(&mut q, 6, &mut ready);
+    assert_eq!(ready, [0, 1, 2, 3, 4, 5]);
+    ready.clear();
+    q.extend(8..14);
+    take_landed(&mut q, 5, &mut ready);
+    assert_eq!(ready, [6, 7, 8, 9, 10]);
+    assert_eq!(q, [11, 12, 13]);
+    ready.clear();
+    take_landed(&mut q, 0, &mut ready);
+    take_landed(&mut q, 3, &mut ready);
+    assert_eq!(ready, [11, 12, 13]);
+    assert!(q.is_empty());
+}
+
+#[test]
+#[ignore = "CPU microbenchmark; dummy signals never submitted"]
+fn test40_bench_relay() {
+    use std::hint::black_box;
+    fn run(ring: bool, depth: u64, batch: usize) -> u128 {
+        let mut old = Vec::new();
+        let mut new = std::collections::VecDeque::new();
+        let mut ready = Vec::new();
+        let mut expected = 0;
+        let t = std::time::Instant::now();
+        for i in 0..(20_000 + depth - batch as u64) {
+            if ring {
+                new.push_back(Late::Signal(0, i));
+            } else {
+                old.push(Late::Signal(0, i));
+            }
+            if old.len() + new.len() < depth as usize {
+                continue;
+            }
+            if ring {
+                take_landed(&mut new, batch, &mut ready);
+            } else {
+                ready = old.drain(..batch).collect();
+            }
+            for item in black_box(&mut ready).drain(..) {
+                let Late::Signal(_, value) = item else { panic!() };
+                assert_eq!(value, expected);
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, 20_000);
+        t.elapsed().as_micros()
+    }
+    for (depth, batch) in [(1, 1), (8, 1), (8, 8), (64, 4), (256, 4)] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for pass in 0..11 {
+            for i in [pass % 2, 1 - pass % 2] {
+                samples[i].push(run(i == 1, depth, batch));
+            }
+        }
+        for a in &mut samples { a.sort_unstable(); }
+        println!("Late={} depth={depth} batch={batch} us {} -> {}", std::mem::size_of::<Late>(), samples[0][5], samples[1][5]);
+    }
 }
 
 /// The thread that lands flights ([`late`]): as soon as the card has run
@@ -6901,6 +6978,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut ready = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -6923,19 +7001,23 @@ fn relay_worker() {
                     Err(fence) => break Err(fence),
                 };
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                take_landed(&mut line.line, n, &mut ready);
+                line.in_hand.clear();
+                line.in_hand.extend(ready.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => {
+                host.relay_land(&mut ready, &mut fetch);
+                // Do not hold a transition-sized allocation indefinitely.
+                if ready.capacity() * std::mem::size_of::<Late>() > 256 * 1024 {
+                    ready = Vec::new();
+                }
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -9700,7 +9782,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -9763,7 +9845,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -9807,6 +9889,9 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
+            if in_hand.capacity() > 4096 {
+                *in_hand = Vec::new();
+            }
             // What is still in the air, from the flights that are.
             written.clear();
             by_copy.clear();
@@ -10452,7 +10537,7 @@ impl Host {
                 in_air_changed(written, by_copy);
             }
             *flying += order.len();
-            items.push(Late::Run(Flight {
+            items.push_back(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -10518,7 +10603,7 @@ impl Host {
                 in_air_changed(written, by_copy);
             }
             *flying += 1;
-            items.push(Late::Run(Flight {
+            items.push_back(Late::Run(Flight {
                 number,
                 queue: sent.queue,
                 fence: sent.fence,
