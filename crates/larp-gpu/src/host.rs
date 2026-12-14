@@ -8773,16 +8773,20 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        struct Seen {
-            hosted: std::sync::Arc<Hosted>,
-            texture: ID3D12Resource,
+        // The frozen ops vector owns each Hosted until after submission
+        // and draining. Its OnceLock keeps the resource alive just as long.
+        struct Seen<'a> {
+            hosted: &'a Hosted,
+            texture: &'a ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
         let mut index = FastMap::default();
-        let mut find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
-            let key = std::sync::Arc::as_ptr(hosted) as usize;
-            if let Some(i) = mip_position(seen, &mut index, key, |s| std::sync::Arc::as_ptr(&s.hosted) as usize) {
+        fn find<'a>(
+            seen: &mut Vec<Seen<'a>>, index: &mut FastMap<usize, usize>, hosted: &'a Hosted,
+        ) -> Option<usize> {
+            let key = std::ptr::from_ref(hosted) as usize;
+            if let Some(i) = mip_position(seen, index, key, |s| std::ptr::from_ref(s.hosted) as usize) {
                 return Some(i);
             }
             // (Made here: timed and counted apart.)
@@ -8790,14 +8794,14 @@ impl Host {
                 tex_count(tex::MIP_MADE, 1);
                 PrepLap::start(PREP_MIP_MADE)
             });
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let texture = hosted.texture(crate::texevents::Maker::Drain)?;
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
+            seen.push(Seen { hosted, texture, state });
             Some(seen.len() - 1)
-        };
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        }
+        fn move_to(seen: &mut [Seen<'_>], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
+                barriers.push(transition(seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
             }
         }
@@ -8806,7 +8810,7 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen: Vec<Seen<'_>> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut resolved: Vec<MipWaveOp> = Vec::with_capacity(ops.len());
@@ -8814,17 +8818,17 @@ impl Host {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
-                    let Some(i) = find(&mut seen, into) else { continue };
+                    let Some(i) = find(&mut seen, &mut index, into) else { continue };
                     resolved.push(MipWaveOp { op: op_idx, from: None, into: i });
                 }
                 Op::Copy { from, into, .. } => {
-                    let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                    let (Some(f), Some(i)) = (find(&mut seen, &mut index, from), find(&mut seen, &mut index, into)) else {
                         continue;
                     };
                     resolved.push(MipWaveOp { op: op_idx, from: Some(f), into: i });
                 }
                 Op::Shows { handle, hosted, loaded } => {
-                    let _ = find(&mut seen, hosted);
+                    let _ = find(&mut seen, &mut index, hosted);
                     shows.push((*handle, hosted.clone(), *loaded));
                 }
             }
@@ -8855,7 +8859,7 @@ impl Host {
                                 tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[w.into].texture),
+                                        pResource: std::mem::transmute_copy(seen[w.into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                                     };
@@ -8874,12 +8878,12 @@ impl Host {
                                 tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
                                 for &(source, destination) in subresources {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[w.into].texture),
+                                        pResource: std::mem::transmute_copy(seen[w.into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
                                     };
                                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[f].texture),
+                                        pResource: std::mem::transmute_copy(seen[f].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                                     };
@@ -17031,7 +17035,7 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 }
 
 // Small drains see few distinct textures. For larger ones, index only
-// successful appends, in first-use order. The slice keeps every Arc alive
+// successful appends, in first-use order. The ops keep each Arc alive
 // until the drain ends. A failed allocation must be retried on the next op.
 fn mip_position<T>(
     seen: &[T],
@@ -17050,6 +17054,29 @@ fn mip_position<T>(
         index.insert(identity(s), first + offset);
     }
     index.get(&key).copied()
+}
+
+#[test]
+fn borrowed_mip_identities_survive_duplicate_handles_and_index_promotion() {
+    use std::sync::Arc;
+    let ops: Vec<_> = (0..128).flat_map(|_| {
+        let owner = Arc::new(7u32);
+        [owner.clone(), owner]
+    }).collect();
+    let mut index = FastMap::default();
+    let mut seen = Vec::<&u32>::new();
+    for (i, owner) in ops.iter().enumerate() {
+        let key = Arc::as_ptr(owner) as usize;
+        let pos = mip_position(&seen, &mut index, key, |s| std::ptr::from_ref(*s) as usize);
+        if i % 2 == 0 {
+            assert_eq!(pos, None);
+            seen.push(owner.as_ref());
+        } else {
+            assert_eq!(pos, Some(i / 2));
+        }
+        assert_eq!(Arc::strong_count(owner), 2);
+    }
+    assert_eq!(seen.len(), 128);
 }
 
 #[test]
