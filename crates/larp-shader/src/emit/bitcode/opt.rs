@@ -645,6 +645,12 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && super::super::lower::host_uses_wave32()
+            && self.fold_zero_sign_blind_legacy_mul()
+        {
+            self.drop_dead();
+        }
         if passes & MODULE != MODULE || !super::super::lower::host_uses_wave32() {
             return;
         }
@@ -1135,6 +1141,249 @@ impl Module {
         self.possible_bits(base, 2, false) & 3 == 0
     }
 
+    /// Whether `v` is a finite non-zero `f32` constant (neither ±0, ±Inf, nor NaN).
+    fn finite_nonzero_f32(&self, v: V) -> Option<u32> {
+        let V::Const(k) = v else { return None };
+        let Const::Float(bits) = self.consts[k as usize].1 else { return None };
+        let mag = bits & 0x7fff_ffff;
+        (mag != 0 && mag < 0x7f80_0000).then_some(bits)
+    }
+
+    fn is_pos_zero_f32(&self, v: V) -> bool {
+        matches!(v, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
+    }
+
+    /// Whether float value `v` provably has sign bit 0 (never negative, `-0.0`,
+    /// or negative denormal).
+    fn non_neg_sign_bit(&self, v: V, depth: u8) -> bool {
+        match v {
+            V::Const(k) => matches!(
+                self.consts[k as usize].1,
+                Const::Float(bits) if bits & 0x8000_0000 == 0
+            ),
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp, _) => true,
+                Op::Cast(Cast::Bitcast, iv) => {
+                    self.possible_bits(*iv, depth.min(2), true) & 0x8000_0000 == 0
+                }
+                Op::Bin(Bin::Mul, a, b) => a == b,
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.unary.f32" {
+                        matches!(
+                            args.first().and_then(|&c| self.int_k(c)),
+                            Some((32, 6 | 7 | 21))
+                        )
+                    } else if depth > 0 && name == "dx.op.binary.f32" {
+                        args.as_slice().len() == 3
+                            && matches!(self.int_k(args[0]), Some((32, 35 | 36)))
+                            && self.non_neg_sign_bit(args[1], depth - 1)
+                            && self.non_neg_sign_bit(args[2], depth - 1)
+                    } else {
+                        false
+                    }
+                }
+                Op::Select(_, a, b) if depth > 0 => {
+                    self.non_neg_sign_bit(*a, depth - 1) && self.non_neg_sign_bit(*b, depth - 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether float value `v` is provably finite and non-negative (`[+0.0, FLT_MAX]`):
+    /// never `-0.0`, negative, `±Inf`, or `NaN`.
+    fn finite_non_neg_f32(&self, v: V, depth: u8) -> bool {
+        match v {
+            V::Const(k) => matches!(
+                self.consts[k as usize].1,
+                Const::Float(bits) if bits < 0x7f80_0000
+            ),
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp, _) => true,
+                Op::Call(f, args) => {
+                    self.funcs[*f as usize].name == "dx.op.unary.f32"
+                        && args.first().and_then(|&c| self.int_k(c)) == Some((32, 7))
+                }
+                Op::Select(_, a, b) if depth > 0 => {
+                    self.finite_non_neg_f32(*a, depth - 1)
+                        && self.finite_non_neg_f32(*b, depth - 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_fcmp_oeq_zero(&self, v: V, target: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Cmp(pred::OEQ, a, b) = self.insts[i as usize].op else { return false };
+        (a == target && self.is_pos_zero_f32(b)) || (b == target && self.is_pos_zero_f32(a))
+    }
+
+    /// If `select(c, +0.0, fmul(a, b))` is a `v_mul_legacy_f32` whose plain product
+    /// is bit-exact for every input (both finite non-negative, or positive finite
+    /// non-zero constant times a sign-bit-zero value), return `f`.
+    fn fold_legacy_mul_exact(&self, c: V, t: V, f: V) -> Option<V> {
+        if !self.is_pos_zero_f32(t) {
+            return None;
+        }
+        let V::Inst(m_idx) = f else { return None };
+        let Op::Bin(Bin::Mul, a, b) = self.insts[m_idx as usize].op else { return None };
+        // Two-variable legacy mul: `c == (a == 0) || (b == 0)`.
+        if let V::Inst(ci) = c
+            && let Op::Bin(Bin::Or, x, y) = self.insts[ci as usize].op
+            && ((self.is_fcmp_oeq_zero(x, a) && self.is_fcmp_oeq_zero(y, b))
+                || (self.is_fcmp_oeq_zero(x, b) && self.is_fcmp_oeq_zero(y, a)))
+            && self.finite_non_neg_f32(a, 3)
+            && self.finite_non_neg_f32(b, 3)
+        {
+            return Some(f);
+        }
+        // One-constant legacy mul: `c == (var == 0)` and the other operand is a
+        // finite non-zero constant.
+        let (k_bits, var) = if let Some(bits) = self.finite_nonzero_f32(a)
+            && self.is_fcmp_oeq_zero(c, b)
+        {
+            (bits, b)
+        } else if let Some(bits) = self.finite_nonzero_f32(b) && self.is_fcmp_oeq_zero(c, a) {
+            (bits, a)
+        } else {
+            return None;
+        };
+        if k_bits & 0x8000_0000 == 0 && self.non_neg_sign_bit(var, 3) {
+            return Some(f);
+        }
+        None
+    }
+
+    /// Post-merge pass (wave32): for `v_mul_legacy_f32(K, x)` where `K` is any
+    /// finite non-zero constant, the select differs from `fmul(K, x)` *only* in
+    /// the sign bit of zero (`-0.0` vs `+0.0`). When every consumer of the select
+    /// is strictly blind to the sign bit of zero, replace the select with `fmul`.
+    fn fold_zero_sign_blind_legacy_mul(&mut self) -> bool {
+        let n = self.insts.len();
+        if n == 0 {
+            return false;
+        }
+        let mut mul_of: Vec<Option<V>> = vec![None; n];
+        let mut any_cand = false;
+        let reached = self.reached();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Select(c, t, f) = self.insts[i as usize].op else { continue };
+                if !self.is_pos_zero_f32(t) {
+                    continue;
+                }
+                let V::Inst(m_idx) = f else { continue };
+                let Op::Bin(Bin::Mul, a, b_op) = self.insts[m_idx as usize].op else { continue };
+                let ok = (self.finite_nonzero_f32(a).is_some() && self.is_fcmp_oeq_zero(c, b_op))
+                    || (self.finite_nonzero_f32(b_op).is_some() && self.is_fcmp_oeq_zero(c, a));
+                if ok {
+                    mul_of[i as usize] = Some(f);
+                    any_cand = true;
+                }
+            }
+        }
+        if !any_cand {
+            return false;
+        }
+        let mut ok = vec![true; n];
+        let mut used = vec![false; n];
+        let mut unary_fn = vec![false; self.funcs.len()];
+        let mut fmad_fn = vec![false; self.funcs.len()];
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.name == "dx.op.unary.f32" {
+                unary_fn[idx] = true;
+            } else if f.name == "dx.op.tertiary.f32" {
+                fmad_fn[idx] = true;
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            // Any phi or terminator use is conservatively non-blind.
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(idx) = v && mul_of[idx as usize].is_some() {
+                        ok[idx as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term
+                && let V::Inst(idx) = c
+                && mul_of[idx as usize].is_some()
+            {
+                ok[idx as usize] = false;
+            }
+            for &u in &blk.body {
+                let op = &self.insts[u as usize].op;
+                for_each_operand(op, |v| {
+                    let V::Inst(idx) = v else { return };
+                    if mul_of[idx as usize].is_none() {
+                        return;
+                    }
+                    used[idx as usize] = true;
+                    if !ok[idx as usize] {
+                        return;
+                    }
+                    let blind = match op {
+                        Op::Cmp(..) => true,
+                        Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => true,
+                        Op::Bin(Bin::Add | Bin::Sub, x, y) => {
+                            let other = if *x == v && *y != v {
+                                *y
+                            } else if *y == v && *x != v {
+                                *x
+                            } else {
+                                return ok[idx as usize] = false;
+                            };
+                            self.finite_nonzero_f32(other).is_some()
+                        }
+                        Op::Call(f, args) if unary_fn[*f as usize] => {
+                            matches!(args.first().and_then(|&c| self.int_k(c)), Some((32, 6 | 7)))
+                        }
+                        Op::Call(f, args) if fmad_fn[*f as usize] && args.len() == 4 => {
+                            self.int_k(args[0]) == Some((32, 46))
+                                && args[3] != v
+                                && self.finite_nonzero_f32(args[3]).is_some()
+                        }
+                        _ => false,
+                    };
+                    if !blind {
+                        ok[idx as usize] = false;
+                    }
+                });
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+        for i in 0..n {
+            if used[i] && ok[i] && let Some(m) = mul_of[i] {
+                repl[i] = Some(m);
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for (b, blk) in blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
     /// Whether float value `v` is provably never `-0.0` (`0x8000_0000`).
     /// Never claims this for `Sqrt` (`sqrt(-0.0) == -0.0`) or arbitrary arithmetic.
     fn cannot_be_neg_zero(&self, v: V, depth: u8) -> bool {
@@ -1527,10 +1776,13 @@ impl Module {
                     *changed = true;
                     return None;
                 }
-                if super::super::lower::host_uses_wave32()
-                    && let Some(direct) = self.fold_max_min_signed_zero(c, t, f)
-                {
-                    return Some(direct);
+                if super::super::lower::host_uses_wave32() {
+                    if let Some(direct) = self.fold_max_min_signed_zero(c, t, f) {
+                        return Some(direct);
+                    }
+                    if let Some(direct) = self.fold_legacy_mul_exact(c, t, f) {
+                        return Some(direct);
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -3311,6 +3563,122 @@ mod tests {
                 let (got32, _) = build(bad_fn, is_max, true);
                 assert_eq!(got32, None);
             }
+        }
+    }
+
+    #[test]
+    fn legacy_mul_folds_only_when_bit_exact_or_zero_sign_blind_wave32() {
+        // Part 1: local simplify (exact for all consumers)
+        let run_local = |kind: u8, wave32: bool| {
+            let old = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            let mut m = Module::default();
+            let b = m.new_block();
+            let (ft, it) = (m.float(), m.int(32));
+            let un_ty = m.func_ty(ft, vec![it, ft]);
+            let un_fn = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+            let (u, v, c6, c7, pz, f1, f2) = (
+                m.undef(ft), m.undef(it), m.i32(6), m.i32(7), m.f32(0),
+                m.f32(0x3f80_0000), m.f32(0x4000_0000),
+            );
+            let x = m.bin(b, Bin::Add, u, f1);
+            let y = m.bin(b, Bin::Add, u, f2);
+            let (sel, mul) = match kind {
+                // 0: sat(x) * ui(v) -> ok
+                0 => {
+                    let a = m.call(b, un_fn, vec![c7, x]);
+                    let d = m.cast(b, Cast::UiToFp, v, ft);
+                    let mul = m.bin(b, Bin::Mul, a, d);
+                    let za = m.cmp(b, pred::OEQ, a, pz);
+                    let zb = m.cmp(b, pred::OEQ, d, pz);
+                    let z = m.bin(b, Bin::Or, za, zb);
+                    (m.select(b, z, pz, mul), mul)
+                }
+                // 1: +2.0 * fabs(x) -> ok
+                1 => {
+                    let a = m.f32(0x4000_0000);
+                    let d = m.call(b, un_fn, vec![c6, x]);
+                    let mul = m.bin(b, Bin::Mul, a, d);
+                    let z = m.cmp(b, pred::OEQ, d, pz);
+                    (m.select(b, z, pz, mul), mul)
+                }
+                // 2: sat(x) * unknown y -> MUST NOT fold (y could be Inf/NaN)
+                2 => {
+                    let a = m.call(b, un_fn, vec![c7, x]);
+                    let mul = m.bin(b, Bin::Mul, a, y);
+                    let za = m.cmp(b, pred::OEQ, a, pz);
+                    let zb = m.cmp(b, pred::OEQ, y, pz);
+                    let z = m.bin(b, Bin::Or, za, zb);
+                    (m.select(b, z, pz, mul), mul)
+                }
+                // 3: -2.0 * fabs(x) -> MUST NOT fold locally (-2.0 * +0.0 = -0.0)
+                3 => {
+                    let a = m.f32(0xc000_0000);
+                    let d = m.call(b, un_fn, vec![c6, x]);
+                    let mul = m.bin(b, Bin::Mul, a, d);
+                    let z = m.cmp(b, pred::OEQ, d, pz);
+                    (m.select(b, z, pz, mul), mul)
+                }
+                // 4: +Inf * fabs(x) -> MUST NOT fold (+Inf * +0.0 = NaN vs +0.0)
+                _ => {
+                    let a = m.f32(0x7f80_0000);
+                    let d = m.call(b, un_fn, vec![c6, x]);
+                    let mul = m.bin(b, Bin::Mul, a, d);
+                    let z = m.cmp(b, pred::OEQ, d, pz);
+                    (m.select(b, z, pz, mul), mul)
+                }
+            };
+            let V::Inst(si) = sel else { unreachable!() };
+            let got = m.simplify(si, &mut false, false, false, false, false);
+            crate::emit::lower::TEST_HOST_WAVE32.set(old);
+            (got, mul)
+        };
+        for ok_kind in [0, 1] {
+            let (g32, mul) = run_local(ok_kind, true);
+            assert_eq!(g32, Some(mul), "kind {ok_kind} wave32");
+            assert_eq!(run_local(ok_kind, false).0, None, "kind {ok_kind} wave64");
+        }
+        for bad_kind in [2, 3, 4] {
+            assert_eq!(run_local(bad_kind, true).0, None, "bad kind {bad_kind}");
+        }
+
+        // Part 2: post-merge zero-sign-blind pass (-2.0 * x)
+        let run_blind = |consumer: u8, wave32: bool| {
+            let old = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            let mut m = Module::default();
+            let b = m.new_block();
+            let (ft, it) = (m.float(), m.int(32));
+            let un_ty = m.func_ty(ft, vec![it, ft]);
+            let un_fn = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+            let fma_ty = m.func_ty(ft, vec![it, ft, ft, ft]);
+            let fma_fn = m.function("dx.op.tertiary.f32", fma_ty, Some(Attr::ReadNone), false);
+            let (u, pz, neg2, one, nz) = (
+                m.undef(ft), m.f32(0), m.f32(0xc000_0000), m.f32(0x3f80_0000), m.f32(0x8000_0000),
+            );
+            let x = m.bin(b, Bin::Add, u, one);
+            let mul = m.bin(b, Bin::Mul, neg2, x);
+            let z = m.cmp(b, pred::OEQ, x, pz);
+            let sel = m.select(b, z, pz, mul);
+            let (c7, c46) = (m.i32(7), m.i32(46));
+            match consumer {
+                0 => { let _ = m.cmp(b, pred::OGT, sel, pz); }
+                1 => { let _ = m.cast(b, Cast::FpToSi, sel, it); }
+                2 => { let _ = m.call(b, un_fn, vec![c7, sel]); }
+                3 => { let _ = m.bin(b, Bin::Add, sel, one); }
+                4 => { let _ = m.call(b, fma_fn, vec![c46, sel, x, one]); }
+                5 => { let _ = m.cast(b, Cast::Bitcast, sel, it); }
+                6 => { let _ = m.bin(b, Bin::Add, sel, nz); }
+                _ => { let _ = m.call(b, fma_fn, vec![c46, x, x, sel]); }
+            }
+            m.terminate(b, Term::Ret);
+            let changed = if wave32 { m.fold_zero_sign_blind_legacy_mul() } else { false };
+            crate::emit::lower::TEST_HOST_WAVE32.set(old);
+            changed
+        };
+        for ok_c in 0..=4 {
+            assert!(run_blind(ok_c, true), "blind consumer {ok_c}");
+        }
+        for bad_c in 5..=7 {
+            assert!(!run_blind(bad_c, true), "non-blind consumer {bad_c}");
         }
     }
 }
