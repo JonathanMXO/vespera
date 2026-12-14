@@ -248,8 +248,21 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
+fn encoded_size(s: &HostShader) -> usize {
+    // VSH1: stage, eleven vector lengths, half_accesses and LDS counters.
+    let words = 13 + s.lds_meetings.len() + 4 * (s.user_data.len() + s.samplers.len() + s.constant_reads.len())
+        + 10 * s.static_samplers.len() + 5 * s.root_indexed_views.len()
+        + 2 * (s.half_views.len() + s.slot_views.len());
+    MAGIC.len() + 4 * words + s.dxil.len() + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len()
+}
+
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let mut out = Vec::with_capacity(encoded_size(s));
+    out.extend(MAGIC);
+    encode_body(s, out)
+}
+
+fn encode_body(s: &HostShader, mut out: Vec<u8>) -> Vec<u8> {
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -323,6 +336,64 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, entry);
     }
     out
+}
+
+#[test]
+fn test40_cache_size_includes_every_count_and_byte_vector() {
+    // A small valid VSH1 entry, with three non-word-sized root lists.
+    let mut bytes = MAGIC.to_vec();
+    for n in [0u32, 3] { bytes.extend(n.to_le_bytes()); }
+    bytes.extend([4, 5, 6]);
+    for words in [4, 4, 10] {
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(vec![0; words * 4]);
+    }
+    for _ in 0..3 {
+        bytes.extend(1u32.to_le_bytes());
+        bytes.push(7);
+    }
+    for words in [5, 2, 0, 4, 2] {
+        if words == 0 { bytes.extend([0; 12]); continue; }
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(vec![0; words * 4]);
+    }
+    let shader = decode(&bytes).unwrap();
+    assert_eq!(encoded_size(&shader), bytes.len());
+    assert_eq!(encode(&shader), bytes);
+}
+
+#[test]
+#[ignore = "read-only local VSH1 cache corpus"]
+fn test40_bench_cache_encode() {
+    use std::hint::black_box;
+    let dir = std::env::var_os("VSH1_BENCH_DIR").expect("shader cache folder");
+    let mut entries = Vec::new();
+    let mut bytes = 0usize;
+    for folder in std::fs::read_dir(dir).unwrap().flatten().filter(|p| p.path().is_dir()) {
+        for file in std::fs::read_dir(folder.path()).unwrap().flatten() {
+            let raw = std::fs::read(file.path()).unwrap();
+            let Some(s) = decode(&raw) else { continue };
+            assert_eq!(encoded_size(&s), raw.len());
+            assert_eq!(encode(&s), raw);
+            bytes += raw.len();
+            entries.push(s);
+            if entries.len() == 2048 { break; }
+        }
+        if entries.len() == 2048 { break; }
+    }
+    assert!(!entries.is_empty());
+    let mut runs = [Vec::new(), Vec::new()];
+    for i in 0..11 {
+        for mode in [i % 2, 1 - i % 2] {
+            let begin = std::time::Instant::now();
+            for shader in &entries {
+                black_box(if mode == 0 { encode_body(shader, MAGIC.to_vec()) } else { encode(shader) });
+            }
+            runs[mode].push(begin.elapsed().as_micros());
+        }
+    }
+    for v in &mut runs { v.sort_unstable(); }
+    println!("entries={} bytes={bytes} us {} -> {}", entries.len(), runs[0][5], runs[1][5]);
 }
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
