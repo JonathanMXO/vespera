@@ -1,6 +1,7 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! View heaps default to mode 2, samplers to the 64 original locks.
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. Modes 1 and 2
+//! hash into up to 1024 and 16384 cache lines (64 KiB and 1 MiB) respectively.
+//! Full mode-2 tables use additional hash bits within the same line.
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
@@ -30,6 +31,17 @@ impl Stripes {
         1usize << self.bits
     }
     #[inline]
+    pub(super) fn location(&self, index: u32) -> (usize, usize) {
+        // Keep legacy/small tables identical. With 14 bits the upper bits
+        // locate the same block as before, the next three select its lock.
+        if self.bits == 14 {
+            let key = (index.wrapping_mul(0x9e37_79b1) >> 15) as usize;
+            (key >> 3, key & (super::LOCKS_PER_STRIPE - 1))
+        } else {
+            (self.at(index), 0)
+        }
+    }
+    #[inline]
     pub(super) fn at(&self, index: u32) -> usize {
         if self.hash {
             (index.wrapping_mul(0x9e37_79b1) >> (32 - self.bits)) as usize
@@ -50,6 +62,12 @@ mod tests {
                 assert!((64..=16384).contains(&map.len()));
                 for i in 0..10000 {
                     assert!(map.at(i) < map.len());
+                    let (block, lane) = map.location(i);
+                    assert_eq!(block, map.at(i));
+                    assert!(lane < super::super::LOCKS_PER_STRIPE);
+                    if map.len() < 16384 {
+                        assert_eq!(lane, 0);
+                    }
                 }
                 if mode == 0 {
                     assert_eq!(map.at(128), 0);
@@ -67,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn default_and_unknown_modes_keep_the_original_mapping() {
+    fn zero_and_unknown_modes_keep_the_original_mapping() {
         for mode in [0, 3, 255] {
             let m = Stripes::new(1_000_000, mode);
             assert_eq!(m.len(), 64);

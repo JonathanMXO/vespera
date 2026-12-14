@@ -19,8 +19,17 @@ use crate::host::host;
 mod stripes;
 use stripes::Stripes;
 
+// Split the existing padding, never grow a stripe for a larger platform mutex.
+const LOCKS_PER_STRIPE: usize = if std::mem::size_of::<Mutex<()>>() <= 8 { 8 } else { 1 };
+
 #[repr(align(64))]
-struct MadeStripe(Mutex<()>);
+struct MadeStripe([Mutex<()>; LOCKS_PER_STRIPE]);
+
+impl MadeStripe {
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(())))
+    }
+}
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
@@ -201,7 +210,7 @@ pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool) -> (u64, u64)
             if !away(&kept) {
                 continue;
             }
-            let _made_guard = h.made_locks[h.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _made_guard = h.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
             let made = h.made[index as usize].load(Relaxed);
             let alive = made != 0 && made != REMADE_AWAY && view_at(made as u32, (made >> 32) as u32).is_some();
             let still = h.kept[index as usize]
@@ -282,23 +291,41 @@ fn test41_view_heap_defaults_to_hashed_stripes_while_sampler_stays_compact() {
 }
 
 #[test]
+fn descriptor_lanes_isolate_unrelated_slots_without_growing_a_stripe() {
+    assert_eq!(std::mem::size_of::<MadeStripe>(), std::mem::size_of::<Mutex<()>>().next_multiple_of(64));
+    let stripes = Stripes::new(1_000_000, 2);
+    let block = MadeStripe::new();
+    let (base, lane) = stripes.location(0);
+    let _held = block.0[lane].lock().unwrap();
+    assert!(block.0[stripes.location(0).1].try_lock().is_err());
+    if LOCKS_PER_STRIPE > 1 {
+        let other = (1..1_000_000).map(|i| stripes.location(i))
+            .find(|&(b, l)| b == base && l != lane).unwrap();
+        assert!(block.0[other.1].try_lock().is_ok());
+    }
+}
+
+#[test]
 #[ignore = "synthetic A/B contention benchmark for mip slot refresh stripes"]
 fn test41_bench_mip_refresh_stripe_contention() {
     // Model Test #40 mip slot refresh: 335 distinct descriptors refreshed while one
     // unrelated descriptor's stripe is held across a slow host allocation.
-    for (label, mode) in [("mode0_64", 0u8), ("mode2_16384", 2u8)] {
+    for (label, mode, split) in [
+        ("mode0_64", 0u8, false), ("mode2_16384", 2, false), ("mode2_lanes", 2, true),
+    ] {
         let stripes = Stripes::new(1_000_000, mode);
+        let locate = |i| if split { stripes.location(i) } else { (stripes.at(i), 0) };
         let mut seed = 0x9e37_79b9u32;
         let mut hits = 0usize;
         let mut total_slot_hits = 0usize;
         let trials = 2_000usize;
         for _ in 0..trials {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let held = stripes.at(seed % 1_000_000);
+            let held = locate(seed % 1_000_000);
             let mut hit_trial = false;
             for _ in 0..335 {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                if stripes.at(seed % 1_000_000) == held {
+                if locate(seed % 1_000_000) == held {
                     hit_trial = true;
                     total_slot_hits += 1;
                 }
@@ -308,11 +335,11 @@ fn test41_bench_mip_refresh_stripe_contention() {
             }
         }
         // Also measure power-of-two stride (every 64th slot) collision rate.
-        let stride_held = stripes.at(0);
-        let stride_hits = (1..=335u32).filter(|&i| stripes.at(i * 64) == stride_held).count();
+        let stride_held = locate(0);
+        let stride_hits = (1..=335u32).filter(|&i| locate(i * 64) == stride_held).count();
         println!(
             "{label}: stripes={} burst_collisions={hits}/{trials} ({:.2}%) slot_hits={total_slot_hits} stride64_hits={stride_hits}/335",
-            stripes.len(),
+            stripes.len() * if split { LOCKS_PER_STRIPE } else { 1 },
             100.0 * hits as f64 / trials as f64
         );
     }
@@ -543,6 +570,12 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 const SAMPLERS: u32 = 2048;
 
 impl HostHeap {
+    #[inline]
+    fn made_lock(&self, index: u32) -> &Mutex<()> {
+        let (block, lane) = self.stripes.location(index);
+        &self.made_locks[block].0[lane]
+    }
+
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
@@ -711,7 +744,7 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe::new()).collect(),
             stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1371,8 +1404,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
+        let _stripe = self.made_lock(index)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
@@ -1404,7 +1436,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[self.stripes.at(index)].0;
+        let lock = self.made_lock(index);
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1862,7 +1894,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[self.stripes.at(index)].0;
+        let stripe = self.made_lock(index);
         let _made_guard = if by == By::Drain && crate::cardzones::times() {
             drain_guard(stripe)
         } else {
@@ -2178,8 +2210,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
+        let _stripe = self.made_lock(index)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
@@ -2219,8 +2250,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[self.stripes.at(index)]
-                .0
+            let _stripe = self.made_lock(index)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.made
@@ -2270,8 +2300,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[self.stripes.at(index)]
-                .0
+            let _stripe = self.made_lock(index)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.made
