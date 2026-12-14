@@ -2725,6 +2725,38 @@ fn within_copies(planned: usize, n: usize, most: usize) -> bool {
     planned == 0 || planned.saturating_add(n) <= most
 }
 
+// A sweep can occur between two submissions of the same frame. Copies
+// already sent still consume its budget even if no backlog was left.
+// Only advisory: never wait on the drain, never change its FIFO limit.
+fn remaining_threshold(limit: u64, frame: u64, used: Option<(u64, u64)>) -> u64 {
+    match used {
+        Some((last, taken)) if last == frame => limit.saturating_sub(taken),
+        _ => limit,
+    }
+}
+
+#[test]
+fn test40_compaction_accounts_for_earlier_submissions_but_not_previous_frames() {
+    let limit = move_pressure_threshold(144);
+    assert_eq!(limit, 369);
+    for used in [0, 1, 240, 368, 369, 512, 2048, u64::MAX] {
+        assert_eq!(remaining_threshold(limit, 8, Some((7, used))), limit);
+        let bound = remaining_threshold(limit, 8, Some((8, used)));
+        for queued in 0..=512u64 {
+            assert_eq!(queued >= bound, used.saturating_add(queued).saturating_add(144) > COPIES_A_FRAME);
+        }
+    }
+    assert_eq!(remaining_threshold(limit, 8, None), limit);
+    // 320 sent, 64 queued, then another 64 requested after the sweep.
+    // Compacting 144 would defer that request. With 64 it fits.
+    let used = 320;
+    let queued = 64;
+    assert!(queued < limit && queued >= remaining_threshold(limit, 8, Some((8, used))));
+    let plan = |n| drain_plan(&[queued, n, 64], |c| *c, queued + n + 64, used, COPIES_A_FRAME);
+    assert_eq!(plan(144), (1, 64, 208));
+    assert_eq!(plan(64), (3, 192, 0));
+}
+
 fn move_pressure_threshold(optional: usize) -> u64 {
     COPIES_A_FRAME.saturating_sub(optional as u64).saturating_add(1).min(COPIES_A_FRAME)
 }
@@ -3013,7 +3045,12 @@ fn evacuate(frame: u64) {
             // A full urgent pass can push foreground copies into the next
             // frame. Reserve space for them before the burst is complete.
             let limit = move_pressure_threshold(pace.copies_most);
-            let burst = last >= limit || OPS.try_lock().is_ok_and(|q| q.reaches(limit, op_copies));
+            let burst = last >= limit || OPS.try_lock().is_ok_and(|q| {
+                // Same lock order as take(). A drain cannot change either
+                // count while this snapshot is being inspected.
+                let used = FRAME_COPIES.try_lock().ok().map(|taken| *taken);
+                q.reaches(remaining_threshold(limit, frame, used), op_copies)
+            });
             if burst { pace = foreground_first(pace, COPIES_A_FRAME); }
         }
         if !over {
