@@ -2133,7 +2133,12 @@ fn exterior_word_offsets(hash: u64) -> bool {
     matches!(hash,
         0xadc5_c689_b055_2cc2 | 0x89a6_2261_7919_c92a | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268 |
-        0x26cf_79a8_14c4_a7c8 | 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351
+        0x26cf_79a8_14c4_a7c8 | 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
+        0x5a51_983c_7d66_607b | 0x3b8e_20bf_bc47_af72 | 0x674e_860f_9713_b8ce |
+        0xdbbc_6ccc_5696_3935 | 0xff2a_fa5e_9a46_0ff0 | 0x45f0_8139_6c2c_59ba |
+        0xbc6c_a78d_5425_c179 | 0x2dc3_64df_5d32_78b8 | 0x4ee6_e34d_8e00_8c63 |
+        0xa0f0_a3c9_7bd2_074d | 0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb |
+        0x6d7f_e774_5ab9_c6d8
     )
 }
 
@@ -2157,6 +2162,56 @@ fn table_words_require_headroom_for_the_last_shifted_dword() {
     }
     assert!(!bounded_table_words(0, u32::MAX));
     assert!(!exterior_word_offsets(0x191e_caed_66ee_a3b1));
+}
+
+#[test]
+fn aligned_dynamic_sbuffer_coalescing_preserves_wrap_and_bounds() {
+    let reach = super::shader::CONSTANTS_REACH as u32;
+    let clamp = 0x7fff_ffc0u32;
+    // Compare scalar clamped shifted reads vs a single coalesced vector read at
+    // every critical 32-bit wrap and clamp boundary for 16-byte (w=4) and 8-byte (w=2) bases.
+    for (align_mask, width) in [(15u32, 4u32), (7u32, 2u32)] {
+        let mut bases = vec![0u32, 16, 32, 64, 0x7fff_0000];
+        for b in (0x7fff_ff00u32..=0x8001_0100).step_by(4) {
+            if b & align_mask == 0 { bases.push(b); }
+        }
+        for b in (0xffff_ff00u32..=0xffff_fffcu32).step_by(4) {
+            if b & align_mask == 0 { bases.push(b); }
+        }
+        for base in bases {
+            for shift in [0u32, 4, 8, 12, 16, 0x1000, reach - 16, reach] {
+                for buf_len in [0u32, 4, 16, 64, reach, clamp] {
+                    let read_dword = |addr: u32| -> Option<u32> {
+                        (addr <= buf_len.saturating_sub(4)).then_some(addr)
+                    };
+                    let vec_base = base.wrapping_add(shift).max(base).min(clamp);
+                    for lane in 0..width {
+                        let s_off = base.wrapping_add(4 * lane);
+                        let s_addr = s_off.wrapping_add(shift).max(s_off).min(clamp);
+                        let v_addr = vec_base.saturating_add(4 * lane);
+                        assert_eq!(
+                            read_dword(s_addr),
+                            read_dword(v_addr),
+                            "align={align_mask:#x} w={width} base={base:#x} shift={shift:#x} len={buf_len:#x} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut m = super::bitcode::Module::default();
+    let b = m.new_block();
+    let i32t = m.int(32);
+    let x = m.undef(i32t);
+    let (k9, k32, k16, k64, k4) = (m.i32(9), m.i32(32), m.i32(16), m.i32(64), m.i32(4));
+    let sh = m.bin(b, Bin::Shl, x, k9);
+    let light_rec = m.bin(b, Bin::Or, sh, k32);
+    let mul64 = m.bin(b, Bin::Mul, x, k64);
+    let off16 = m.bin(b, Bin::Add, mul64, k16);
+    let unaligned = m.bin(b, Bin::Add, x, k4);
+    assert!(m.low_zero_bits(light_rec, 4) >= 5);
+    assert!(m.low_zero_bits(off16, 4) >= 4);
+    assert_eq!(m.low_zero_bits(unaligned, 4), 0);
 }
 
 #[test]
@@ -8794,14 +8849,18 @@ impl<'a> Lower<'a> {
                 };
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
+                let r = if direct {
+                    self.s.raw_load_bounded(b, h, a, mask, al)
+                } else {
+                    self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    )
+                };
                 let x = self.s.m.extract(b, r, 0);
                 let x = self.as_int(x);
                 raw.push((x, zero));
@@ -8843,23 +8902,40 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let hash = super::by_hash::current_hash();
-            // Coalesce multi-dword constant-offset SRV loads into 64/128-bit
-            // rawBufferLoad calls on profiled wave32 shaders. Constant offsets
-            // <= 0x7fff_ffb4 cannot wrap across dwords, and D3D12 rawBufferLoad
-            // performs per-dword bounds checking identically to scalar loads.
-            let vec_chunks = count > 1
+            // Coalesce multi-dword SRV loads into 64/128-bit rawBufferLoad calls
+            // on profiled wave32 shaders:
+            // - Constant offsets <= 0x7fff_ffb4 (and bounded table words) cannot
+            //   wrap across dwords.
+            // - Dynamic offsets with proven 16-byte alignment (`addr & 15 == 0`)
+            //   cannot wrap within any 4-dword chunk (`base + 12 <= 0xffff_fffc`),
+            //   and any `shift <= CONSTANTS_REACH` wrap occurs only when
+            //   `base >= 0x8000_fff0 > 0x7fff_ffc0`, where every dword clamps
+            //   identically past every host buffer. Likewise 8-byte alignment for
+            //   2-dword chunks.
+            let profiled = count > 1
                 && self.max_shift
-                && (light_select(hash) || scene_pass(hash) || city_probe(hash))
+                && (light_select(hash) || scene_pass(hash) || city_probe(hash));
+            let const_vec = profiled
                 && (shift.is_none() || !exterior_word_offsets(hash) || direct)
                 && self.s.m.int_value(addr).is_some_and(|base| {
                     (base as u32)
                         .checked_add(4 * (count - 1))
                         .is_some_and(|end| end <= 0x7fff_ffb4)
                 });
+            let dyn_max_w = if !const_vec && profiled && exterior_word_offsets(hash) && self.s.m.int_value(addr).is_none() {
+                match self.s.m.low_zero_bits(addr, 4) {
+                    4.. => 4u32,
+                    3 => 2u32,
+                    _ => 1u32,
+                }
+            } else {
+                1u32
+            };
+            let max_w = if const_vec { 4u32 } else { dyn_max_w };
             let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
             let mut k = 0u32;
             while k < count {
-                let w = if vec_chunks { (count - k).min(4) } else { 1 };
+                let w = (count - k).min(max_w);
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
@@ -8868,14 +8944,18 @@ impl<'a> Lower<'a> {
                     None => a,
                 };
                 let mask = self.s.m.i8((1u8 << w) - 1);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
+                let r = if direct {
+                    self.s.raw_load_bounded(c, h, a, mask, al)
+                } else {
+                    self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    )
+                };
                 for lane in 0..w {
                     let x = self.s.m.extract(c, r, lane);
                     let x = self.as_int(x);
@@ -10112,11 +10192,21 @@ impl<'a> Lower<'a> {
     /// floats to read as integers.
     fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
+        let off_bytes = row.checked_shl(4);
         let k = self.s.m.i32(row << 4);
         let byte = self.s.m.bin(c, Bin::Add, at, k);
-        let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
         let align = self.s.m.i32(4);
+        // `at` is either 0 or an in-heap offset <= CONSTANTS_REACH (0x7fff_0000).
+        // Whenever `off_bytes + CONSTANTS_REACH <= 0x7fff_ffc0`, the sum cannot
+        // exceed the access clamp, so the UMin in `Shader::op` is redundant.
+        if self.max_shift
+            && exterior_word_offsets(super::by_hash::current_hash())
+            && off_bytes.is_some_and(|b| u64::from(b) + super::shader::CONSTANTS_REACH <= 0x7fff_ffc0)
+        {
+            return self.s.raw_load_bounded(c, h, byte, mask, align);
+        }
+        let iu = self.s.m.undef(self.s.t.i32);
         self.s.op(
             c,
             "rawBufferLoad.f32",

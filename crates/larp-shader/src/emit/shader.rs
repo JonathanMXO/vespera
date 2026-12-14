@@ -525,6 +525,36 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// Emits `dx.op.rawBufferLoad.f32` (opcode 139) without the redundant
+    /// `UMin(offset, 0x7fff_ffc0)` clamp. Caller MUST prove `byte_offset <= 0x7fff_ffc0`
+    /// for every possible runtime input (including `CONSTANTS_REACH` table shifts).
+    pub fn raw_load_bounded(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: V,
+        align: V,
+    ) -> V {
+        #[cfg(test)]
+        record(|| "rawBufferLoad.f32".to_owned());
+        let u = self.m.undef(self.t.i32);
+        let args = [handle, byte_offset, u, mask, align];
+        let ret = self.t.res_ret;
+        let f = if let Some(f) = self.m.existing_dx_op("rawBufferLoad.f32", ret, self.t.i32, &args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m.function("dx.op.rawBufferLoad.f32", fty, Some(Attr::ReadOnly), false)
+        };
+        let op = self.m.i32(139);
+        self.m.call(block, f, vec![op, handle, byte_offset, u, mask, align])
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
         let bind = [

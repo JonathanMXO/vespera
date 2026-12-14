@@ -1073,6 +1073,36 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// Conservative count of trailing low bits provably equal to 0 in `v` (0..=32).
+    /// Exact across 32-bit wrap: `low_zero_bits(a + b) >= min(lz(a), lz(b))`.
+    pub(crate) fn low_zero_bits(&self, v: V, depth: u8) -> u32 {
+        if let Some((32, n)) = self.int_k(v) {
+            return (n as u32).trailing_zeros();
+        }
+        if depth == 0 {
+            return 0;
+        }
+        let V::Inst(i) = v else { return 0 };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, x, k) => {
+                if let Some((32, n)) = self.int_k(k) && n < 32 {
+                    return (self.low_zero_bits(x, depth - 1) + n as u32).min(32);
+                }
+                0
+            }
+            Op::Bin(Bin::And, a, b) => {
+                self.low_zero_bits(a, depth - 1).max(self.low_zero_bits(b, depth - 1))
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                (self.low_zero_bits(a, depth - 1) + self.low_zero_bits(b, depth - 1)).min(32)
+            }
+            Op::Bin(Bin::Or | Bin::Add | Bin::Sub, a, b) | Op::Select(_, a, b) => {
+                self.low_zero_bits(a, depth - 1).min(self.low_zero_bits(b, depth - 1))
+            }
+            _ => 0,
+        }
+    }
+
     // Possible one bits, hence also a conservative unsigned upper bound.
     // Look back at most two instructions. Unknowns retain all bits.
     fn possible_bits(&self, v: V, depth: u8, packed: bool) -> u32 {
