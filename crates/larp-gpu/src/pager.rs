@@ -1096,8 +1096,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let reject = |reason| {
             t.starve();
             progress(map as usize, total, slots, (virtuals, physicals), Some(used.wrapping_add(total) - budget));
-            add(reason, 1);
-            add(REFUSED_BUDGET_BYTES, total);
+            count_rejection(reason, total, &REFUSALS_BY_SIZE, &FRAME);
             false
         };
         let room = budget.saturating_sub(used);
@@ -1365,6 +1364,36 @@ fn block_bucket(blocks: u64) -> usize {
     }
 }
 
+// Over-limit maps are retried under the title lock. For the common
+// 1..=16 page estimates the bin carries both the reason and the exact
+// byte count. A single swap assigns both to the same reporting window.
+const BIN_PAGES: usize = 16;
+const BIN_COUNT: usize = (OVER_RUN - OVER_BLOCK + 1) * BIN_PAGES;
+static REFUSALS_BY_SIZE: [AtomicU64; BIN_COUNT] = [const { AtomicU64::new(0) }; BIN_COUNT];
+
+#[inline]
+fn count_rejection(reason: usize, bytes: u64, bins: &[AtomicU64; BIN_COUNT], counts: &[AtomicU64; COUNTS]) {
+    debug_assert!((OVER_BLOCK..=OVER_RUN).contains(&reason));
+    let page = bytes / PAGE as u64;
+    if bytes.is_multiple_of(PAGE as u64) && (1..=BIN_PAGES as u64).contains(&page) {
+        let bin = (reason - OVER_BLOCK) * BIN_PAGES + page as usize - 1;
+        bins[bin].fetch_add(1, Relaxed);
+    } else {
+        counts[reason].fetch_add(1, Relaxed);
+        counts[REFUSED_BUDGET_BYTES].fetch_add(bytes, Relaxed);
+    }
+}
+
+fn collect_rejections(bins: &[AtomicU64; BIN_COUNT], counts: &mut [u64; COUNTS]) {
+    for (i, bin) in bins.iter().enumerate() {
+        if bin.load(Relaxed) == 0 { continue; }
+        let n = bin.swap(0, Relaxed);
+        let bytes = (i % BIN_PAGES + 1) * PAGE;
+        counts[OVER_BLOCK + i / BIN_PAGES] += n;
+        counts[REFUSED_BUDGET_BYTES] = counts[REFUSED_BUDGET_BYTES].wrapping_add(n.wrapping_mul(bytes as u64));
+    }
+}
+
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
@@ -1502,6 +1531,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    collect_rejections(&REFUSALS_BY_SIZE, &mut n);
     if crate::cardzones::times() {
         let [first, repeat, direct, recovered, retry_peak, admit_peak] =
             PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
@@ -1663,6 +1693,28 @@ mod tests {
         assert_eq!(retry_stamp(a, 17, 1901, false).1, None);
         let b = retry_stamp(0, 8, u32::MAX, false).0;
         assert_eq!(retry_stamp(b, 8, 2, true), (0, Some(3)));
+    }
+
+    #[test]
+    fn retry_bins_preserve_reasons_and_estimated_bytes_across_windows() {
+        let bins = [const { AtomicU64::new(0) }; BIN_COUNT];
+        let counts = [const { AtomicU64::new(0) }; COUNTS];
+        for _ in 0..2 {
+            let mut expected = [0u64; COUNTS];
+            for reason in OVER_BLOCK..=OVER_RUN {
+                for size in (0..=18).map(|n| n * PAGE as u64).chain([1, 65535, 65537, u64::MAX]) {
+                    count_rejection(reason, size, &bins, &counts);
+                    expected[reason] += 1;
+                    expected[REFUSED_BUDGET_BYTES] = expected[REFUSED_BUDGET_BYTES].wrapping_add(size);
+                }
+            }
+            let mut window = counts.each_ref().map(|a| a.swap(0, Relaxed));
+            collect_rejections(&bins, &mut window);
+            assert_eq!(window, expected);
+            let mut empty = [0; COUNTS];
+            collect_rejections(&bins, &mut empty);
+            assert_eq!(empty, [0; COUNTS]);
+        }
     }
 
     #[test]
