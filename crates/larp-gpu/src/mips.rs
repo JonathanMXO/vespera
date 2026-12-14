@@ -3965,15 +3965,18 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
+/// The drain sent the uploads queued ahead of `loaded_handles`' exchanges
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64, loaded: bool) {
-    // Streamed level exchanges never own Loading. Avoid contending with
-    // placement and detiling on MIPS for a provable no-op.
-    if loaded {
-        with_mips(|m| mark_sent(m, handle));
+/// and its upload memory goes. Streamed level exchanges never own `Loading`,
+/// so callers pass only loaded handles to avoid contending on `MIPS` for a no-op.
+pub(crate) fn sent_batch(loaded_handles: &[u64]) {
+    if !loaded_handles.is_empty() {
+        with_mips(|m| {
+            for &handle in loaded_handles {
+                mark_sent(m, handle);
+            }
+        });
     }
 }
 
@@ -4017,6 +4020,9 @@ mod sent_tests {
         mark_sent(&mut m, loaded);
         assert!(record(&mut m, loaded).unwrap().loaded.as_ref().unwrap().sent);
         assert!(record(&mut m, plain).unwrap().loaded.is_none());
+
+        // Also verify sent_batch on empty slice is a clean no-op.
+        sent_batch(&[]);
     }
 
     #[test]

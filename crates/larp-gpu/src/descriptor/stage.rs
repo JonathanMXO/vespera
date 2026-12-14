@@ -589,45 +589,71 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    changed_ranges(&[(start, end)]);
+}
+
+/// Batched version of [`changed`]: records and invalidates every non-empty
+/// `[start, end)` range while taking each global stage lock (`CHANGES`,
+/// `RANGED`, `RANGED_ENTRIES`, `RANGED_PLACED`, and `OPEN_SETS` if any range
+/// overlaps framed memory) at most once for the whole batch.
+pub(crate) fn changed_ranges(ranges: &[(u64, u64)]) {
+    if !ranges.iter().any(|&(s, e)| e > s) {
+        return;
+    }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock: the log's counts are in order. (After the change
-        // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            // Under the lock: the log's counts are in order. (After the change
+            // itself: a making that began after this count saw the change.)
+            let seq = SEQ.fetch_add(1, SeqCst) + 1;
+            if log.len() == LOG {
+                log.pop_front();
+            }
+            log.push_back((seq, start, end));
         }
-        log.push_back((seq, start, end));
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
             }
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = entry_made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
             }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -637,21 +663,38 @@ pub(crate) fn changed(start: u64, end: u64) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| {
-            if !kept.met.swap(true, AcqRel) {
-                moved_now();
-                count(N::MetPlaced);
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
             }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| {
+                if !kept.met.swap(true, AcqRel) {
+                    moved_now();
+                    count(N::MetPlaced);
+                }
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
     // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
-        count(N::PastFrames);
+    let framed_from = FRAMED_FROM.load(SeqCst);
+    let framed_to = FRAMED_TO.load(SeqCst);
+    let mut framed_hits: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        if framed_from >= end || framed_to <= start {
+            count(N::PastFrames);
+        } else {
+            framed_hits.push((start, end));
+        }
+    }
+    if framed_hits.is_empty() {
         return;
     }
     let Some(heap) = heap() else { return };
@@ -659,11 +702,13 @@ pub(crate) fn changed(start: u64, end: u64) {
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
-                moved_now();
-                count(N::Cleared);
+        for &(start, end) in &framed_hits {
+            count_n(N::LookedFramed, inner.framed.len() as u64);
+            for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
+                if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+                    moved_now();
+                    count(N::Cleared);
+                }
             }
         }
     }
@@ -2609,4 +2654,104 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod changed_batch_tests {
+    use super::{changed, changed_ranges, changes_in, met_since, seq};
+
+    #[test]
+    fn changed_ranges_records_exact_sequence_and_skips_empty() {
+        let before = seq();
+        let h1 = crate::mips::HANDLE | 0x0100_0001;
+        let h2 = crate::mips::HANDLE | 0x0100_0002;
+        let h3 = crate::mips::HANDLE | 0x0100_0003;
+        changed_ranges(&[(h1, h1), (h1, h1 + 1), (h2, h2 + 1), (h3, h3)]);
+        let mid = seq();
+        assert_eq!(mid, before + 2);
+        assert!(met_since(before, (h1, h1 + 1)));
+        assert!(met_since(before, (h2, h2 + 1)));
+        assert!(!met_since(before, (h3, h3 + 1)));
+        assert_eq!(changes_in(before, mid), Some(vec![(h2, h2 + 1), (h1, h1 + 1)]));
+
+        changed(h3, h3 + 1);
+        let after = seq();
+        assert_eq!(after, mid + 1);
+        assert!(met_since(mid, (h3, h3 + 1)));
+    }
+
+    #[test]
+    #[ignore = "CPU A/B benchmark: per-handle changed() vs batched changed_ranges()"]
+    fn bench_changed_ranges_ab() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        let batch_n = 512usize;
+        let ranges: Vec<(u64, u64)> = (0..batch_n as u64)
+            .map(|i| {
+                let h = crate::mips::HANDLE | (0x0200_0000 + i);
+                (h, h + 1)
+            })
+            .collect();
+        // Run both uncontended and with 2 reader threads calling met_since()
+        for contended in [false, true] {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let mut workers = Vec::new();
+            if contended {
+                for t in 0..2u64 {
+                    let s = stop.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let mut acc = 0usize;
+                        let h = crate::mips::HANDLE | (0x0300_0000 + t);
+                        while !s.load(Ordering::Relaxed) {
+                            let st = seq();
+                            if met_since(st.saturating_sub(4), (h, h + 1)) {
+                                acc += 1;
+                            }
+                        }
+                        std::hint::black_box(acc);
+                    }));
+                }
+            }
+            let iters = 200usize;
+            let mut old_us = Vec::new();
+            let mut new_us = Vec::new();
+            for r in 0..11 {
+                let run_old = || {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        for &(s, e) in &ranges {
+                            changed(s, e);
+                        }
+                    }
+                    t0.elapsed().as_micros() as u64
+                };
+                let run_new = || {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        changed_ranges(&ranges);
+                    }
+                    t0.elapsed().as_micros() as u64
+                };
+                if r % 2 == 0 {
+                    old_us.push(run_old());
+                    new_us.push(run_new());
+                } else {
+                    new_us.push(run_new());
+                    old_us.push(run_old());
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in workers {
+                let _ = w.join();
+            }
+            old_us.sort_unstable();
+            new_us.sort_unstable();
+            println!(
+                "stage_changed_ab contended={contended} batch={batch_n} x{iters}: per_handle={} us -> batched={} us ({:+.1}%)",
+                old_us[5],
+                new_us[5],
+                (new_us[5] as f64 - old_us[5] as f64) * 100.0 / old_us[5] as f64
+            );
+        }
+    }
 }

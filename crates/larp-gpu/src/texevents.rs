@@ -2889,35 +2889,63 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
+fn handle_sent_locked(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead = waiting.drain(..=at);
+    let Some(entry) = ahead.next_back() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+    }
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    if crate::cardzones::times() {
+        observe_age(0, entry.frame);
+    }
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead = waiting.drain(..=at);
-        let Some(entry) = ahead.next_back() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        if crate::cardzones::times() {
-            observe_age(0, entry.frame);
-        }
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
+    let made = with_registry(|r| handle_sent_locked(r, handle, hosted));
     if made {
         told(handle);
     }
+}
+
+/// Batched version of [`handle_sent`] for `Host::mips_send`: updates every
+/// drained `(handle, hosted, _)` under one `REGISTRY` lock and notifies
+/// staged descriptors once with deduplicated ranges after releasing it.
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>, bool)]) {
+    if shows.is_empty() {
+        return;
+    }
+    if shows.len() == 1 {
+        handle_sent(shows[0].0, &shows[0].1);
+        return;
+    }
+    let mut changed: Vec<(u64, u64)> = Vec::new();
+    with_registry(|r| {
+        for (handle, hosted, _) in shows {
+            if handle_sent_locked(r, *handle, hosted) {
+                changed.push((*handle, *handle + 1));
+            }
+        }
+    });
+    if changed.len() > 1 {
+        let mut seen = crate::host::FastSet::with_capacity_and_hasher(changed.len(), crate::host::FastHash::default());
+        changed.retain(|&(h, _)| seen.insert(h));
+    }
+    crate::descriptor::stage::changed_ranges(&changed);
 }
 
 /// The title slots whose host slot shows a texture of the entry at
@@ -2935,6 +2963,22 @@ pub(crate) fn slots_showing_into(address: u64, slots: &mut Vec<u64>) {
             slots.extend(v.iter().map(|(handle, _)| *handle));
         }
     })
+}
+
+/// Collects every title slot showing any of `addresses` under one `REGISTRY`
+/// lock, preserving address and slot order.
+pub(crate) fn slots_showing_batch(addresses: &[u64], slots: &mut Vec<u64>) {
+    slots.clear();
+    if addresses.is_empty() {
+        return;
+    }
+    with_registry(|r| {
+        for &address in addresses {
+            if let Some(v) = r.by_address.get(&address) {
+                slots.extend(v.iter().map(|(handle, _)| *handle));
+            }
+        }
+    });
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

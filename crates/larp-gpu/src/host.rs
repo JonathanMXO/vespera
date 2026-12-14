@@ -1201,6 +1201,105 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     retire_with(object, OnCompletion::Resource);
 }
 
+/// Retires a batch of resources under a single `RETIRED` lock acquisition.
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let count = objects.len() as u64;
+    let started = STARTED.load(Ordering::Acquire);
+    if started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    for object in objects {
+        retired.push((started, OnCompletion::Resource(object)));
+    }
+}
+
+/// Deduplicates COM resources by raw interface pointer so shared upload slabs
+/// are cloned, retired, and released once per submission instead of once per
+/// suballocation copy.
+#[derive(Default)]
+struct UniqueResources {
+    items: Vec<ID3D12Resource>,
+    raw: Vec<usize>,
+    set: Option<FastSet<usize>>,
+}
+
+impl UniqueResources {
+    #[inline]
+    fn contains_or_insert(&mut self, ptr: usize) -> bool {
+        if let Some(set) = self.set.as_mut() {
+            return set.insert(ptr);
+        }
+        if self.raw.contains(&ptr) {
+            return false;
+        }
+        if self.raw.len() < 16 {
+            self.raw.push(ptr);
+            return true;
+        }
+        let mut set = FastSet::with_capacity_and_hasher(32, FastHash::default());
+        for &p in &self.raw {
+            set.insert(p);
+        }
+        set.insert(ptr);
+        self.raw.clear();
+        self.set = Some(set);
+        true
+    }
+
+    #[inline]
+    fn push_cloned(&mut self, resource: &ID3D12Resource) {
+        let ptr = windows::core::Interface::as_raw(resource) as usize;
+        if self.contains_or_insert(ptr) {
+            self.items.push(resource.clone());
+        }
+    }
+
+    #[inline]
+    fn push_owned(&mut self, resource: ID3D12Resource) {
+        let ptr = windows::core::Interface::as_raw(&resource) as usize;
+        if self.contains_or_insert(ptr) {
+            self.items.push(resource);
+        }
+    }
+
+    fn into_vec(self) -> Vec<ID3D12Resource> {
+        self.items
+    }
+}
+
+#[test]
+fn unique_resources_deduplicates_small_and_large_batches() {
+    let mut u = UniqueResources::default();
+    let mut kept = 0usize;
+    // Duplicate entries below the 16-item linear threshold.
+    for ptr in [0x1000, 0x2000, 0x1000, 0x3000, 0x2000] {
+        if u.contains_or_insert(ptr) {
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 3);
+    assert!(u.set.is_none());
+    // Cross the 16-item threshold into the hash set and verify dedup stays exact.
+    for i in 0..40usize {
+        let ptr = 0x1000 + (i % 24) * 0x1000;
+        if u.contains_or_insert(ptr) {
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 24);
+    assert!(u.set.is_some());
+    assert!(!u.contains_or_insert(0x1000));
+    assert!(u.contains_or_insert(0x90000));
+}
+
 fn retire_with<T>(object: T, wrap: impl FnOnce(T) -> OnCompletion) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
@@ -8741,11 +8840,13 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        let mut buffers = UniqueResources::default();
         for upload in drained.uploads {
             if let Some(buffer) = upload.buffer() {
-                retire_resource(buffer);
+                buffers.push_owned(buffer);
             }
         }
+        retire_resources(buffers.into_vec());
         drop(uploads);
         let _slots = PrepLap::start(PREP_DRAIN_SLOTS);
         tex_count(tex::DRAIN_SLOTS, (drained.mirrors.len() + drained.remakes.len()) as u64);
@@ -8838,12 +8939,12 @@ impl Host {
         let opened = elapsed();
         let mut seen: Vec<Seen<'_>> = Vec::new();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
+        let mut buffers = UniqueResources::default();
         let mut resolved: Vec<MipWaveOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
+                    buffers.push_cloned(buffer);
                     let Some(i) = find(&mut seen, &mut index, into) else { continue };
                     resolved.push(MipWaveOp { op: op_idx, from: None, into: i });
                 }
@@ -8948,40 +9049,44 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
+        let mut loaded_handles = Vec::new();
         for (handle, hosted, loaded) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle, *loaded);
+            if *loaded {
+                loaded_handles.push(*handle);
+            }
         }
+        // Exchanged handles waiting behind their entry become the entry from
+        // here on, under one registry lock and one batched stage invalidation,
+        // before the handles' slots are made again below.
+        crate::texevents::handles_sent(&shows);
+        // Loaded handles' uploads are on the queue ahead of anything sent from
+        // here on (`crate::mips::level_image`).
+        crate::mips::sent_batch(&loaded_handles);
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire_resource(buffer);
-        }
+        retire_resources(buffers.into_vec());
         drop(seen);
         drop(ops);
         let changes = shows.len();
         let _slots = (!shows.is_empty()).then(|| PrepLap::start(PREP_MIP_SLOTS));
-        // Reuse the snapshot buffer, never the snapshot. A writer may
-        // rebind a slot between two consecutive Shows of the same handle.
+        // Deduplicate handles and slots across the batch: all `handles_sent`
+        // updates above are already published, so each slot showing any
+        // drained handle only needs one `By::Drain` remake.
+        let mut handles: Vec<u64> = shows.into_iter().map(|(h, _, _)| h).collect();
+        once_each(&mut handles);
         let mut slots = Vec::new();
         let timed = _slots.is_some() && crate::cardzones::times();
-        let mut lookup = std::time::Duration::ZERO;
+        let start = timed.then(std::time::Instant::now);
+        crate::texevents::slots_showing_batch(&handles, &mut slots);
+        once_each(&mut slots);
+        let lookup = start.map_or(std::time::Duration::ZERO, |s| s.elapsed());
+        let rebuilt = slots.len();
         let mut longest = std::time::Duration::ZERO;
-        let mut rebuilt = 0usize;
-        for (handle, _, _) in shows {
-            let start = timed.then(std::time::Instant::now);
-            crate::texevents::slots_showing_into(handle, &mut slots);
-            if let Some(start) = start { lookup += start.elapsed(); }
-            rebuilt += slots.len();
-            crate::mips::remade(slots.len() as u64);
-            tex_count(tex::MIP_SLOTS, slots.len() as u64);
+        if rebuilt != 0 {
+            crate::mips::remade(rebuilt as u64);
+            tex_count(tex::MIP_SLOTS, rebuilt as u64);
             for &slot in &slots {
                 let start = timed.then(std::time::Instant::now);
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
