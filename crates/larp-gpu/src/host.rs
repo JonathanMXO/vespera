@@ -136,7 +136,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<(u64, OnCompletion)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -687,6 +687,23 @@ struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
 
+// Common D3D resources already have an owned, pointer-sized COM
+// reference. Keep it in the same ordered queue without a Box allocation.
+// Completion callbacks continue to use the type-erased path.
+#[allow(dead_code)]
+enum OnCompletion {
+    Object(Retired),
+    Resource(ID3D12Resource),
+}
+
+
+#[test]
+fn test40_inline_retirement_keeps_entry_size_and_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<OnCompletion>();
+    assert!(std::mem::size_of::<(u64, OnCompletion)>() <= std::mem::size_of::<(u64, Retired)>());
+}
+
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1177,6 +1194,14 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_with(object, |o| OnCompletion::Object(Retired(Box::new(o))));
+}
+
+pub(crate) fn retire_resource(object: ID3D12Resource) {
+    retire_with(object, OnCompletion::Resource);
+}
+
+fn retire_with<T>(object: T, wrap: impl FnOnce(T) -> OnCompletion) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1187,7 +1212,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((started, wrap(object)));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1290,7 +1315,7 @@ fn test40_completion_is_stable_with_out_of_order_fences_and_single_drops() {
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let done: Vec<(u64, OnCompletion)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         take_finished(&mut retired, finished, |e| e.0)
     };
@@ -8354,8 +8379,8 @@ impl Host {
             retire(copies);
         } else {
             for c in copies {
-                retire(c.from);
-                retire(c.to);
+                retire_resource(c.from);
+                retire_resource(c.to);
             }
         }
     }
@@ -8500,7 +8525,7 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
             if let Some(buffer) = upload.buffer() {
-                retire(buffer);
+                retire_resource(buffer);
             }
         }
         drop(uploads);
@@ -8692,7 +8717,7 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
-            retire(buffer);
+            retire_resource(buffer);
         }
         drop(seen);
         drop(ops);
