@@ -55,11 +55,37 @@ fn format(e: &SigElement) -> DXGI_FORMAT {
 }
 
 fn target_format(e: &SigElement) -> DXGI_FORMAT {
+    // Standalone PSO probe only. Single and dual channel outputs
+    // need no extra unwritten channels. Keep four for RGB, shifted
+    // masks and partial signatures (no assumption of RGB32 RT support).
+    if e.col == 0 && matches!(e.cols, 1 | 2) {
+        return format(e);
+    }
     match e.comp {
         9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
         4 => DXGI_FORMAT_R32G32B32A32_SINT,
         _ => DXGI_FORMAT_R32G32B32A32_UINT,
     }
+}
+
+#[test]
+fn test40_mesh_probe_formats_keep_component_class_and_rgb_fallback() {
+    let mut e = SigElement {
+        name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+        row: Some(0), col: 0, cols: 1, usage: 1, half: false,
+    };
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32_FLOAT);
+    e.cols = 2;
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32G32_FLOAT);
+    e.comp = 4;
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32G32_SINT);
+    e.comp = 5;
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32G32_UINT);
+    e.col = 1;
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32G32B32A32_UINT);
+    e.col = 0;
+    e.cols = 3;
+    assert_eq!(target_format(&e), DXGI_FORMAT_R32G32B32A32_UINT);
 }
 
 fn err(e: windows::core::Error) -> String {
