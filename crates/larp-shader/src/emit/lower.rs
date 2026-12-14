@@ -1983,13 +1983,18 @@ pub(super) fn scene_pass(hash: u64) -> bool {
 
 // Only round-to-nearest uses the shorter integer path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
-    matches!(hash, 0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
+    matches!(hash, 0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 |
+        0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
         0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 |
         0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935)
 }
 
 #[test]
 fn scene_rounding_is_narrower_than_the_address_rules() {
+    for hash in [0x3b8e_20bf_bc47_af72, 0x6d7f_e774_5ab9_c6d8] {
+        assert!(compact_view_shift(hash) && scene_integer_rne(hash));
+        assert!(!scene_integer_rne(hash ^ 1));
+    }
     assert!(scene_integer_rne(0x0a5d_4f90_47b3_dce4));
     assert!(scene_integer_rne(0xb8ca_32a6_899b_87fb));
     assert!(outdoor_pass(0x6230_6a19_22b1_06e8));
