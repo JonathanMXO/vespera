@@ -1974,6 +1974,8 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         // Particle sort, classified scattering, matrix multiply, shadow culling.
         0xf1ef_f11f_3156_6a6e | 0xbc6c_a78d_5425_c179 |
         0xf842_5d3c_03df_62a0 | 0x87bf_9e3f_2bf2_f052 |
+        // Profiled exterior pixel and compute programs. Wave32-only folds.
+        0xfb93_cb23_cbe5_8dc0 | 0x26cf_79a8_14c4_a7c8 | 0x3e28_ebd6_128b_d351 |
         // Vehicle and pedestrian surfaces, transforms and composition.
         0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
         0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
@@ -1983,10 +1985,25 @@ pub(super) fn scene_pass(hash: u64) -> bool {
 
 // Only round-to-nearest uses the shorter integer path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
-    matches!(hash, 0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 | 0xb58e_b3ca_6ee4_6427 |
+    matches!(hash, 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
+        0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 | 0xb58e_b3ca_6ee4_6427 |
         0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
         0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 |
         0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935)
+}
+
+#[test]
+fn exterior_profiles_only_use_integer_rounding_where_it_changes_code() {
+    for (hash, rne) in [
+        (0xfb93_cb23_cbe5_8dc0, true),
+        (0x26cf_79a8_14c4_a7c8, false),
+        (0x3e28_ebd6_128b_d351, true),
+    ] {
+        assert!(scene_pass(hash) && compact_view_shift(hash));
+        assert_eq!(scene_integer_rne(hash), rne);
+        assert!(!scene_pass(hash ^ 1) && !scene_integer_rne(hash ^ 1));
+        assert!(!strand_or_pose(hash) && !light_select(hash));
+    }
 }
 
 #[test]

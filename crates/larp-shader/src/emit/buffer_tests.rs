@@ -979,7 +979,8 @@ mod gpu {
         let expected = run(&host, &original, &cases, None).expect("reference");
         for hash in [0x0a5d_4f90_47b3_dce4, 0xf842_5d3c_03df_62a0,
                      0x4ee6_e34d_8e00_8c63, 0x674e_860f_9713_b8ce, 0xdbbc_6ccc_5696_3935,
-                     0x59b1_ba49_4f18_c894, 0xb8ca_32a6_899b_87fb, 0x0ea6_fac3_8d09_6770] {
+                     0x59b1_ba49_4f18_c894, 0xb8ca_32a6_899b_87fb, 0x0ea6_fac3_8d09_6770,
+                     0xfb93_cb23_cbe5_8dc0, 0x3e28_ebd6_128b_d351] {
             let folded = strand_half(hash, true);
             assert_eq!(strand_half(hash, false).dxil, strand_half(0, false).dxil);
             let got = run(&host, &folded, &cases, None).expect("scene");
@@ -1015,7 +1016,9 @@ mod gpu {
     fn strand_heap_dispatch_reads_only_the_matching_descriptor() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host = device(false).expect("hardware");
-        for hash in [0, 0x269b_802f_878c_24e1, 0xa53a_7977_fe76_2268, 0xbc6c_a78d_5425_c179] {
+        for hash in [0, 0x269b_802f_878c_24e1, 0xa53a_7977_fe76_2268, 0xbc6c_a78d_5425_c179,
+                     0xfb93_cb23_cbe5_8dc0, 0x26cf_79a8_14c4_a7c8, 0x3e28_ebd6_128b_d351] {
+            assert_eq!(scalar_heap_pair(hash, false).dxil, scalar_heap_pair(0, false).dxil);
             let cs = scalar_heap_pair(hash, true);
             for stride in [0, 4] {
                 let words = [0x1234_5678, 0xabcd_ef01];
