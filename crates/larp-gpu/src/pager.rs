@@ -932,6 +932,48 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+// Sample by map and shape, not by attempt: a repeatedly refused request
+// must remain visible through admission. This is a correlation, not an
+// asset ID: the title may recycle an address. No addresses leave the pager.
+// Calls already hold the title lock. Each slot stores a tag and first frame.
+static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Option<u32>) {
+    let age = frame.wrapping_sub(previous as u32);
+    let same = previous != 0 && (previous >> 32) as u32 == tag && age <= 1800;
+    let next = match (same, accepted) {
+        (true, true) => 0,
+        (_, true) | (true, false) => previous,
+        (false, false) => (u64::from(tag) << 32) | u64::from(frame),
+    };
+    (next, same.then_some(age))
+}
+
+#[inline]
+fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), accepted: bool) {
+    if !crate::cardzones::times() { return; }
+    let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
+        ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
+    let hash = ((map as u64) ^ shape).wrapping_mul(0x9e3779b97f4a7c15);
+    if hash >> 58 != 0 { return; }
+    let cell = &RETRIES[((hash >> 46) & 4095) as usize];
+    let tag = ((hash >> 14) as u32).max(1);
+    let previous = cell.load(Relaxed);
+    let (next, age) = retry_stamp(previous, tag, crate::frame::current() as u32, accepted);
+    if next != previous { cell.store(next, Relaxed); }
+    let counter = match (accepted, age) {
+        (false, None) => 0,
+        (false, Some(_)) => 1,
+        (true, None) => 2,
+        (true, Some(_)) => 3,
+    };
+    PROGRESS[counter].fetch_add(1, Relaxed);
+    if let Some(age) = age {
+        PROGRESS[4 + usize::from(accepted)].fetch_max(u64::from(age), Relaxed);
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -966,6 +1008,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
+            progress(map as usize, total, slots, (virtuals, physicals), false);
             add(reason, 1);
             add(REFUSED_BUDGET_BYTES, total);
             false
@@ -1048,6 +1091,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
+    progress(map as usize, total, slots, (virtuals, physicals), true);
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -1361,6 +1405,14 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    if crate::cardzones::times() {
+        let [first, repeat, direct, recovered, retry_age, admit_age] =
+            PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
+        if first | repeat | direct | recovered != 0 {
+            tracing::info!(frame = crate::frame::current(), first, repeat, direct, recovered,
+                retry_age, admit_age, "stream map progress, sampled 1/64 by address and shape, ages in frames");
+        }
+    }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
         let blocks = n[OVER_BLOCK..=OVER_LARGE].iter().sum::<u64>();
         tracing::info!(frame = crate::frame::current(), blocks, policy = n[OVER_POLICY],
@@ -1454,6 +1506,18 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn test40_retry_tracks_a_late_admission_without_crossing_shapes() {
+        let (a, age) = retry_stamp(0, 17, 100, false);
+        assert_eq!(age, None);
+        assert_eq!(retry_stamp(a, 17, 900, false), (a, Some(800)));
+        assert_eq!(retry_stamp(a, 18, 901, true), (a, None));
+        assert_eq!(retry_stamp(a, 17, 902, true), (0, Some(802)));
+        assert_eq!(retry_stamp(a, 17, 1901, false).1, None);
+        let b = retry_stamp(0, 8, u32::MAX, false).0;
+        assert_eq!(retry_stamp(b, 8, 2, true), (0, Some(3)));
+    }
 
     #[test]
     fn block_refusals_count_each_rounded_map_once() {

@@ -1115,6 +1115,18 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     if !dispatching.is_empty() {
+        // Animation work can fall below the top thirty during a cut.
+        // Count it at report time, without inserting dispatch timestamps.
+        let mut work = [0u64; 6];
+        for (_, w, name) in &dispatching {
+            if let Some(i) = animation_stage(name) {
+                work[i * 2] += w.dispatches;
+                work[i * 2 + 1] += w.groups;
+            }
+        }
+        tracing::info!(frames, pose = work[0], pose_groups = work[1],
+            style = work[2], style_groups = work[3], matrices = work[4], matrix_groups = work[5],
+            "animation work per window, groups exclude indirect");
         dispatching.sort_by(|a, b| b.0.total_cmp(&a.0));
         let heaviest: Vec<String> =
             dispatching.iter().take(30).map(|(ms, w, name)| dispatch_entry(name, *ms, *w, frames)).collect();
@@ -1140,6 +1152,21 @@ pub(crate) fn report() {
 
 /// One kind's entry in the report's dispatches line: `ms` a frame of its
 /// stretches, which hold `w` over `frames` frames.
+fn animation_stage(name: &str) -> Option<usize> {
+    let key = name.strip_prefix("compute ")?.split_ascii_whitespace().next()?;
+    ["da1656ad2910e4c7", "269b802f878c24e1", "f8425d3c03df62a0"].iter()
+        .position(|&program| key == program)
+}
+
+#[test]
+fn test40_animation_stages_require_the_whole_compute_name() {
+    assert_eq!(animation_stage("compute da1656ad2910e4c7 (compute queue)"), Some(0));
+    assert_eq!(animation_stage("compute f8425d3c03df62a0"), Some(2));
+    assert_eq!(animation_stage("compute 269b802f878c24e1"), Some(1));
+    assert_eq!(animation_stage("compute 269b802f878c24e10"), None);
+    assert_eq!(animation_stage("pixel da1656ad2910e4c7"), None);
+}
+
 fn dispatch_entry(name: &str, ms: f64, w: Work, frames: f64) -> String {
     let per_group = if w.indirect == 0 && w.groups > 0 {
         format!(", {:.3} us a group", ms * frames * 1e3 / w.groups as f64)
