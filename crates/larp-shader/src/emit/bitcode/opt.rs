@@ -1182,6 +1182,19 @@ impl Module {
                 {
                     return Some(c);
                 }
+                // Invert the *predicate*, never a float operand. LLVM's
+                // complementary unordered predicate includes NaN exactly
+                // when the original ordered comparison was false.
+                if zero_tests && super::super::lower::light_select(super::super::by_hash::current_hash())
+                    && self.int_k(t) == Some((1, 0)) && self.int_k(f) == Some((1, 1))
+                    && let V::Inst(j) = c
+                    && let Op::Cmp(p, x, y) = self.insts[j as usize].op
+                    && matches!(p, pred::OLT | pred::OGT | pred::EQ..=pred::SLE)
+                {
+                    self.insts[i as usize].op = Op::Cmp(opposite(p), x, y);
+                    *changed = true;
+                    return None;
+                }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
                     *changed = true;
@@ -1920,6 +1933,28 @@ mod tests {
                     assert_eq!(m.simplify(i, &mut false, false, false, false, false), None);
                     assert_eq!(m.simplify(i, &mut false, false, false, false, true), ok.then_some(addr));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test40_inverse_light_masks_keep_unordered_and_wave_semantics() {
+        let _hash = crate::emit::by_hash::enter_hash(0x2fe0_7814_6e70_45ff);
+        let mut m = Module::default();
+        let b = m.new_block();
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let ft = m.float();
+        let (x, y) = (m.undef(ft), m.f32(0));
+        for (p, inv) in [(pred::OLT, pred::UGE), (pred::OGT, pred::ULE)] {
+            let test = m.cmp(b, p, x, y);
+            let V::Inst(i) = m.select(b, test, no, yes) else { unreachable!() };
+            let mut changed = false;
+            m.simplify(i, &mut changed, true, true, false, false);
+            assert!(!changed);
+            m.simplify(i, &mut changed, true, true, true, false);
+            assert!(changed && matches!(m.insts[i as usize].op, Op::Cmp(q,a,b) if (q,a,b)==(inv,x,y)));
+            for relation in [1, 2, 4, 8] {
+                assert_eq!(inv & relation != 0, p & relation == 0);
             }
         }
     }
