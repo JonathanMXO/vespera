@@ -264,6 +264,60 @@ fn drain_guard(stripe: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     }
 }
 
+fn default_stripe_mode(sampler: bool, env: Option<&str>) -> u8 {
+    env.and_then(|v| v.parse().ok())
+        .unwrap_or(if sampler { 0 } else { 2 })
+}
+
+#[test]
+fn test41_view_heap_defaults_to_hashed_stripes_while_sampler_stays_compact() {
+    assert_eq!(default_stripe_mode(false, None), 2);
+    assert_eq!(default_stripe_mode(true, None), 0);
+    assert_eq!(default_stripe_mode(false, Some("0")), 0);
+    assert_eq!(default_stripe_mode(false, Some("1")), 1);
+    assert_eq!(default_stripe_mode(true, Some("2")), 2);
+    assert_eq!(default_stripe_mode(false, Some("bad")), 2);
+    assert_eq!(Stripes::new(1_000_000, default_stripe_mode(false, None)).len(), 16_384);
+    assert_eq!(Stripes::new(2_048, default_stripe_mode(true, None)).len(), 64);
+}
+
+#[test]
+#[ignore = "synthetic A/B contention benchmark for mip slot refresh stripes"]
+fn test41_bench_mip_refresh_stripe_contention() {
+    // Model Test #40 mip slot refresh: 335 distinct descriptors refreshed while one
+    // unrelated descriptor's stripe is held across a slow host allocation.
+    for (label, mode) in [("mode0_64", 0u8), ("mode2_16384", 2u8)] {
+        let stripes = Stripes::new(1_000_000, mode);
+        let mut seed = 0x9e37_79b9u32;
+        let mut hits = 0usize;
+        let mut total_slot_hits = 0usize;
+        let trials = 2_000usize;
+        for _ in 0..trials {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let held = stripes.at(seed % 1_000_000);
+            let mut hit_trial = false;
+            for _ in 0..335 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if stripes.at(seed % 1_000_000) == held {
+                    hit_trial = true;
+                    total_slot_hits += 1;
+                }
+            }
+            if hit_trial {
+                hits += 1;
+            }
+        }
+        // Also measure power-of-two stride (every 64th slot) collision rate.
+        let stride_held = stripes.at(0);
+        let stride_hits = (1..=335u32).filter(|&i| stripes.at(i * 64) == stride_held).count();
+        println!(
+            "{label}: stripes={} burst_collisions={hits}/{trials} ({:.2}%) slot_hits={total_slot_hits} stride64_hits={stride_hits}/335",
+            stripes.len(),
+            100.0 * hits as f64 / trials as f64
+        );
+    }
+}
+
 #[test]
 fn test40_slot_waits_are_local_reset_and_keep_the_guard() {
     let stripe = Mutex::new(());
@@ -645,10 +699,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = default_stripe_mode(sampler, std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
