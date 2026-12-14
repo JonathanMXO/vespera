@@ -2121,6 +2121,44 @@ pub(super) fn compact_view_shift(hash: u64) -> bool {
     )
 }
 
+// HostHeap::heap_view caps table offsets at CONSTANTS_REACH. Plain
+// SLOT_SHIFTS offsets are at most 12. Leave room for the whole load,
+// including its final word, below Shader::op's independent access clamp.
+fn bounded_table_words(base: u32, count: u32) -> bool {
+    u64::from(base) + u64::from(count.saturating_sub(1)) * 4 + super::shader::CONSTANTS_REACH
+        <= 0x7fff_ffc0
+}
+
+fn exterior_word_offsets(hash: u64) -> bool {
+    matches!(hash,
+        0xadc5_c689_b055_2cc2 | 0x89a6_2261_7919_c92a | 0x64ea_0f34_28db_6a24 |
+        0x6539_386a_badf_88c7 | 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268 |
+        0x26cf_79a8_14c4_a7c8 | 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351
+    )
+}
+
+#[test]
+fn table_words_require_headroom_for_the_last_shifted_dword() {
+    let last = 0x7fff_ffc0 - super::shader::CONSTANTS_REACH as u32;
+    for count in [1, 2, 4, 8, 16] {
+        let max = last - (count - 1) * 4;
+        assert!(bounded_table_words(max, count));
+        assert!(!bounded_table_words(max + 1, count));
+        assert!(!bounded_table_words(u32::MAX, count));
+        for base in [0, 4, 20, 1420, max] {
+            for shift in [0, 4, 8, 12, 128, super::shader::CONSTANTS_REACH as u32] {
+                for k in 0..count {
+                    let off = base + 4 * k;
+                    let before = off.wrapping_add(shift).max(off).min(0x7fff_ffc0);
+                    assert_eq!(before, off + shift);
+                }
+            }
+        }
+    }
+    assert!(!bounded_table_words(0, u32::MAX));
+    assert!(!exterior_word_offsets(0x191e_caed_66ee_a3b1));
+}
+
 #[test]
 fn shifted_offsets_never_wrap_into_an_earlier_record() {
     assert!(compact_view_shift(0xae83_305f_523f_4b1b));
@@ -8716,6 +8754,10 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // Only static scalar reads through view_shift. Dynamic offsets
+        // (including negative offsets) still need shifted's overflow guard.
+        let direct = self.max_shift && exterior_word_offsets(super::by_hash::current_hash())
+            && self.s.m.int_value(addr).is_some_and(|a| bounded_table_words(a as u32, count));
         // A buffer the program picks from the view heap by an index it
         // computes (`ResourceHeap`) has no used-resource entry, and the
         // heap holds a buffer view there, not a constant buffer: read as
@@ -8746,6 +8788,7 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let a = match shift {
+                    Some(shift) if direct => self.s.m.bin(b, Bin::Add, a, shift),
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
@@ -8807,6 +8850,7 @@ impl<'a> Lower<'a> {
             let vec_chunks = count > 1
                 && self.max_shift
                 && (light_select(hash) || scene_pass(hash) || city_probe(hash))
+                && (shift.is_none() || !exterior_word_offsets(hash) || direct)
                 && self.s.m.int_value(addr).is_some_and(|base| {
                     (base as u32)
                         .checked_add(4 * (count - 1))
@@ -8819,6 +8863,7 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
+                    Some(shift) if direct => self.s.m.bin(c, Bin::Add, a, shift),
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };

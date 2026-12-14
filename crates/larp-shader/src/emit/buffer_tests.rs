@@ -206,7 +206,7 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav.map(|d| (d, ResourceType::Uav)), check)
     }
 
     fn build_cs_full(
@@ -215,7 +215,7 @@ mod gpu {
         threads: [u32; 3],
         wave64: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -264,8 +264,8 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -1825,19 +1825,22 @@ mod gpu {
 
     #[test]
     fn srv_sbuffer_load_vec_preserves_wave64_and_dynamic_offsets() {
-        // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10 (const offset) vs dynamic soffset s0.
+        // The fixture stores through the UAV at s[8:11]. Read through a
+        // distinct SRV at table byte 32 so this exercises the raw SRV
+        // path, not the constant-row fallback of an unmatched descriptor.
         let load_const = |hash: u64, wave32: bool, offset: u32, dynamic: bool| -> (HostShader, Vec<String>) {
             let _hash = super::super::by_hash::enter_hash(hash);
             let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
             let soff = if dynamic { 0u32 } else { 125u32 };
-            // s_buffer_load_dwordx4 (opcode 0x0a) dst=16, sbase=8 (code=4), offset, soffset.
+            let [lo, hi] = s_load_dwordx4(12, 4);
             let body = [
-                0x3D << 26 | 0x0A << 18 | 16 << 6 | 4,
+                lo, hi | 32,
+                0x3D << 26 | 0x0A << 18 | 16 << 6 | 6,
                 soff << 25 | (offset & 0x1f_ffff),
                 vop1(1, 0, sgpr(19)),
             ];
             let (cs, ops) = super::super::shader::recording(|| {
-                build_cs_full(&body, false, [1, 1, 1], false, false, None, |_| {})
+                build_cs_full(&body, false, [1, 1, 1], false, false, Some((8, ResourceType::Srv)), |_| {})
             });
             lower::TEST_HOST_WAVE32.set(old);
             (cs, ops)
@@ -1853,6 +1856,19 @@ mod gpu {
         let (_, ops_const) = load_const(a53a, true, 16, false);
         let (_, ops_dyn) = load_const(a53a, true, 16, true);
         assert!(count_raw(&ops_dyn) >= count_raw(&ops_const) + 3, "const={ops_const:?} dyn={ops_dyn:?}");
+        // A valid table base can be as high as CONSTANTS_REACH. The last
+        // word of a vector must still be on the safe side of the clamp.
+        let end = (0x7fff_ffc0 - super::super::shader::CONSTANTS_REACH) as u32;
+        for hash in [a53a, 0x2fe0_7814_6e70_45ff, 0xadc5_c689_b055_2cc2, 0x89a6_2261_7919_c92a,
+                     0x64ea_0f34_28db_6a24, 0x6539_386a_badf_88c7, 0xfb93_cb23_cbe5_8dc0,
+                     0x26cf_79a8_14c4_a7c8, 0x3e28_ebd6_128b_d351] {
+            let (_, last) = load_const(hash, true, end - 12, false);
+            let (_, over) = load_const(hash, true, end - 8, false);
+            assert_eq!(count_raw(&last), count_raw(&ops_const), "{hash:x}");
+            assert_eq!(count_raw(&over), count_raw(&last) + 3, "{hash:x}");
+            assert_eq!(load_const(hash, false, end - 12, false).0.dxil,
+                       load_const(0, false, end - 12, false).0.dxil);
+        }
     }
 
     #[test]
