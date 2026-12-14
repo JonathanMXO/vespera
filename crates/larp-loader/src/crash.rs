@@ -979,9 +979,28 @@ fn readable_code(at: usize) -> Option<String> {
     if !readable {
         return None;
     }
-    // SAFETY: `VirtualQuery` confirmed `at`'s page is committed and readable,
-    // and `instruction_bytes` stays strictly within that page.
-    Some(unsafe { instruction_bytes(at) })
+    // Other threads run on while the report is written: the page may be
+    // freed or protected again after the query. Read it as a copy that
+    // fails with an error rather than a fault inside the handler, which
+    // would lose the report before it reaches the log.
+    copy_code(at)
+}
+
+/// Up to 15 bytes from `at`, never past its page, by `ReadProcessMemory` on
+/// this process; `None` where the copy fails.
+fn copy_code(at: usize) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let n = (0x1000 - (at & 0xfff)).min(15);
+    let mut bytes = [0u8; 15];
+    let mut read = 0usize;
+    // SAFETY: the destination holds `n` bytes; the source is only read by
+    // the kernel, which reports an unreadable one as an error.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), n, &mut read) };
+    if ok == 0 || read == 0 {
+        return None;
+    }
+    Some(bytes[..read].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(test)]
@@ -1187,5 +1206,41 @@ mod clwb_loop_tests {
         assert!(!reserved.is_null());
         assert_eq!(readable_code(reserved as usize), None);
         assert_ne!(unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// The copy behind `readable_code` stops at the page's end, and fails
+    /// (no fault) on a page that is no longer readable, guarded or freed,
+    /// as one may become after the query.
+    #[test]
+    fn code_copy_stops_at_the_page_end_and_fails_on_unreadable_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // SAFETY: two fresh pages of our own, written and protected only here.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!p.is_null());
+            for i in 0..0x2000 {
+                *p.add(i) = (i & 0xff) as u8;
+            }
+            // Three bytes before the page's end: three bytes, from 0xfd.
+            assert_eq!(copy_code(p as usize + 0xffd).as_deref(), Some("fd fe ff"));
+            assert_eq!(readable_code(p as usize + 0xfff).as_deref(), Some("ff"));
+            let full = copy_code(p as usize + 0x10).unwrap();
+            assert_eq!(full.split_whitespace().count(), 15);
+            // The second page taken away after a query would have passed it.
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(copy_code(p as usize + 0x1000), None);
+            assert_eq!(readable_code(p as usize + 0x1000), None);
+            // A guarded page: refused by the query, and the copy faults nothing.
+            assert_ne!(VirtualProtect(p.add(0x1000).cast(), 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert_eq!(readable_code(p as usize + 0x1000), None);
+            let _ = copy_code(p as usize + 0x1000);
+            // Freed: the copy fails.
+            assert_ne!(VirtualFree(p.cast(), 0, MEM_RELEASE), 0);
+            assert_eq!(copy_code(p as usize + 0x10), None);
+        }
     }
 }
