@@ -2180,9 +2180,11 @@ fn aligned_dynamic_sbuffer_coalescing_preserves_wrap_and_bounds() {
         }
         for base in bases {
             for shift in [0u32, 4, 8, 12, 16, 0x1000, reach - 16, reach] {
-                for buf_len in [0u32, 4, 16, 64, reach, clamp] {
+                for buf_len in [0u32, 3, 4, 7, 16, 64, reach, clamp] {
+                    // A dword is read only where all four of its bytes lie in the
+                    // view (an empty or 1-3 byte view has none).
                     let read_dword = |addr: u32| -> Option<u32> {
-                        (addr <= buf_len.saturating_sub(4)).then_some(addr)
+                        (u64::from(addr) + 4 <= u64::from(buf_len)).then_some(addr)
                     };
                     let vec_base = base.wrapping_add(shift).max(base).min(clamp);
                     for lane in 0..width {
