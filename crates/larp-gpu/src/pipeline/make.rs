@@ -1047,6 +1047,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if crate::cardzones::times() {
+        crate::submitzones::waited(crate::submitzones::Wait::Pipeline, waited.as_micros() as u64);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.

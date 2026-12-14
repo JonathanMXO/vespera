@@ -7243,8 +7243,11 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    if us >= 16_000 && crate::cardzones::times() {
-        tracing::info!(frame = crate::frame::current(), why, us, lists, entries, landing, wakes, "long relay wait");
+    if crate::cardzones::times() {
+        crate::submitzones::waited(crate::submitzones::Wait::Line, us);
+        if us >= 16_000 {
+            tracing::info!(frame = crate::frame::current(), why, us, lists, entries, landing, wakes, "long relay wait");
+        }
     }
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -14269,6 +14272,18 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
+/// A card wait's time for the long span it is in (`crate::submitzones`),
+/// told when the wait ends, whichever way it returns.
+struct CardWaitTimed(Option<std::time::Instant>);
+
+impl Drop for CardWaitTimed {
+    fn drop(&mut self) {
+        if let Some(started) = self.0 {
+            crate::submitzones::waited(crate::submitzones::Wait::Card, started.elapsed().as_micros() as u64);
+        }
+    }
+}
+
 /// Waits for `event`, which the card sets at a fence value. With the
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
@@ -14277,6 +14292,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    let _timed = CardWaitTimed(crate::cardzones::times().then(std::time::Instant::now));
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();

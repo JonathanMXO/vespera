@@ -130,36 +130,94 @@ fn of(place: Place) -> Zone {
 struct Span {
     place: Place,
     start: u64,
+    /// This thread's [`Waits`] when the span began.
+    waits: Waits,
+}
+
+/// Microseconds this thread spent, so far, in waits and makings that a
+/// long span shows apart from the rest of it: the line of flights
+/// (`crate::host` `relay_wait`), a card fence, a pipeline made here or
+/// waited for. In Test 40, 745 of 758 long `Most` spans and 192 of 195
+/// `Blocked` ones were a line wait of the same frame, almost all their
+/// time.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Waits([u64; 3]);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Wait {
+    Line = 0,
+    Card = 1,
+    Pipeline = 2,
+}
+
+impl Waits {
+    fn since(self, then: Waits) -> Waits {
+        Waits(std::array::from_fn(|i| self.0[i].wrapping_sub(then.0[i])))
+    }
 }
 
 thread_local! {
     static ACTIVE: std::cell::Cell<Option<Span>> = const { std::cell::Cell::new(None) };
+    static WAITED: std::cell::Cell<Waits> = const { std::cell::Cell::new(Waits([0; 3])) };
+}
+
+/// `us` of `wait` on this thread (under `LARP_CARD_TIMES` only, so a span
+/// still running is told it).
+pub(crate) fn waited(wait: Wait, us: u64) {
+    WAITED.with(|w| {
+        let mut all = w.get();
+        all.0[wait as usize] = all.0[wait as usize].wrapping_add(us);
+        w.set(all);
+    });
 }
 
 impl Span {
-    fn slow(self, end: u64) -> Option<u64> {
+    /// A long span's time, and of it the waits since it began (none
+    /// longer than the span: a wait begun before it counts in it whole).
+    fn slow(self, end: u64, waits: Waits) -> Option<(u64, Waits)> {
         let us = end.saturating_sub(self.start);
-        (us >= 16_000 && !matches!(self.place, Place::FrameWait)).then_some(us)
+        let waits = Waits(waits.since(self.waits).0.map(|w| w.min(us)));
+        (us >= 16_000 && !matches!(self.place, Place::FrameWait)).then_some((us, waits))
     }
 }
 
 fn switch(next: Option<Place>) -> Option<Place> {
     let now = crate::host::now_us();
-    let last = ACTIVE.with(|active| active.replace(next.map(|place| Span { place, start: now })))?;
-    if let Some(us) = last.slow(now) {
+    let waits = WAITED.with(|w| w.get());
+    let last = ACTIVE.with(|active| active.replace(next.map(|place| Span { place, start: now, waits })))?;
+    if let Some((us, Waits([line_wait_us, card_wait_us, pipeline_us]))) = last.slow(now, waits) {
+        let rest_us = us.saturating_sub(line_wait_us + card_wait_us + pipeline_us);
         tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
-            stage = ?last.place, us, "long CPU span on submit path");
+            stage = ?last.place, us, line_wait_us, card_wait_us, pipeline_us, rest_us,
+            "long CPU span on submit path");
     }
     Some(last.place)
 }
 
 #[test]
 fn long_submit_spans_exclude_frame_pacing_and_short_calls() {
-    let s = Span { place: Place::TextureSend, start: 2_000 };
-    assert_eq!(s.slow(1_000), None);
-    assert_eq!(s.slow(17_999), None);
-    assert_eq!(s.slow(18_000), Some(16_000));
-    assert_eq!(Span { place: Place::FrameWait, ..s }.slow(500_000), None);
+    let none = Waits::default();
+    let s = Span { place: Place::TextureSend, start: 2_000, waits: none };
+    assert_eq!(s.slow(1_000, none), None);
+    assert_eq!(s.slow(17_999, none), None);
+    assert_eq!(s.slow(18_000, none), Some((16_000, none)));
+    assert_eq!(Span { place: Place::FrameWait, ..s }.slow(500_000, none), None);
+}
+
+#[test]
+fn long_submit_spans_count_only_the_waits_since_they_began() {
+    let before = Waits([5_000, 7, u64::MAX - 10]);
+    let s = Span { place: Place::Most, start: 1_000, waits: before };
+    // A line wait of 46.7 ms in a span of 46.8 ms, and a counter that wrapped.
+    let after = Waits([5_000 + 46_700, 7, 20]);
+    assert_eq!(s.slow(47_800, after), Some((46_800, Waits([46_700, 0, 31]))));
+    // A wait begun before the span counts no more than the span.
+    assert_eq!(s.slow(17_000, Waits([5_000 + 90_000, 7, u64::MAX - 10])), Some((16_000, Waits([16_000, 0, 0]))));
+    // Each thread its own count.
+    waited(Wait::Card, 3);
+    let other = std::thread::spawn(|| WAITED.with(|w| w.get())).join().unwrap();
+    assert_eq!(other, Waits::default());
+    assert_eq!(WAITED.with(|w| w.get()).0[Wait::Card as usize], 3);
 }
 
 /// A place's zone and the stage it interrupts, until the guard goes.
