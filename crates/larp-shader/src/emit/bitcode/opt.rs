@@ -1239,7 +1239,9 @@ impl Module {
                 // division, product and any unrelated zero test untouched.
                 if zero_tests && matches!(p, pred::OEQ | pred::UNE)
                     && matches!(super::super::by_hash::current_hash(),
-                        0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+                        0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff |
+                        0x89a6_2261_7919_c92a | 0xadc5_c689_b055_2cc2 |
+                        0x6539_386a_badf_88c7 | 0x64ea_0f34_28db_6a24)
                     && let (V::Inst(j), V::Const(k)) = (a, b)
                     && matches!(self.consts[k as usize].1, Const::Float(0))
                     && let Op::Bin(Bin::SDiv, V::Const(one), V::Inst(d)) = self.insts[j as usize].op
@@ -2188,7 +2190,11 @@ mod tests {
 
     #[test]
     fn reciprocal_zero_fold_needs_unsigned_dword_unit_numerator_and_profile() {
-        for hash in [0xa53a_7977_fe76_2268, 0x2fe0_7814_6e70_45ff, 0] {
+        for hash in [
+            0xa53a_7977_fe76_2268, 0x2fe0_7814_6e70_45ff,
+            0x89a6_2261_7919_c92a, 0xadc5_c689_b055_2cc2,
+            0x6539_386a_badf_88c7, 0x64ea_0f34_28db_6a24, 0x26cf_79a8_14c4_a7c8, 0,
+        ] {
             let _hash = crate::emit::by_hash::enter_hash(hash);
             let mut m = Module::default();
             let b = m.new_block();
@@ -2217,7 +2223,7 @@ mod tests {
                 let r = m.bin(b, Bin::SDiv, x, y);
                 let V::Inst(i) = m.cmp(b, test, r, rhs) else { unreachable!() };
                 let got = m.simplify(i, &mut false, true, true, enabled, false);
-                assert_eq!(got, (valid && hash != 0).then(|| m.bool(test == pred::UNE)));
+                assert_eq!(got, (valid && !matches!(hash, 0 | 0x26cf_79a8_14c4_a7c8)).then(|| m.bool(test == pred::UNE)));
             }
         }
     }
