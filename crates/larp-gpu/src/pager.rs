@@ -962,6 +962,9 @@ static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 // only on rejection. A direct admission with a different tag leaves it intact.
 static INITIAL: [AtomicU32; RETRIES.len()] = [const { AtomicU32::new(0) }; RETRIES.len()];
 static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+// The reason of a sampled map's latest refusal ([`refusal_code`]), beside
+// RETRIES under Locked; read when the map is admitted after a long wait.
+static LAST_REFUSAL: [AtomicU8; RETRIES.len()] = [const { AtomicU8::new(0) }; RETRIES.len()];
 static SHORT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 // Lock-free mirror of the global `State::populated` bitmasks, initialized to
 // all-ones (conservative: falls through to `STATE`) until synced under `Locked`.
@@ -1019,6 +1022,24 @@ fn delay_fields(peak: u64) -> (u32, u16, u16) {
     ((peak >> 32) as u32, (peak >> 16) as u16, peak as u16)
 }
 
+/// A refusal's reason ([`OVER_BLOCK`] to [`OVER_RUN`]) as one byte, 0 for
+/// none, and back to the name the budget line gives its count.
+fn refusal_code(reason: usize) -> u8 {
+    if (OVER_BLOCK..=OVER_RUN).contains(&reason) { (reason - OVER_BLOCK + 1) as u8 } else { 0 }
+}
+
+pub(crate) fn refusal_name(code: u8) -> &'static str {
+    match code {
+        1 => "block_64k",
+        2 => "block_to_1m",
+        3 => "block_above_1m",
+        4 => "policy",
+        5 => "busy",
+        6 => "no_run",
+        _ => "none",
+    }
+}
+
 fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Option<u32>) {
     let age = frame.wrapping_sub(previous as u32);
     let same = previous != 0 && (previous >> 32) as u32 == tag && age <= 1800;
@@ -1039,8 +1060,11 @@ pub fn read_completed(at: usize, len: usize) {
 }
 
 #[inline]
-fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfall: Option<u64>) -> Option<u32> {
-    let accepted = shortfall.is_none();
+/// `refusal`: the bytes over the budget and the reason, for a refused map.
+/// For an admitted one sampled after 30 frames or more of refusals: the
+/// frames waited and its latest refusal's [`refusal_code`].
+fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), refusal: Option<(u64, usize)>) -> Option<(u32, u8)> {
+    let accepted = refusal.is_none();
     if !crate::cardzones::times() { return None; }
     let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
         ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
@@ -1058,7 +1082,10 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfal
         (true, None) => 2,
         (true, Some(_)) => 3,
     };
-    if age.is_none() && let Some(bytes) = shortfall {
+    if let Some((_, reason)) = refusal {
+        LAST_REFUSAL[slot].store(refusal_code(reason), Relaxed);
+    }
+    if age.is_none() && let Some((bytes, _)) = refusal {
         INITIAL[slot].store(initial_pages(bytes, total), Relaxed);
         SHORT[shortage(bytes)].fetch_add(1, Relaxed);
     }
@@ -1067,7 +1094,7 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfal
         let peak = delay_peak(age, INITIAL[slot].load(Relaxed));
         PROGRESS[4 + usize::from(accepted)].fetch_max(peak, Relaxed);
     }
-    age.filter(|&frames| accepted && frames >= 30)
+    age.filter(|&frames| accepted && frames >= 30).map(|frames| (frames, LAST_REFUSAL[slot].load(Relaxed)))
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1104,7 +1131,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
-            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some(used.wrapping_add(total) - budget));
+            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some((used.wrapping_add(total) - budget, reason)));
             count_rejection(reason, total, &REFUSALS_BY_SIZE, &FRAME);
             false
         };
@@ -1195,13 +1222,21 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
-    if let Some(waited) = progress(map as usize, total, slots, (virtuals, physicals), None)
+    if let Some((waited, refusal)) = progress(map as usize, total, slots, (virtuals, physicals), None)
         && let Some(i) = (0..count).max_by_key(|&i| size(i))
     {
         // SAFETY: the selected chunk is in this live map. All destination
         // fields have been initialized by the successful hand-out above.
         let start = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
-        late::begin(start, size(i) as usize, waited);
+        let shape = late::Shape {
+            virtuals: virtuals as u8,
+            physicals: physicals as u8,
+            gpu: i >= virtuals,
+            estimate: total,
+            room: budget.saturating_sub(used),
+            refusal,
+        };
+        late::begin(start, size(i) as usize, waited, shape);
     }
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
@@ -1703,6 +1738,17 @@ mod tests {
         assert_eq!(delay_fields(tied.max(late)), (468, 3, 1));
         assert_eq!(delay_fields(delay_peak(0, initial_pages(1, page))), (0, 1, 1));
         assert_eq!(delay_fields(0), (0, 0, 0));
+    }
+
+    #[test]
+    fn refusal_codes_name_every_budget_reason_once() {
+        let names: Vec<_> = (OVER_BLOCK..=OVER_RUN).map(|r| refusal_name(refusal_code(r))).collect();
+        assert_eq!(names, ["block_64k", "block_to_1m", "block_above_1m", "policy", "busy", "no_run"]);
+        for other in [0, OVER_BLOCK - 1, HEADER_FITS, REFUSED_BUDGET] {
+            assert_eq!(refusal_code(other), 0);
+        }
+        assert_eq!(refusal_name(0), "none");
+        assert_eq!(refusal_name(7), "none");
     }
 
     #[test]

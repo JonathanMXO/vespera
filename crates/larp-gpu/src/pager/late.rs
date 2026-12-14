@@ -7,12 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 static START: AtomicUsize = AtomicUsize::new(0);
 static WATCH: Mutex<Option<Sample>> = Mutex::new(None);
 
+/// The admitted map the sample follows: its chunks, whether the followed
+/// one is the GPU's, the title's estimate of it and the room under the
+/// pool's budget before it, and its latest refusal (`super::refusal_name`).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(super) struct Shape {
+    pub virtuals: u8,
+    pub physicals: u8,
+    pub gpu: bool,
+    pub estimate: u64,
+    pub room: u64,
+    pub refusal: u8,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Sample {
     start: usize,
     len: usize,
     frame: u64,
     waited: u32,
+    shape: Shape,
     read: Option<u64>,
     handle: Option<u64>,
     loaded: Option<u64>,
@@ -50,11 +64,11 @@ impl Sample {
 
 // Called under the title lock, like release(). Publishing START last
 // keeps incomplete samples invisible to readers.
-pub(super) fn begin(start: usize, len: usize, waited: u32) {
+pub(super) fn begin(start: usize, len: usize, waited: u32, shape: Shape) {
     if start == 0 || len == 0 || start.checked_add(len).is_none() { return; }
     if let Ok(mut guard) = WATCH.try_lock() {
         *guard = Some(Sample {
-            start, len, frame: crate::frame::current(), waited, dirty: true, ..Default::default()
+            start, len, frame: crate::frame::current(), waited, shape, dirty: true, ..Default::default()
         });
         START.store(start, Release);
     }
@@ -96,7 +110,12 @@ pub(super) fn report() {
         s.dirty = false;
         *s
     };
+    let shape = sample.shape;
     tracing::info!(admitted = sample.frame, wait_frames = sample.waited,
+        last_refusal = super::refusal_name(shape.refusal),
+        chunks = %format_args!("{}+{}", shape.virtuals, shape.physicals),
+        chunk_window = if shape.gpu { "gpu" } else { "cpu" },
+        estimate_kb = shape.estimate >> 10, room_kb = shape.room >> 10,
         chunk_bytes = sample.len, read_frames = ?sample.read,
         loaded_frames = ?sample.loaded, view_frames = ?sample.view,
         "late stream map: first observed events after admission, largest chunk");
@@ -126,12 +145,14 @@ mod tests {
 
     #[test]
     fn a_recycled_range_cannot_inherit_a_view() {
-        begin(4096, 4096, 468);
+        let shape = Shape { virtuals: 1, physicals: 1, gpu: true, estimate: 3 << 20, room: 1 << 20, refusal: 6 };
+        begin(4096, 4096, 468, shape);
+        assert_eq!(WATCH.lock().unwrap().unwrap().shape, shape);
         note(4096, 8, Some(17));
         release(4096);
         visible(17);
         assert_eq!(WATCH.lock().unwrap().unwrap().view, None);
-        begin(4096, 4096, 31);
+        begin(4096, 4096, 31, Shape::default());
         visible(17);
         let current = WATCH.lock().unwrap().unwrap();
         assert_eq!((current.waited, current.handle, current.view), (31, None, None));
