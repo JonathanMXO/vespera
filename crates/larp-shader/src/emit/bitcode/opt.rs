@@ -1192,6 +1192,22 @@ impl Module {
         (mag != 0 && mag < 0x7f80_0000).then_some(bits)
     }
 
+    /// Whether `v` is a finite `f32` constant of normal magnitude (`2^-126` to `FLT_MAX`).
+    /// A denormal constant is not enough where the sign of a zero matters: a host that
+    /// flushes denormal inputs reads it as a zero of its own sign.
+    fn normal_f32(&self, v: V) -> bool {
+        let V::Const(k) = v else { return false };
+        let Const::Float(bits) = self.consts[k as usize].1 else { return false };
+        (0x0080_0000..0x7f80_0000).contains(&(bits & 0x7fff_ffff))
+    }
+
+    /// Whether `Saturate(x)` provably has sign bit 0. D3D does not say which zero
+    /// `Saturate(-0.0)` (or of a negative denormal a host flushes) gives, so only an
+    /// `x` with sign bit 0 is taken.
+    fn saturate_non_neg(&self, args: &[V], depth: u8) -> bool {
+        depth > 0 && args.len() == 2 && self.non_neg_sign_bit(args[1], depth - 1)
+    }
+
     fn is_pos_zero_f32(&self, v: V) -> bool {
         matches!(v, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
     }
@@ -1213,10 +1229,11 @@ impl Module {
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
                     if name == "dx.op.unary.f32" {
-                        matches!(
-                            args.first().and_then(|&c| self.int_k(c)),
-                            Some((32, 6 | 7 | 21))
-                        )
+                        match args.first().and_then(|&c| self.int_k(c)) {
+                            Some((32, 6 | 21)) => true,
+                            Some((32, 7)) => self.saturate_non_neg(args, depth),
+                            _ => false,
+                        }
                     } else if depth > 0 && name == "dx.op.binary.f32" {
                         args.as_slice().len() == 3
                             && matches!(self.int_k(args[0]), Some((32, 35 | 36)))
@@ -1248,6 +1265,7 @@ impl Module {
                 Op::Call(f, args) => {
                     self.funcs[*f as usize].name == "dx.op.unary.f32"
                         && args.first().and_then(|&c| self.int_k(c)) == Some((32, 7))
+                        && self.saturate_non_neg(args, depth)
                 }
                 Op::Select(_, a, b) if depth > 0 => {
                     self.finite_non_neg_f32(*a, depth - 1)
@@ -1386,15 +1404,16 @@ impl Module {
                             } else {
                                 return ok[idx as usize] = false;
                             };
-                            self.finite_nonzero_f32(other).is_some()
+                            self.normal_f32(other)
                         }
+                        // (FAbs only: which zero Saturate(-0.0) gives is the host's)
                         Op::Call(f, args) if unary_fn[*f as usize] => {
-                            matches!(args.first().and_then(|&c| self.int_k(c)), Some((32, 6 | 7)))
+                            args.first().and_then(|&c| self.int_k(c)) == Some((32, 6))
                         }
                         Op::Call(f, args) if fmad_fn[*f as usize] && args.len() == 4 => {
                             self.int_k(args[0]) == Some((32, 46))
                                 && args[3] != v
-                                && self.finite_nonzero_f32(args[3]).is_some()
+                                && self.normal_f32(args[3])
                         }
                         _ => false,
                     };
@@ -1431,9 +1450,10 @@ impl Module {
     /// Never claims this for `Sqrt` (`sqrt(-0.0) == -0.0`) or arbitrary arithmetic.
     fn cannot_be_neg_zero(&self, v: V, depth: u8) -> bool {
         match v {
+            // (a negative denormal is -0.0 to a host that flushes it)
             V::Const(k) => matches!(
                 self.consts[k as usize].1,
-                Const::Float(bits) if bits != 0x8000_0000
+                Const::Float(bits) if bits & 0x8000_0000 == 0 || bits & 0x7fff_ffff >= 0x0080_0000
             ),
             V::Inst(i) => match &self.insts[i as usize].op {
                 Op::Cast(Cast::UiToFp, _) => true,
@@ -1444,10 +1464,11 @@ impl Module {
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
                     if name == "dx.op.unary.f32" {
-                        matches!(
-                            args.first().and_then(|&c| self.int_k(c)),
-                            Some((32, 6 | 7 | 21))
-                        )
+                        match args.first().and_then(|&c| self.int_k(c)) {
+                            Some((32, 6 | 21)) => true,
+                            Some((32, 7)) => self.saturate_non_neg(args, depth),
+                            _ => false,
+                        }
                     } else if depth > 0 && name == "dx.op.binary.f32" {
                         args.as_slice().len() == 3
                             && matches!(self.int_k(args[0]), Some((32, 35 | 36)))
@@ -3571,6 +3592,30 @@ mod tests {
             let (x, u, c7) = (m.undef(ft), m.undef(it), m.i32(7));
             (m.call(b, un_fn, vec![c7, x]), m.cast(b, Cast::UiToFp, u, ft))
         };
+        // Saturate of a value whose sign bit is 0 (here |x|) cannot give -0.0.
+        let sat_abs_ui_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let (it, ft) = (m.int(32), m.float());
+            let (x, u, c6, c7) = (m.undef(ft), m.undef(it), m.i32(6), m.i32(7));
+            let ax = m.call(b, un_fn, vec![c6, x]);
+            (m.call(b, un_fn, vec![c7, ax]), m.cast(b, Cast::UiToFp, u, ft))
+        };
+        // A negative normal constant is never flushed to -0.0 ...
+        let neg_normal_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (x, c6) = (m.undef(ft), m.i32(6));
+            (m.call(b, un_fn, vec![c6, x]), m.f32(0x8080_0000))
+        };
+        // ... but a negative denormal one is, by a host that flushes denormals.
+        let neg_denormal_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (x, c6) = (m.undef(ft), m.i32(6));
+            (m.call(b, un_fn, vec![c6, x]), m.f32(0x8000_0001))
+        };
+        let neg_max_denormal_pair = |m: &mut Module, b: usize, un_fn: V| {
+            let ft = m.float();
+            let (x, c6) = (m.undef(ft), m.i32(6));
+            (m.call(b, un_fn, vec![c6, x]), m.f32(0x807f_ffff))
+        };
         let sqrt_pair = |m: &mut Module, b: usize, un_fn: V| {
             let ft = m.float();
             let (u, k1, k2, c24) = (m.undef(ft), m.f32(0x3f80_0000), m.f32(0x4000_0000), m.i32(24));
@@ -3596,13 +3641,16 @@ mod tests {
             (v, v)
         };
         for is_max in [true, false] {
-            for ok_fn in [fabs_pair, abs_mask_pair, sat_ui_pair, same_pair] {
+            for ok_fn in [fabs_pair, abs_mask_pair, sat_abs_ui_pair, neg_normal_pair, same_pair] {
                 let (got32, r32) = build(ok_fn, is_max, true);
                 assert_eq!(got32, Some(r32));
                 let (got64, _) = build(ok_fn, is_max, false);
                 assert_eq!(got64, None);
             }
-            for bad_fn in [sqrt_pair, neg_zero_pair, unknown_pair] {
+            for bad_fn in [
+                sqrt_pair, neg_zero_pair, unknown_pair, sat_ui_pair, neg_denormal_pair,
+                neg_max_denormal_pair,
+            ] {
                 let (got32, _) = build(bad_fn, is_max, true);
                 assert_eq!(got32, None);
             }
@@ -3626,9 +3674,10 @@ mod tests {
             let x = m.bin(b, Bin::Add, u, f1);
             let y = m.bin(b, Bin::Add, u, f2);
             let (sel, mul) = match kind {
-                // 0: sat(x) * ui(v) -> ok
+                // 0: sat(|x|) * ui(v) -> ok
                 0 => {
-                    let a = m.call(b, un_fn, vec![c7, x]);
+                    let ax = m.call(b, un_fn, vec![c6, x]);
+                    let a = m.call(b, un_fn, vec![c7, ax]);
                     let d = m.cast(b, Cast::UiToFp, v, ft);
                     let mul = m.bin(b, Bin::Mul, a, d);
                     let za = m.cmp(b, pred::OEQ, a, pz);
@@ -3661,6 +3710,17 @@ mod tests {
                     let z = m.cmp(b, pred::OEQ, d, pz);
                     (m.select(b, z, pz, mul), mul)
                 }
+                // 5: sat(x) * ui(v) -> MUST NOT fold (which zero Saturate(-0.0) gives is
+                // the host's; -0.0 * ui would then be -0.0 against the legacy +0.0)
+                5 => {
+                    let a = m.call(b, un_fn, vec![c7, x]);
+                    let d = m.cast(b, Cast::UiToFp, v, ft);
+                    let mul = m.bin(b, Bin::Mul, a, d);
+                    let za = m.cmp(b, pred::OEQ, a, pz);
+                    let zb = m.cmp(b, pred::OEQ, d, pz);
+                    let z = m.bin(b, Bin::Or, za, zb);
+                    (m.select(b, z, pz, mul), mul)
+                }
                 // 4: +Inf * fabs(x) -> MUST NOT fold (+Inf * +0.0 = NaN vs +0.0)
                 _ => {
                     let a = m.f32(0x7f80_0000);
@@ -3680,7 +3740,7 @@ mod tests {
             assert_eq!(g32, Some(mul), "kind {ok_kind} wave32");
             assert_eq!(run_local(ok_kind, false).0, None, "kind {ok_kind} wave64");
         }
-        for bad_kind in [2, 3, 4] {
+        for bad_kind in [2, 3, 4, 5] {
             assert_eq!(run_local(bad_kind, true).0, None, "bad kind {bad_kind}");
         }
 
@@ -3697,30 +3757,45 @@ mod tests {
             let (u, pz, neg2, one, nz) = (
                 m.undef(ft), m.f32(0), m.f32(0xc000_0000), m.f32(0x3f80_0000), m.f32(0x8000_0000),
             );
+            // the least and the greatest negative denormal, and the least negative normal
+            let (dmin, dmax, nmin) = (m.f32(0x8000_0001), m.f32(0x807f_ffff), m.f32(0x8080_0000));
+            let c6 = m.i32(6);
             let x = m.bin(b, Bin::Add, u, one);
             let mul = m.bin(b, Bin::Mul, neg2, x);
             let z = m.cmp(b, pred::OEQ, x, pz);
             let sel = m.select(b, z, pz, mul);
             let (c7, c46) = (m.i32(7), m.i32(46));
             match consumer {
+                // sign-of-zero blind
                 0 => { let _ = m.cmp(b, pred::OGT, sel, pz); }
                 1 => { let _ = m.cast(b, Cast::FpToSi, sel, it); }
-                2 => { let _ = m.call(b, un_fn, vec![c7, sel]); }
+                2 => { let _ = m.call(b, un_fn, vec![c6, sel]); }
                 3 => { let _ = m.bin(b, Bin::Add, sel, one); }
                 4 => { let _ = m.call(b, fma_fn, vec![c46, sel, x, one]); }
-                5 => { let _ = m.cast(b, Cast::Bitcast, sel, it); }
-                6 => { let _ = m.bin(b, Bin::Add, sel, nz); }
-                _ => { let _ = m.call(b, fma_fn, vec![c46, x, x, sel]); }
+                5 => { let _ = m.bin(b, Bin::Add, sel, nmin); }
+                6 => { let _ = m.bin(b, Bin::Sub, nmin, sel); }
+                7 => { let _ = m.call(b, fma_fn, vec![c46, sel, x, nmin]); }
+                // not blind
+                8 => { let _ = m.cast(b, Cast::Bitcast, sel, it); }
+                9 => { let _ = m.bin(b, Bin::Add, sel, nz); }
+                10 => { let _ = m.call(b, fma_fn, vec![c46, x, x, sel]); }
+                // Saturate(+0.0) and Saturate(-0.0) may differ
+                11 => { let _ = m.call(b, un_fn, vec![c7, sel]); }
+                // a denormal addend is a signed zero to a host that flushes it
+                12 => { let _ = m.bin(b, Bin::Add, sel, dmin); }
+                13 => { let _ = m.bin(b, Bin::Add, sel, dmax); }
+                14 => { let _ = m.bin(b, Bin::Sub, dmin, sel); }
+                _ => { let _ = m.call(b, fma_fn, vec![c46, sel, x, dmin]); }
             }
             m.terminate(b, Term::Ret);
             let changed = if wave32 { m.fold_zero_sign_blind_legacy_mul() } else { false };
             crate::emit::lower::TEST_HOST_WAVE32.set(old);
             changed
         };
-        for ok_c in 0..=4 {
+        for ok_c in 0..=7 {
             assert!(run_blind(ok_c, true), "blind consumer {ok_c}");
         }
-        for bad_c in 5..=7 {
+        for bad_c in 8..=15 {
             assert!(!run_blind(bad_c, true), "non-blind consumer {bad_c}");
         }
     }
