@@ -672,6 +672,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if to_file {
         if code == EXCEPTION_ACCESS_VIOLATION {
             line(fault_memory());
+            if let Some(bytes) = readable_code(at) {
+                line(format!("  fault code ({}): {bytes}", locate(at)));
+            }
         }
         let said = title_output();
         eprint!("{said}");
@@ -945,6 +948,42 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+/// Reads up to 15 instruction bytes within `at`'s page only when `VirtualQuery`
+/// confirms the page is committed, non-guard, and readable. Never takes a lock
+/// or touches unmapped/execute-only memory.
+fn readable_code(at: usize) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        VirtualQuery,
+    };
+    if at == 0 {
+        return None;
+    }
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries virtual memory metadata without dereferencing `at`.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+        return None;
+    }
+    let readable = matches!(
+        info.Protect & 0xff,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    if !readable {
+        return None;
+    }
+    // SAFETY: `VirtualQuery` confirmed `at`'s page is committed and readable,
+    // and `instruction_bytes` stays strictly within that page.
+    Some(unsafe { instruction_bytes(at) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,5 +1172,20 @@ mod clwb_loop_tests {
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
         assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
         assert_eq!(ctx.0.Rax, 0);
+    }
+
+    #[test]
+    fn readable_code_reads_live_code_and_rejects_unmapped_or_guarded_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        assert_eq!(readable_code(0), None);
+        let live = readable_code(readable_code as *const () as usize).expect("live function page is readable");
+        let bytes: Vec<&str> = live.split_whitespace().collect();
+        assert!((1..=15).contains(&bytes.len()));
+        assert!(bytes.iter().all(|b| b.len() == 2 && u8::from_str_radix(b, 16).is_ok()));
+        // Reserved (uncommitted) page must return None without faulting.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        assert_eq!(readable_code(reserved as usize), None);
+        assert_ne!(unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }, 0);
     }
 }
