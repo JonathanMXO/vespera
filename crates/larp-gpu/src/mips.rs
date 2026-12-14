@@ -2849,13 +2849,20 @@ struct Sparse {
 /// dropped, the one with the fewest bytes taken (the least to move for a
 /// whole heap back).
 fn best_heap(
-    units: impl Iterator<Item = Sparse>, block: u64, part: u64, mut kept: impl FnMut(u64) -> u64,
+    units: impl Iterator<Item = Sparse> + Clone, block: u64, part: u64, mut kept: impl FnMut(u64) -> u64,
 ) -> Option<(u64, u64)> {
-    units
-        .filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size)
-        .filter(|u| u.movable >= u.live || kept(u.unit) >= u.live - u.movable)
-        .min_by_key(|u| (u.live, u.unit))
-        .map(|u| (u.unit, u.live))
+    let candidates = units.filter(|u| u.size == block && u.live > 0 && u.live.saturating_mul(part) <= u.size);
+    let rank = |u: &Sparse| (u.live, u.unit);
+    let first = candidates.clone().min_by_key(rank)?;
+    // The cache index costs a walk of every kept mip. Don't build it for
+    // worse candidates if the sparsest heap can already be emptied.
+    let mut eligible = |u: &Sparse| u.movable >= u.live || kept(u.unit) >= u.live - u.movable;
+    let chosen = if eligible(&first) {
+        first
+    } else {
+        candidates.filter(|u| u.unit != first.unit && eligible(u)).min_by_key(rank)?
+    };
+    Some((chosen.unit, chosen.live))
 }
 
 #[cfg(test)]
@@ -3038,7 +3045,8 @@ impl Mover {
         let mut kept = None;
         let mut live = vec![0; keys.len()];
         crate::texheap::live(&keys, &mut live);
-        let units = keys.into_iter().zip(live).map(|(unit, live)| {
+        // Borrow both slices so cloning the candidate iterator never copies a Vec.
+        let units = keys.iter().copied().zip(live.iter().copied()).map(|(unit, live)| {
             let seen = &self.by_unit[&unit];
             Sparse { unit, size: seen.size, live, movable: seen.shown }
         });
@@ -3358,6 +3366,30 @@ mod mover_tests {
         for part in [2, 4] {
             assert_eq!(super::best_heap(units.into_iter(), BLOCK, part, |_| 0), Some((1, MB)));
             assert_eq!(super::best_heap(units.into_iter().rev(), BLOCK, part, |_| 0), Some((1, MB)));
+        }
+    }
+
+    #[test]
+    fn mover_skips_cache_for_a_clear_winner_and_matches_full_ranking() {
+        let ready = [sparse(1, 3 * MB, MB), sparse(2, MB, MB)];
+        assert_eq!(super::best_heap(ready.into_iter(), BLOCK, 2, |_| panic!()), Some((2, MB)));
+        let mut seed = 41u32;
+        for n in 0..=128 {
+            let mut units = Vec::new();
+            for id in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let live = u64::from((seed >> 16) % 17) * MB;
+                let movable = (u64::from(seed % 11) * MB).min(live);
+                units.push(sparse(id, live, movable));
+            }
+            for part in [2, 4] {
+                let kept = |id: u64| (id % 4) * MB;
+                let expected = units.iter()
+                    .filter(|u| u.live > 0 && u.live * part <= BLOCK && u.movable + kept(u.unit) >= u.live)
+                    .min_by_key(|u| (u.live, u.unit)).map(|u| (u.unit, u.live));
+                assert_eq!(super::best_heap(units.iter().copied(), BLOCK, part, kept), expected);
+                assert_eq!(super::best_heap(units.iter().rev().copied(), BLOCK, part, kept), expected);
+            }
         }
     }
 
