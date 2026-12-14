@@ -296,12 +296,179 @@ impl InstSet {
         self.len -= 1;
     }
 
+    #[cfg(test)]
     #[inline]
     fn clear(&mut self) {
         if self.len > 0 {
             self.slots.fill((0, EMPTY_SLOT));
             self.len = 0;
         }
+    }
+
+    fn get_or_insert_tracked(
+        &mut self,
+        insts: &[Inst],
+        types: &[TypeDef],
+        i: u32,
+        dirty: &mut Vec<u32>,
+    ) -> Lookup {
+        let Some(hash) = inst_key_hash(insts, types, i) else {
+            return Lookup::Unkeyable;
+        };
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let mut idx = (hash as usize) & mask;
+            loop {
+                let (h, cur) = self.slots[idx];
+                if cur == EMPTY_SLOT {
+                    if (self.len + 1) * 10 < self.slots.len() * 7 {
+                        self.slots[idx] = (hash, i);
+                        self.len += 1;
+                        dirty.push(idx as u32);
+                        return Lookup::Inserted(hash);
+                    }
+                    break;
+                }
+                if h == hash && inst_key_eq(insts, types, cur, i) {
+                    return Lookup::Hit(V::Inst(cur));
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.grow();
+        dirty.clear();
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.slots[idx].1 != EMPTY_SLOT {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = (hash, i);
+        self.len += 1;
+        // After a grow, slots may hold entries not tracked in `dirty`;
+        // force a full clear on the next reset by marking dirty as empty while len > 0.
+        Lookup::Inserted(hash)
+    }
+
+    #[inline]
+    fn clear_tracked(&mut self, dirty: &mut Vec<u32>) {
+        if self.len == 0 {
+            return;
+        }
+        if dirty.len() == self.len && dirty.len() * 4 <= self.slots.len() {
+            for idx in dirty.drain(..) {
+                self.slots[idx as usize] = (0, EMPTY_SLOT);
+            }
+        } else {
+            dirty.clear();
+            self.slots.fill((0, EMPTY_SLOT));
+        }
+        self.len = 0;
+    }
+}
+
+/// Reusable open-addressed phi join deduplicator backed by a single flat arena:
+/// zero per-phi heap allocations and O(entries) clear between blocks.
+#[derive(Default)]
+struct PhiSet {
+    arena: Vec<(usize, V)>,
+    entries: Vec<(u64, u32, u32, u32, V)>,
+    slots: Vec<u32>,
+    dirty: Vec<u32>,
+}
+
+impl PhiSet {
+    #[inline]
+    fn clear(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.arena.clear();
+        if self.dirty.len() == self.entries.len() && self.dirty.len() * 4 <= self.slots.len() {
+            for idx in self.dirty.drain(..) {
+                self.slots[idx as usize] = EMPTY_SLOT;
+            }
+        } else {
+            self.dirty.clear();
+            self.slots.fill(EMPTY_SLOT);
+        }
+        self.entries.clear();
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![EMPTY_SLOT; new_cap];
+        self.dirty.clear();
+        for (ei, entry) in self.entries.iter().enumerate() {
+            let mut idx = (entry.0 as usize) & mask;
+            while next[idx] != EMPTY_SLOT {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = ei as u32;
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, ty: u32, incoming: &[(V, usize)], repl: &[Option<V>], here: V) -> Option<V> {
+        let start = self.arena.len();
+        for &(v, from) in incoming {
+            self.arena.push((from, resolve(repl, v)));
+        }
+        let len = incoming.len();
+        let slice = &mut self.arena[start..start + len];
+        if len == 2 {
+            if slice[0] > slice[1] {
+                slice.swap(0, 1);
+            }
+        } else if len > 2 {
+            slice.sort_unstable();
+        }
+        let mut h = FxHasher::default();
+        h.add(u64::from(ty));
+        h.add(len as u64);
+        for &(from, v) in &self.arena[start..start + len] {
+            h.add(from as u64);
+            v.hash(&mut h);
+        }
+        let hash = h.finish();
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let mut idx = (hash as usize) & mask;
+            loop {
+                let ei = self.slots[idx];
+                if ei == EMPTY_SLOT {
+                    if (self.entries.len() + 1) * 10 < self.slots.len() * 7 {
+                        let new_ei = self.entries.len() as u32;
+                        self.entries.push((hash, ty, start as u32, len as u32, here));
+                        self.slots[idx] = new_ei;
+                        self.dirty.push(idx as u32);
+                        return None;
+                    }
+                    break;
+                }
+                let e = self.entries[ei as usize];
+                if e.0 == hash
+                    && e.1 == ty
+                    && e.3 as usize == len
+                    && self.arena[e.2 as usize..(e.2 + e.3) as usize] == self.arena[start..start + len]
+                {
+                    self.arena.truncate(start);
+                    return Some(e.4);
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.grow();
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.slots[idx] != EMPTY_SLOT {
+            idx = (idx + 1) & mask;
+        }
+        let new_ei = self.entries.len() as u32;
+        self.entries.push((hash, ty, start as u32, len as u32, here));
+        self.slots[idx] = new_ei;
+        None
     }
 }
 
@@ -1481,8 +1648,9 @@ impl Module {
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        let mut read_dirty: Vec<u32> = Vec::new();
         let mut facts = Facts::new(self.insts.len());
-        let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        let mut joins = PhiSet::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -1526,7 +1694,7 @@ impl Module {
                 },
                 _ => v,
             };
-            read.clear();
+            read.clear_tracked(&mut read_dirty);
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -1538,22 +1706,9 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
-                    for &(v, from) in incoming {
-                        key.push((from, resolve(&repl, v)));
-                    }
-                    key.sort_unstable();
-                    // The type too: an undefined value of one type is not
-                    // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
-                        Some(&first) => {
-                            repl[p as usize] = Some(first);
-                            changed = true;
-                        }
-                        None => {
-                            joins.insert(key, V::Inst(p));
-                        }
+                    if let Some(first) = joins.get_or_insert(ty.0, incoming, &repl, V::Inst(p)) {
+                        repl[p as usize] = Some(first);
+                        changed = true;
                     }
                 }
             }
@@ -1608,14 +1763,14 @@ impl Module {
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                    && let Lookup::Hit(first) = read.get_or_insert_tracked(&self.insts, &self.types, i, &mut read_dirty)
                 {
                     repl[i as usize] = Some(first);
                     changed = true;
                     continue;
                 }
                 if class == Effect::Writes {
-                    read.clear();
+                    read.clear_tracked(&mut read_dirty);
                 }
                 body[kept] = i;
                 kept += 1;
@@ -2805,5 +2960,100 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    #[test]
+    fn phi_set_matches_hashmap_across_types_edge_orders_and_block_resets() {
+        let mut set = PhiSet::default();
+        let repl: Vec<Option<V>> = vec![None; 64];
+        let mut reference: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        for block in 0..4usize {
+            set.clear();
+            reference.clear();
+            for p in 0..32u32 {
+                let ty = (p % 3) as u32;
+                let incoming: Vec<(V, usize)> = if p % 4 == 0 {
+                    vec![(V::Inst(p % 5), 2), (V::Inst((p + 1) % 5), 1)]
+                } else if p % 4 == 1 {
+                    vec![(V::Inst((p + 1) % 5), 1), (V::Inst(p % 5), 2)]
+                } else if p % 4 == 2 {
+                    vec![(V::Const(0), 3), (V::Const(0), 1), (V::Const(0), 2)]
+                } else {
+                    vec![(V::Inst(p), 4), (V::Inst(p % 7), 1)]
+                };
+                let here = V::Inst(p);
+                let got = set.get_or_insert(ty, &incoming, &repl, here);
+                let mut key: Vec<(usize, V)> = incoming.iter().map(|&(v, f)| (f, v)).collect();
+                key.sort_unstable();
+                key.push((ty as usize, V::Global(u32::MAX)));
+                let expected = match reference.get(&key) {
+                    Some(&first) => Some(first),
+                    None => {
+                        reference.insert(key, here);
+                        None
+                    }
+                };
+                assert_eq!(got, expected, "block {block} phi {p}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for PhiSet vs FxHashMap<Vec<...>>"]
+    fn test40_bench_phi_set() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let repl: Vec<Option<V>> = vec![None; 256];
+        let phis: Vec<(u32, Vec<(V, usize)>)> = (0..64u32)
+            .map(|p| {
+                let ty = p % 2;
+                let inc = if p % 5 == 0 {
+                    vec![(V::Inst(p % 16), 3), (V::Inst((p + 3) % 16), 1), (V::Inst((p + 7) % 16), 2)]
+                } else {
+                    vec![(V::Inst(p % 24), 2), (V::Inst((p + 5) % 24), 1)]
+                };
+                (ty, inc)
+            })
+            .collect();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..13 {
+            for mode in [round % 2, 1 - round % 2] {
+                let t0 = Instant::now();
+                let mut hits = 0usize;
+                if mode == 0 {
+                    let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+                    for _ in 0..2_000 {
+                        joins.clear();
+                        for (idx, (ty, incoming)) in black_box(&phis).iter().enumerate() {
+                            let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                            for &(v, from) in incoming {
+                                key.push((from, resolve(&repl, v)));
+                            }
+                            key.sort_unstable();
+                            key.push((*ty as usize, V::Global(u32::MAX)));
+                            if joins.get(&key).is_some() {
+                                hits += 1;
+                            } else {
+                                joins.insert(key, V::Inst(idx as u32));
+                            }
+                        }
+                    }
+                } else {
+                    let mut joins = PhiSet::default();
+                    for _ in 0..2_000 {
+                        joins.clear();
+                        for (idx, (ty, incoming)) in black_box(&phis).iter().enumerate() {
+                            if joins.get_or_insert(*ty, incoming, &repl, V::Inst(idx as u32)).is_some() {
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+                black_box(hits);
+                times[mode].push(t0.elapsed().as_micros());
+            }
+        }
+        for v in &mut times { v.sort_unstable(); }
+        println!("phi_set 2k*64phis median us: {} -> {}", times[0][6], times[1][6]);
     }
 }
