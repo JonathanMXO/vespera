@@ -455,6 +455,8 @@ mod gpu {
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        /// Words 2 and 3 of a read view's memory (zeros in most tests).
+        tail: [u32; 2],
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -535,6 +537,7 @@ mod gpu {
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
+                        std::ptr::copy_nonoverlapping(t.tail.as_ptr(), q.cast::<u32>().add(2), 2);
                         b.Unmap(0, None);
                         if t.stride == 0 {
                             let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -801,7 +804,7 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, read, tail: [0, 0] };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -1027,7 +1030,7 @@ mod gpu {
             let cs = scalar_heap_pair(hash, true);
             for stride in [0, 4] {
                 let words = [0x1234_5678, 0xabcd_ef01];
-                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride, read: Some(words) };
+                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride, read: Some(words), tail: [0, 0] };
                 let got = run(&host, &cs, &[[0, 0, 0, 64]], Some(typed)).expect("dispatch");
                 assert_eq!(got, [words[1]], "hash {hash:x}, stride {stride}");
             }
@@ -1953,7 +1956,7 @@ mod gpu {
         let vec4 = make(true, 1);
         // Typed slot 2 creates a 4-dword (16 byte) raw SRV with words[0..2] populated.
         // Testing shifts 0, 4, 8, 12, 16 exercises full in-bounds, partial OOB (3, 2, 1 dwords), and full OOB!
-        let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride: 4, read: Some([0x1234_5678, 0xabcd_ef01]) };
+        let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride: 4, read: Some([0x1234_5678, 0xabcd_ef01]), tail: [0, 0] };
         let cases: Vec<[u32; 4]> = [0, 4, 8, 12, 16].into_iter().map(|sh| [sh, 0, 0, 0]).collect();
         let got_scalar = run(&host, &scalar, &cases, Some(typed)).expect("scalar");
         let got_vec4 = run(&host, &vec4, &cases, Some(typed)).expect("vec4");
@@ -1974,5 +1977,126 @@ mod gpu {
         }
         for v in &mut times { v.sort_unstable(); }
         println!("srv_raw_load_vec4_bench median us: scalar {} -> vec4 {}", times[0][4], times[1][4]);
+    }
+
+
+    /// `7a47c41`'s dynamic coalescing on the host: a 2- or 4-dword
+    /// `rawBufferLoad` at a run-time base aligned to its size (8 or 16
+    /// bytes), with the view's shift taken as the translation does
+    /// (`max(off + shift, off)`, then `Shader::op`'s clamp), reads what the
+    /// dword-by-dword loads read, each dword on its own: a view of four
+    /// non-zero words read whole, partly past its end (one to three dwords
+    /// out) and wholly past it, near 2^31 and near the 32-bit wrap. Both
+    /// are checked against the dword-by-dword model too.
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn srv_raw_load_dynamic_aligned_vectors_match_dwords_past_the_view_end() {
+        use super::super::bitcode::{Attr, Bin, Cast, Term};
+        use super::super::shader::Shader;
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        const WORDS: [u32; 4] = [0x1234_5678, 0xabcd_ef01, 0x0bad_f00d, 0x7777_1111];
+        const CLAMP: u32 = 0x7fff_ffc0;
+        // Four dwords from `base` (case word 1), shifted by case word 0, in
+        // chunks of `w`; each dword's bits folded into one result in order.
+        let make = |w: u32| -> HostShader {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let (k0, k4) = (s.m.i32(0), s.m.i32(4));
+            let ud = s.user_data_handle();
+            let cbuf_ret = s.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let row0 = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+            let shift = s.m.extract(b, row0, 0);
+            let base = s.m.extract(b, row0, 1);
+            let k2 = s.m.i32(2);
+            let h_in = s.heap_handle(b, k2, false, false, (11, 0));
+            let h_out = s.heap_handle(b, k0, false, false, (11 | 0x1000, 0));
+            let iu = s.m.undef(i32t);
+            let golden = s.m.i32(0x9e37_79b1);
+            let mut acc = k0;
+            let mut k = 0u32;
+            while k < 4 {
+                let kk = s.m.i32(4 * k);
+                let off = s.m.bin(b, Bin::Add, base, kk);
+                let shifted = s.m.bin(b, Bin::Add, off, shift);
+                let a = s.op(b, "binary.i32", Attr::ReadNone, i32t, 39, &[shifted, off]);
+                let mask = s.m.i8((1u8 << w) - 1);
+                let res = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_in, a, iu, mask, k4]);
+                for lane in 0..w {
+                    let f = s.m.extract(b, res, lane);
+                    let bits = s.m.cast(b, Cast::Bitcast, f, i32t);
+                    let x = s.m.bin(b, Bin::Xor, acc, bits);
+                    acc = s.m.bin(b, Bin::Mul, x, golden);
+                }
+                k += w;
+            }
+            let m1 = s.m.i8(1);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_out, k0, iu, acc, iu, iu, iu, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+            let mut dxil = s.finish();
+            if let Ok(mut val) = super::super::validator::Validator::load(Some(std::path::Path::new(
+                r"D:\GAME_TITLE_DEV\toolchain\dxc\bin\x64\dxil.dll",
+            ))) {
+                val.validate(&mut dxil).expect("valid dxil");
+            }
+            HostShader {
+                stage: crate::native::HwStage::Cs,
+                dxil,
+                user_data: vec![
+                    super::super::UserData { index: 0, slot: 0, root: crate::RootType::Constants, dword: 0 },
+                    super::super::UserData { index: 1, slot: 0, root: crate::RootType::Constants, dword: 1 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            }
+        };
+        // The dword-by-dword model: each dword clamped on its own, read where
+        // all four of its bytes lie in the 16-byte view, else 0.
+        let model = |shift: u32, base: u32| -> u32 {
+            let mut acc = 0u32;
+            for k in 0..4u32 {
+                let off = base.wrapping_add(4 * k);
+                let a = off.wrapping_add(shift).max(off).min(CLAMP);
+                let word = if u64::from(a) + 4 <= 16 && a % 4 == 0 { WORDS[(a / 4) as usize] } else { 0 };
+                acc = (acc ^ word).wrapping_mul(0x9e37_79b1);
+            }
+            acc
+        };
+        let typed = Typed {
+            slot: 2,
+            format: DXGI_FORMAT_R32_TYPELESS,
+            stride: 4,
+            read: Some([WORDS[0], WORDS[1]]),
+            tail: [WORDS[2], WORDS[3]],
+        };
+        let scalar = make(1);
+        for (w, bases) in [
+            (4u32, &[0u32, 16, 0x7fff_ffb0, 0x7fff_fff0, 0x8000_0000, 0xffff_fff0][..]),
+            (2, &[0, 8, 16, 0x7fff_fff8, 0x8000_0000, 0xffff_fff8][..]),
+        ] {
+            let vector = make(w);
+            let cases: Vec<[u32; 4]> = bases
+                .iter()
+                .flat_map(|&base| [0u32, 4, 8, 12, 16].map(|shift| [shift, base, 0, 0]))
+                .collect();
+            let want: Vec<u32> = cases.iter().map(|c| model(c[0], c[1])).collect();
+            let got_scalar = run(&host, &scalar, &cases, Some(typed)).expect("dwords");
+            let got_vector = run(&host, &vector, &cases, Some(typed)).expect("vectors");
+            for (i, c) in cases.iter().enumerate() {
+                assert_eq!(got_scalar[i], want[i], "dwords, shift {:#x} base {:#x}", c[0], c[1]);
+                assert_eq!(got_vector[i], want[i], "w={w}, shift {:#x} base {:#x}", c[0], c[1]);
+            }
+        }
     }
 }
