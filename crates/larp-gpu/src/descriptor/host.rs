@@ -236,6 +236,52 @@ pub(crate) enum By {
     Drain,
 }
 
+// Per submission thread. No clocks on uncontended acquisition and no
+// logging under a descriptor lock. Read/reset at the slot phase boundaries.
+thread_local! {
+    static STRIPE_WAITS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+pub(crate) fn stripe_waits() -> [u64; 3] {
+    STRIPE_WAITS.replace([0; 3])
+}
+
+fn note_stripe_wait(us: u64) {
+    let [n, total, peak] = STRIPE_WAITS.get();
+    STRIPE_WAITS.set([n + 1, total + us, peak.max(us)]);
+}
+
+fn drain_guard(stripe: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    match stripe.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let start = std::time::Instant::now();
+            let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            note_stripe_wait(start.elapsed().as_micros() as u64);
+            guard
+        }
+    }
+}
+
+#[test]
+fn test40_slot_waits_are_local_reset_and_keep_the_guard() {
+    let stripe = Mutex::new(());
+    let guard = drain_guard(&stripe);
+    assert!(stripe.try_lock().is_err());
+    drop(guard);
+    assert_eq!(stripe_waits(), [0; 3]);
+    note_stripe_wait(8);
+    note_stripe_wait(13);
+    std::thread::spawn(|| {
+        assert_eq!(stripe_waits(), [0; 3]);
+        note_stripe_wait(34);
+        assert_eq!(stripe_waits(), [1, 34, 34]);
+    }).join().unwrap();
+    assert_eq!(stripe_waits(), [2, 21, 13]);
+    assert_eq!(stripe_waits(), [0; 3]);
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
@@ -1766,22 +1812,27 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
-        #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        // For a draw, the wait is timed only when another thread holds
-        // the lock.
-        #[cfg(feature = "diagnostics")]
-        let _made_guard = {
-            let free = if for_draw {
-                drawstat::add(drawstat::LOOKED, 1);
-                stripe.try_lock().ok()
-            } else {
-                None
+        let _made_guard = if by == By::Drain && crate::cardzones::times() {
+            drain_guard(stripe)
+        } else {
+            #[cfg(not(feature = "diagnostics"))]
+            let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            // For a draw, the wait is timed only when another thread holds
+            // the lock.
+            #[cfg(feature = "diagnostics")]
+            let _made_guard = {
+                let free = if for_draw {
+                    drawstat::add(drawstat::LOOKED, 1);
+                    stripe.try_lock().ok()
+                } else {
+                    None
+                };
+                free.unwrap_or_else(|| {
+                    let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                    stripe.lock().unwrap_or_else(|e| e.into_inner())
+                })
             };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                stripe.lock().unwrap_or_else(|e| e.into_inner())
-            })
+            _made_guard
         };
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);

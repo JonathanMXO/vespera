@@ -1633,6 +1633,9 @@ struct PrepLap(usize, std::time::Instant);
 
 impl PrepLap {
     fn start(part: usize) -> PrepLap {
+        if matches!(part, PREP_MIP_SLOTS | PREP_DRAIN_SLOTS | PREP_DUE) && crate::cardzones::times() {
+            crate::descriptor::host::stripe_waits();
+        }
         PrepLap(part, std::time::Instant::now())
     }
 }
@@ -1653,6 +1656,11 @@ fn record_prep(part: usize, us: u64) {
             PREP_OPEN_USES => "open buffer writes",
             _ => return,
         };
+        if matches!(part, PREP_MIP_SLOTS | PREP_DRAIN_SLOTS | PREP_DUE) {
+            let [blocked, waited_us, peak_us] = crate::descriptor::host::stripe_waits();
+            tracing::info!(frame = crate::frame::current(), thread = thread_id(), phase, us, blocked, waited_us, peak_us,
+                "descriptor stripe waits in slow phase");
+        }
         tracing::info!(frame = crate::frame::current(), thread = thread_id(), phase, us, "long texture preparation");
     }
 }
