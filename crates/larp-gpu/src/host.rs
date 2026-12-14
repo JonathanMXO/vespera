@@ -8809,74 +8809,87 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut resolved: Vec<MipWaveOp> = Vec::with_capacity(ops.len());
+        for (op_idx, op) in ops.iter().enumerate() {
+            match op {
+                Op::Upload { into, buffer, .. } => {
+                    buffers.push(buffer.clone());
+                    let Some(i) = find(&mut seen, into) else { continue };
+                    resolved.push(MipWaveOp { op: op_idx, from: None, into: i });
+                }
+                Op::Copy { from, into, .. } => {
+                    let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                        continue;
+                    };
+                    resolved.push(MipWaveOp { op: op_idx, from: Some(f), into: i });
+                }
+                Op::Shows { handle, hosted, loaded } => {
+                    let _ = find(&mut seen, hosted);
+                    shows.push((*handle, hosted.clone(), *loaded));
+                }
+            }
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                tex_count(tex::MIP_BARRIERS, 1);
-                                list.ResourceBarrier(&barriers);
-                                barriers.clear();
-                            }
-                            tex_count(tex::MIP_COPIES, copies.len() as u64);
-                            recorded += copies.len() as u64;
-                            tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
-                        Op::Copy { from, into, subresources, moved } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
-                                continue;
-                            };
+                for_each_mip_wave(seen.len(), &resolved, |range| {
+                    for w in &resolved[range.clone()] {
+                        if let Some(f) = w.from {
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                tex_count(tex::MIP_BARRIERS, 1);
-                                list.ResourceBarrier(&barriers);
-                                barriers.clear();
-                            }
-                            tex_count(tex::MIP_COPIES, subresources.len() as u64);
-                            recorded += subresources.len() as u64;
-                            tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
                         }
-                        Op::Shows { handle, hosted, loaded } => {
-                            let _ = find(&mut seen, hosted);
-                            shows.push((*handle, hosted.clone(), *loaded));
+                        move_to(&mut seen, w.into, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                    }
+                    if !barriers.is_empty() {
+                        tex_count(tex::MIP_BARRIERS, 1);
+                        list.ResourceBarrier(&barriers);
+                        barriers.clear();
+                    }
+                    for w in &resolved[range] {
+                        match &ops[w.op] {
+                            Op::Upload { buffer, copies, .. } => {
+                                tex_count(tex::MIP_COPIES, copies.len() as u64);
+                                recorded += copies.len() as u64;
+                                tex_count(tex::MIP_UPLOAD_COPIES, copies.len() as u64);
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[w.into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Copy { subresources, moved, .. } => {
+                                let f = w.from.expect("resolved copy op carries source");
+                                tex_count(tex::MIP_COPIES, subresources.len() as u64);
+                                recorded += subresources.len() as u64;
+                                tex_count(if *moved { tex::MIP_MOVE_COPIES } else { tex::MIP_KEPT_COPIES }, subresources.len() as u64);
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[w.into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[f].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Shows { .. } => {}
                         }
                     }
-                }
+                });
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -17056,6 +17069,115 @@ fn mip_positions_match_linear_drain_through_retries_and_reuse() {
     }
     assert_eq!(seen.len(), 271);
     assert_eq!(index.len(), seen.len());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MipWaveOp {
+    op: usize,
+    from: Option<usize>,
+    into: usize,
+}
+
+/// Splits resolved mip upload/copy operations into minimal conflict-free waves
+/// preserving exact submission order. Two ops share a wave unless a texture is
+/// needed in conflicting copy states (`COPY_SOURCE` vs `COPY_DEST`), allowing
+/// all independent transitions to be submitted in one `ResourceBarrier` call.
+fn for_each_mip_wave(seen_len: usize, resolved: &[MipWaveOp], mut emit: impl FnMut(std::ops::Range<usize>)) {
+    if resolved.is_empty() {
+        return;
+    }
+    // 0 = untouched in current wave, 1 = COPY_SOURCE, 2 = COPY_DEST.
+    let mut wave_state = vec![0u8; seen_len];
+    let mut touched = Vec::new();
+    let mut start = 0usize;
+    for (k, op) in resolved.iter().enumerate() {
+        let conflict = op.from.is_some_and(|f| wave_state[f] == 2)
+            || wave_state[op.into] == 1
+            || op.from == Some(op.into);
+        if conflict && k > start {
+            emit(start..k);
+            for &idx in &touched {
+                wave_state[idx] = 0;
+            }
+            touched.clear();
+            start = k;
+        }
+        if let Some(f) = op.from {
+            if wave_state[f] == 0 {
+                touched.push(f);
+            }
+            wave_state[f] = 1;
+        }
+        if wave_state[op.into] == 0 {
+            touched.push(op.into);
+        }
+        wave_state[op.into] = 2;
+    }
+    if start < resolved.len() {
+        emit(start..resolved.len());
+    }
+}
+
+#[test]
+fn test41_mip_barrier_waves_coalesce_independent_ops_and_preserve_hazards() {
+    // 1. 60 independent copy ops (matching Test #40 heavy frames: 50-67 barrier calls -> 1 wave).
+    let indep: Vec<MipWaveOp> = (0..60)
+        .map(|i| MipWaveOp { op: i, from: Some(2 * i), into: 2 * i + 1 })
+        .collect();
+    let mut waves = Vec::new();
+    for_each_mip_wave(120, &indep, |r| waves.push(r));
+    assert_eq!(waves, vec![0..60]);
+
+    // 2. RAW hazard: Upload(0) -> Copy(0 -> 1) -> Copy(1 -> 2) must split into 3 waves.
+    let raw = [
+        MipWaveOp { op: 0, from: None, into: 0 },
+        MipWaveOp { op: 1, from: Some(0), into: 1 },
+        MipWaveOp { op: 2, from: Some(1), into: 2 },
+    ];
+    waves.clear();
+    for_each_mip_wave(3, &raw, |r| waves.push(r));
+    assert_eq!(waves, vec![0..1, 1..2, 2..3]);
+
+    // 3. WAR hazard: Copy(0 -> 1) then Upload(0) must split; shared source Copy(0 -> 1), Copy(0 -> 2) merges.
+    let mixed = [
+        MipWaveOp { op: 0, from: Some(0), into: 1 },
+        MipWaveOp { op: 1, from: Some(0), into: 2 }, // same source 0: no conflict
+        MipWaveOp { op: 2, from: None, into: 3 },    // disjoint dest 3: no conflict
+        MipWaveOp { op: 3, from: None, into: 0 },    // WAR on 0: must flush wave
+        MipWaveOp { op: 4, from: None, into: 0 },    // same dest 0: no conflict
+    ];
+    waves.clear();
+    for_each_mip_wave(4, &mixed, |r| waves.push(r));
+    assert_eq!(waves, vec![0..3, 3..5]);
+
+    // 4. Verify state-machine equivalence and zero duplicate barriers within any wave.
+    let mut state = vec![0u8; 4]; // 0 = rest, 1 = COPY_SRC, 2 = COPY_DST
+    let mut barrier_calls = 0usize;
+    for range in &waves {
+        let mut batch = std::collections::HashSet::new();
+        for w in &mixed[range.clone()] {
+            if let Some(f) = w.from
+                && state[f] != 1
+            {
+                assert!(batch.insert(f), "duplicate barrier on resource {f} in one wave");
+                state[f] = 1;
+            }
+            if state[w.into] != 2 {
+                assert!(batch.insert(w.into), "duplicate barrier on resource {} in one wave", w.into);
+                state[w.into] = 2;
+            }
+        }
+        if !batch.is_empty() {
+            barrier_calls += 1;
+        }
+        for w in &mixed[range.clone()] {
+            if let Some(f) = w.from {
+                assert_eq!(state[f], 1);
+            }
+            assert_eq!(state[w.into], 2);
+        }
+    }
+    assert_eq!(barrier_calls, 2);
 }
 
 pub(crate) fn transition(
