@@ -1162,8 +1162,24 @@ pub(crate) struct Evaluation {
     pub(crate) render: [u32; 2],
     pub(crate) jitter: [f32; 2],
     pub(crate) motion: [f32; 2],
+    pub(crate) output: [u32; 2],
+    pub(crate) frame_ms: f32,
     pub(crate) exposure: f32,
     pub(crate) texture: bool,
+}
+
+// NGX uses unity for a missing scale or pre-exposure. Record the
+// actual NGX inputs. FSR and frame generation keep their own contract.
+fn ngx_scale(value: f32) -> f32 {
+    if value == 0.0 { 1.0 } else { value }
+}
+
+#[test]
+fn test40_ngx_sample_matches_submitted_bits() {
+    for v in [0., -0., -1120., 624., 1e-5, f32::INFINITY, f32::from_bits(0x7fc02345)] {
+        let expected = if v == 0.0 { 1.0f32 } else { v };
+        assert_eq!(ngx_scale(v).to_bits(), expected.to_bits());
+    }
 }
 
 static RECENT: Mutex<[Option<Evaluation>; 4]> = Mutex::new([None; 4]);
@@ -1184,7 +1200,8 @@ pub(crate) fn screenshot_history(frame: u64) {
     for e in snapshot.into_iter().flatten() {
         tracing::info!(frame, backend = e.backend, token = e.token, dispatch = e.dispatch, reset = e.reset, requested = e.requested,
             render = ?e.render, jitter = ?e.jitter, motion = ?e.motion, pre_exposure = e.exposure,
-            exposure_texture = e.texture, "screenshot: recent upscaler evaluation");
+            output = ?e.output, frame_ms = e.frame_ms, exposure_texture = e.texture,
+            "screenshot: recent upscaler evaluation");
     }
 }
 
@@ -1765,6 +1782,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let requested = reset;
+        let ngx_motion = scale.map(ngx_scale);
+        let ngx_exposure = ngx_scale(pre_exposure);
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1785,13 +1804,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", ngx_motion[0]);
+            map.set_f32(c"MV.Scale.Y", ngx_motion[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", ngx_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
@@ -1810,7 +1829,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 note_evaluation(Evaluation {
                     backend: "DLSS",
                     token: crate::frame::current(), dispatch, reset, requested, render, jitter,
-                    motion: scale, exposure: pre_exposure, texture: exposure.is_some(),
+                    motion: ngx_motion, exposure: ngx_exposure, texture: exposure.is_some(), output: upscale, frame_ms,
                 });
             }
             code = FFX_OK;

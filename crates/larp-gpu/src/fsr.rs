@@ -417,12 +417,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
+        // Fixed seven-element FFX ABI. Store transitions by slot, keeping
+        // identical barrier order in both directions without a heap list.
+        let moved: [Option<(u32, u32)>; 7] = std::array::from_fn(|i| {
+            (!named[i].is_null() && crate::resource::host_side(named[i]).is_some()
+                && title.resources[i].state & needs(i) == 0)
+                .then(|| (legacy_state(title.resources[i].state), legacy_state(needs(i))))
+        });
+        for (i, from, to) in transition_slots(&moved) {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
         let host: [_; 7] = std::array::from_fn(|i| match i {
@@ -437,7 +439,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if moved[i].is_some() { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -471,6 +473,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     backend: runtime.library.name(), token: crate::frame::current(), dispatch,
                     reset, requested: title.reset != 0, render: d.render, jitter: d.jitter,
                     motion: d.vectors_scale, exposure: d.pre_exposure, texture: host[3].is_some(),
+                    output: d.upscale, frame_ms: d.frame_ms,
                 });
             }
             result = Some(status);
@@ -485,7 +488,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for (i, from, to) in transition_slots(&moved) {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
@@ -545,9 +548,22 @@ pub(crate) fn report(frames: f64) -> String {
 }
 
 
+fn transition_slots(moved: &[Option<(u32, u32)>; 7]) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
+    moved.iter().enumerate().filter_map(|(i, &slot)| slot.map(|(from, to)| (i, from, to)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn test40_fsr_transition_table_keeps_all_masks_in_title_order() {
+        for mask in 0..128u32 {
+            let moved = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some((i as u32, 7)));
+            let old: Vec<_> = (0..7).filter(|&i| mask & (1 << i) != 0).map(|i| (i, i as u32, 7)).collect();
+            assert_eq!(super::transition_slots(&moved).collect::<Vec<_>>(), old);
+        }
+    }
 
     #[test]
     fn fsr_history_recovers_once_after_missing_inputs_or_failed_evaluation() {
