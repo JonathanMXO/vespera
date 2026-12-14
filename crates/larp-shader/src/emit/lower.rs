@@ -7011,12 +7011,27 @@ impl<'a> Lower<'a> {
         let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
-        let mut any = own;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
-            any = self.s.m.bin(c, Bin::Or, any, read);
-        }
+        let any = if self.max_shift
+            && (surface_offsets(super::by_hash::current_hash())
+                || city_draw(super::by_hash::current_hash()))
+        {
+            // Two orthogonal quad exchanges (across X then across Y) OR all
+            // four lanes of a 2x2 quad in 2 quad ops instead of 4 quadReadLaneAt.
+            let k0 = self.s.m.i8(0);
+            let across_x = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[own, k0]);
+            let row = self.s.m.bin(c, Bin::Or, own, across_x);
+            let k1 = self.s.m.i8(1);
+            let across_y = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[row, k1]);
+            self.s.m.bin(c, Bin::Or, row, across_y)
+        } else {
+            let mut any = own;
+            for n in 0..4 {
+                let kn = self.s.m.i32(n);
+                let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
+                any = self.s.m.bin(c, Bin::Or, any, read);
+            }
+            any
+        };
         let z = self.s.m.i32(0);
         let q = self.s.m.cmp(c, pred::NE, any, z);
         LIVE_QUADS.with(|n| n.set([n.get()[0] + 1, n.get()[1]]));

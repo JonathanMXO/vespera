@@ -1712,4 +1712,110 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    #[test]
+    fn quad_live_across_xy_matches_four_lane_reads_for_all_quad_masks() {
+        for live_mask in 0u8..16 {
+            for helper_mask in 0u8..16 {
+                let own = [0u8, 1, 2, 3].map(|l| u32::from(((live_mask >> l) & 1) != 0 && ((helper_mask >> l) & 1) == 0));
+                let reference = [0usize, 1, 2, 3].map(|l| (own[l] | own[0] | own[1] | own[2] | own[3]) != 0);
+                let row = [0usize, 1, 2, 3].map(|l| own[l] | own[l ^ 1]);
+                let across = [0usize, 1, 2, 3].map(|l| (row[l] | row[l ^ 2]) != 0);
+                assert_eq!(across, reference, "live={live_mask:#x} helper={helper_mask:#x}");
+            }
+        }
+        // Wave32 profiled pixel shaders (foliage, vehicle, ped) are gated; wave64 & unlisted stay unchanged.
+        for hash in [0x64ea_0f34_28db_6a24u64, 0x3b8e_20bf_bc47_af72, 0xa0f0_a3c9_7bd2_074d] {
+            assert!(lower::surface_offsets(hash) || lower::city_draw(hash));
+        }
+        assert!(!lower::surface_offsets(0) && !lower::city_draw(0));
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12"]
+    fn quad_live_across_xy_matches_quad_read_lane_at_on_hardware() {
+        use super::super::bitcode::{Attr, Bin, Cast, Term, pred};
+        use super::super::shader::{Shader, USER_DATA_SPACE, flags};
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        // Verify all 16 4-bit quad masks (mask in 0..16 passed via user_data[0]) on RTX 4050.
+        let make = |use_quad_op: bool| -> HostShader {
+            let mut s = Shader::new(false);
+            s.threads = Some([4, 1, 1]);
+            s.flags |= flags::WAVE_OPS;
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+            let (b0, b1) = (s.m.i8(0), s.m.i8(1));
+            let gid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+            // Read quad mask from user-data dword 0 (cases[i][0]).
+            let ud = s.user_data_handle();
+            let cbuf_ret = s.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let row0 = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+            let mask_in = s.m.extract(b, row0, 0);
+            let shifted = s.m.bin(b, Bin::LShr, mask_in, gid);
+            let own = s.m.bin(b, Bin::And, shifted, k1);
+            let any = if use_quad_op {
+                let ax = s.op(b, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[own, b0]);
+                let row = s.m.bin(b, Bin::Or, own, ax);
+                let ay = s.op(b, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[row, b1]);
+                s.m.bin(b, Bin::Or, row, ay)
+            } else {
+                let mut a = own;
+                for n in 0..4u32 {
+                    let kn = s.m.i32(n);
+                    let r = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[own, kn]);
+                    a = s.m.bin(b, Bin::Or, a, r);
+                }
+                a
+            };
+            let nz = s.m.cmp(b, pred::NE, any, k0);
+            let bit = s.m.cast(b, Cast::ZExt, nz, i32t);
+            // Pack all 4 lanes' results into a 4-bit mask so every lane is verified.
+            let pos = s.m.bin(b, Bin::Shl, bit, gid);
+            let ax2 = s.op(b, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[pos, b0]);
+            let r2 = s.m.bin(b, Bin::Or, pos, ax2);
+            let ay2 = s.op(b, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[r2, b1]);
+            let packed = s.m.bin(b, Bin::Or, r2, ay2);
+            let h_out = s.heap_handle(b, k0, false, false, (11 | 0x1000, 0));
+            let iu = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let al = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_out, k0, iu, packed, iu, iu, iu, m1, al]);
+            s.m.terminate(b, Term::Ret);
+            let mut dxil = s.finish();
+            if let Ok(mut val) = super::super::validator::Validator::load(Some(std::path::Path::new(
+                r"D:\GAME_TITLE_DEV\toolchain\dxc\bin\x64\dxil.dll",
+            ))) {
+                val.validate(&mut dxil).expect("valid dxil");
+            }
+            let _ = USER_DATA_SPACE;
+            HostShader {
+                stage: crate::native::HwStage::Cs,
+                dxil,
+                user_data: vec![
+                    super::super::UserData { index: 0, slot: 0, root: crate::RootType::Constants, dword: 0 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            }
+        };
+        let s_old = make(false);
+        let s_new = make(true);
+        let cases: Vec<[u32; 4]> = (0u32..16).map(|m| [m, 0, 0, 0]).collect();
+        let expected: Vec<u32> = (0u32..16).map(|m| if m != 0 { 0b1111 } else { 0 }).collect();
+        let got_old = run(&host, &s_old, &cases, None).expect("old dispatch");
+        let got_new = run(&host, &s_new, &cases, None).expect("new dispatch");
+        assert_eq!(got_old, expected, "quadReadLaneAt");
+        assert_eq!(got_new, expected, "quadOp");
+    }
 }
