@@ -673,8 +673,62 @@ pub(crate) fn resident() -> [u64; 4] {
         let [compute, first_c, back_c] = COMPUTE_USE.take();
         tracing::info!(period, graphics, first_g, back_g, compute, first_c, back_c,
             "pipelines: distinct ready in memory interval, first-ever and returning after a gap");
+        let [[held_g, never_g, idle_g], [held_c, never_c, idle_c]] = census(period);
+        tracing::info!(period, held_g, never_g, idle_g, held_c, never_c, idle_c, idle_intervals = IDLE_INTERVALS,
+            "pipelines: held now, of them never asked for this run, and asked but not ready for idle_intervals or more");
     }
     [&KEPT_FOR_DRAWS, &KEPT_COMPUTE, &RELEASED, &PRESSED_RELEASED].map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Memory intervals ([`resident`]) a held pipeline no draw or dispatch had ready for counts
+/// as idle in the [`census`].
+const IDLE_INTERVALS: u32 = 10;
+
+/// A held pipeline as the [`census`] counts it: 0 ready within [`IDLE_INTERVALS`] of `period`,
+/// 1 asked for this run and not ready since, 2 never asked for this run.
+fn idle_class(asked: u64, used_period: u32, period: u32) -> usize {
+    if asked == u64::MAX {
+        2
+    } else if period.saturating_sub(used_period) >= IDLE_INTERVALS {
+        1
+    } else {
+        0
+    }
+}
+
+/// Under `LARP_CARD_TIMES`, once a memory line: the host pipelines held now (made and not
+/// released), graphics and compute, each as [held, never asked for this run, asked and idle].
+/// Test 40 held 5,128 graphics pipelines and 2,682 compute ones from its second minute to its
+/// end, while the card's memory no pool names grew 0.09 MB a pipeline and the card stood
+/// 0.5 to 1.6 GB over its budget: how many of them the run never used is what a release of
+/// the ones kept by guess would give back.
+fn census(period: u32) -> [[u64; 3]; 2] {
+    let mut n = [[0u64; 3]; 2];
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    for p in shared.iter().flat_map(|m| m.values()) {
+        if !p.made.get().is_some_and(Option::is_some) {
+            continue;
+        }
+        let kind = &mut n[usize::from(p.computes())];
+        kind[0] += 1;
+        let class = idle_class(p.asked.load(Ordering::Relaxed), p.used_period.load(Ordering::Relaxed), period);
+        if class != 0 {
+            kind[class] += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn census_tells_never_asked_from_idle_and_recent() {
+    assert_eq!(idle_class(u64::MAX, 0, 50), 2);
+    assert_eq!(idle_class(u64::MAX, 49, 50), 2);
+    assert_eq!(idle_class(7, 0, IDLE_INTERVALS), 1);
+    assert_eq!(idle_class(7, 1, IDLE_INTERVALS), 0);
+    assert_eq!(idle_class(7, 40, 50), 1);
+    assert_eq!(idle_class(7, 41, 50), 0);
+    // A use stamped after the period the census reads (a draw racing the line) is recent.
+    assert_eq!(idle_class(7, 51, 50), 0);
 }
 
 /// Sets the startup policy before any host pipelines are created.
