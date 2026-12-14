@@ -2444,12 +2444,91 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+static LINGER: Mutex<Retirement<Arc<Hosted>>> = Mutex::new(Retirement::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
 /// range's last view and its free (`g_frame_render_counter + 2`).
 const LINGER_FRAMES: u64 = 2;
+
+// Both bounds are necessary, never sufficient. A slot that passes them
+// still has to pass the original per-slot fence, age and hold checks.
+struct Retirement<T> {
+    slots: Vec<(u64, u64, u64, T)>,
+    earliest: u64,
+    oldest: u64,
+}
+
+impl<T> Retirement<T> {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), earliest: u64::MAX, oldest: u64::MAX }
+    }
+
+    fn append(&mut self, number: u64, batch: Vec<(u64, T)>, frame: impl Fn() -> u64) {
+        self.earliest = self.earliest.min(number);
+        self.slots.reserve(batch.len());
+        for (handle, hosted) in batch {
+            let since = frame();
+            self.oldest = self.oldest.min(since);
+            self.slots.push((number, since, handle, hosted));
+        }
+    }
+
+    fn ready(&self, finished: u64, frame: u64) -> bool {
+        self.earliest <= finished && frame.saturating_sub(self.oldest) >= LINGER_FRAMES
+    }
+
+    fn take(&mut self, finished: u64, frame: u64, held: impl Fn(&u64) -> bool) -> Vec<(u64, T)> {
+        let mut over = Vec::new();
+        let mut i = 0;
+        self.earliest = u64::MAX;
+        self.oldest = u64::MAX;
+        while i < self.slots.len() {
+            let (number, since, handle, _) = &self.slots[i];
+            if *number <= finished && frame.saturating_sub(*since) >= LINGER_FRAMES && !held(handle) {
+                let (_, _, handle, hosted) = self.slots.swap_remove(i);
+                over.push((handle, hosted));
+            } else {
+                self.earliest = self.earliest.min(*number);
+                self.oldest = self.oldest.min(*since);
+                i += 1;
+            }
+        }
+        over
+    }
+}
+
+#[test]
+fn test40_retirement_keeps_swapped_slots_fences_frames_and_holds() {
+    let mut q = Retirement::new();
+    let mut reference = Vec::new();
+    for step in 0..2048u64 {
+        if step < 2000 {
+            let n = step % 17;
+            let batch: Vec<_> = (0..n).map(|i| ((step + i) % 29, step * 32 + i)).collect();
+            reference.extend(batch.iter().map(|&(h, v)| (step, step / 9, h, v)));
+            q.append(step, batch, || step / 9);
+        }
+        let done = step.saturating_sub(step % 7);
+        let frame = step / 9;
+        let held = |h: &u64| step < 2000 && (step + h) % 5 == 0;
+        let mut want = Vec::new();
+        let mut i = 0;
+        while i < reference.len() {
+            let (n, since, h, _) = reference[i];
+            if done >= n && frame >= since + LINGER_FRAMES && !held(&h) {
+                let (_, _, h, v) = reference.swap_remove(i);
+                want.push((h, v));
+            } else {
+                i += 1;
+            }
+        }
+        let got = if q.ready(done, frame) { q.take(done, frame, held) } else { Vec::new() };
+        assert_eq!(got, want);
+        assert_eq!(q.slots, reference);
+    }
+    assert!(q.slots.is_empty());
+}
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2461,10 +2540,13 @@ const LINGER_FRAMES: u64 = 2;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
-    add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
-    LINGERING.fetch_add(1, Relaxed);
+pub(crate) fn linger(batch: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if batch.is_empty() { return; }
+    let count = batch.len() as u64;
+    add(LINGER_BEGUN, count);
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    all.append(number, batch, crate::frame::current);
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -2480,27 +2562,15 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     }
     let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
-    let mut over = Vec::new();
-    {
+    let mut over = {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
-        // A freed slot held on it stays until its hold ends ([`freed_held`]).
+        if !all.ready(finished, frame) { return Vec::new(); }
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
-        let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
-        let mut i = 0;
-        while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
-            } else {
-                i += 1;
-            }
-        }
-    }
+        all.take(finished, frame, |handle| {
+            holding.as_ref().is_some_and(|h| h.contains_key(handle))
+                || freed_holding.as_ref().is_some_and(|f| f.contains_key(handle))
+        })
+    };
     drop(holding);
     if over.is_empty() {
         return over;

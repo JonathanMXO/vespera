@@ -8385,9 +8385,7 @@ impl Host {
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, uploads: PrepLap) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
-        }
+        crate::texevents::linger(drained.unbind, number);
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
