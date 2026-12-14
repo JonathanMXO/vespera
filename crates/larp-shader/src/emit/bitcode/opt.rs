@@ -903,25 +903,47 @@ impl Module {
     // Possible one bits, hence also a conservative unsigned upper bound.
     // Look back at most two instructions. Unknowns retain all bits.
     fn possible_bits(&self, v: V, depth: u8, packed: bool) -> u32 {
+        if let Some((32, n)) = self.int_k(v) {
+            return n as u32;
+        }
         if depth == 0 {
             return u32::MAX;
         }
-        if let V::Inst(i) = v
-            && let Op::Bin(op @ (Bin::And | Bin::Shl | Bin::LShr), x, k) = self.insts[i as usize].op
-            && let Some((32, n)) = self.int_k(k)
-        {
-            return shifted_bits(op, self.possible_bits(x, depth - 1, packed), n as u32);
-        }
-        // A non-power-of-two cap can still admit *any* lower bit.
-        if packed
-            && let V::Inst(i) = v
-            && let Op::Call(f, args) = &self.insts[i as usize].op
-            && self.funcs[*f as usize].name == "dx.op.binary.i32"
-            && let &[code, _, cap] = args.as_slice()
-            && self.int_k(code) == Some((32, 40))
-            && let Some((32, limit)) = self.int_k(cap)
-        {
-            return low_mask(limit as u32);
+        if let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Bin(op @ (Bin::And | Bin::Shl | Bin::LShr), x, k) => {
+                    if let Some((32, n)) = self.int_k(k) {
+                        return shifted_bits(op, self.possible_bits(x, depth - 1, packed), n as u32);
+                    }
+                }
+                Op::Bin(Bin::Or, a, b) if packed => {
+                    return self.possible_bits(a, depth - 1, packed)
+                        | self.possible_bits(b, depth - 1, packed);
+                }
+                Op::Select(_, a, b) if packed => {
+                    return self.possible_bits(a, depth - 1, packed)
+                        | self.possible_bits(b, depth - 1, packed);
+                }
+                Op::Cast(Cast::ZExt, x) if packed => {
+                    if let Some(bits) = self.int_bits(self.type_of(x))
+                        && bits < 32
+                    {
+                        return mask(bits) as u32;
+                    }
+                }
+                // A non-power-of-two cap can still admit *any* lower bit.
+                Op::Call(f, ref args)
+                    if packed && self.funcs[f as usize].name == "dx.op.binary.i32" =>
+                {
+                    if let &[code, _, cap] = args.as_slice()
+                        && self.int_k(code) == Some((32, 40))
+                        && let Some((32, limit)) = self.int_k(cap)
+                    {
+                        return low_mask(limit as u32);
+                    }
+                }
+                _ => {}
+            }
         }
         u32::MAX
     }
@@ -2112,6 +2134,70 @@ mod tests {
         }
         assert_eq!(shifted_bits(Bin::LShr, 1, 32), u32::MAX);
         assert_eq!(shifted_bits(Bin::AShr, 1, 31), u32::MAX);
+    }
+
+    #[test]
+    fn possible_bits_tracks_constants_zext_or_and_select_without_relaxing_unknowns() {
+        use super::super::super::lower::TEST_HOST_WAVE32;
+        let run_case = |hash: u64, wave32: bool| {
+            let _h = super::super::super::by_hash::enter_hash(hash);
+            let old = TEST_HOST_WAVE32.replace(Some(wave32));
+            let mut m = Module::default();
+            let b = m.new_block();
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let ptr = m.global("out", i32t, 3);
+            let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let umin_fn = m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+            let (op40, cap) = (m.i32(40), m.i32(0x7fff_ffc0));
+            let (k16, kbig, m16, m8) = (m.i32(16), m.i32(0x8000_0000), m.i32(0xffff), m.i32(0xff));
+            // 1) UMin(16, 0x7fffffc0) -> 16; UMin(0x80000000, 0x7fffffc0) stays.
+            let c_ok = m.call(b, umin_fn, vec![op40, k16, cap]);
+            let c_hi = m.call(b, umin_fn, vec![op40, kbig, cap]);
+            // 2) ZExt(i1) & 0xffff -> ZExt(i1).
+            let cond = m.undef(i1t);
+            let zext = m.cast(b, Cast::ZExt, cond, i32t);
+            let zext_and = m.bin(b, Bin::And, zext, m16);
+            // 3) Select(cond, x & 0xff, 16) & 0xffff -> Select(...), while unknown stays masked.
+            let x = m.load(b, ptr);
+            let low = m.bin(b, Bin::And, x, m8);
+            let sel_narrow = m.select(b, cond, low, k16);
+            let sel_narrow_and = m.bin(b, Bin::And, sel_narrow, m16);
+            let sel_wide = m.select(b, cond, x, k16);
+            let sel_wide_and = m.bin(b, Bin::And, sel_wide, m16);
+            // 4) ((x & 0xff) | 0x100) & 0xffff -> (x & 0xff) | 0x100.
+            let k256 = m.i32(0x100);
+            let or_narrow = m.bin(b, Bin::Or, low, k256);
+            let or_narrow_and = m.bin(b, Bin::And, or_narrow, m16);
+            for v in [c_ok, c_hi, zext_and, sel_narrow_and, sel_wide_and, or_narrow_and] {
+                m.store(b, ptr, v);
+            }
+            m.terminate(b, Term::Ret);
+            m.optimise(ALL);
+            TEST_HOST_WAVE32.set(old);
+            let stored: Vec<V> = m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&i| match m.insts[i as usize].op {
+                    Op::Store(_, v) => Some(v),
+                    _ => None,
+                })
+                .collect();
+            (m, stored, [k16, c_hi, zext, sel_narrow, sel_wide_and, or_narrow])
+        };
+        // Profiled wave32 (3b8e): all 4 safe folds fire; high const UMin and wide Select stay.
+        let (m32, stored32, exp32) = run_case(0x3b8e_20bf_bc47_af72, true);
+        assert_eq!(stored32[0], exp32[0]); // UMin(16, cap) -> 16
+        assert_eq!(stored32[1], exp32[1]); // UMin(0x8000_0000, cap) kept
+        assert_eq!(stored32[2], exp32[2]); // ZExt(i1) & 0xffff -> ZExt(i1)
+        assert_eq!(stored32[3], exp32[3]); // Select(narrow, 16) & 0xffff -> Select
+        assert_eq!(stored32[4], exp32[4]); // Select(unknown, 16) & 0xffff kept
+        assert_eq!(stored32[5], exp32[5]); // ((x & 0xff) | 0x100) & 0xffff -> Or
+        let _ = m32;
+        // Wave64 must NOT activate narrow folds.
+        let (_, stored64, exp64) = run_case(0x3b8e_20bf_bc47_af72, false);
+        assert_ne!(stored64[0], exp64[0]);
+        assert_ne!(stored64[2], exp64[2]);
     }
 
     use std::collections::HashMap;
