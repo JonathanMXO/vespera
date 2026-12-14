@@ -865,6 +865,10 @@ fn answers(key: u64, generation: u32) -> bool {
 /// pairs in order, so a change looks in each size only at the starts that
 /// can reach it.
 struct Ranged<K, T> {
+    // Bit (class - 1) if this size can intersect an address below or
+    // above the synthetic handle base. Supersets are safe: near and the
+    // exact interval check still decide. Clear when a class empties.
+    sizes: [u64; 2],
     by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
     by_start: Vec<BTreeSet<(u64, K)>>,
     /// Per class, the blocks of 2^class bytes a range of the class touches
@@ -878,7 +882,7 @@ struct Ranged<K, T> {
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged { sizes: [0; 2], by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
     }
 }
 
@@ -902,6 +906,9 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             self.by_start.resize_with(class + 1, BTreeSet::new);
         }
         self.by_start[class].insert((from, id));
+        let bit = 1 << (class - 1);
+        if from < crate::mips::HANDLE { self.sizes[0] |= bit; }
+        if to > crate::mips::HANDLE { self.sizes[1] |= bit; }
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -915,6 +922,11 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         let (with, from, to) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
         self.by_start[class].remove(&(from, id));
+        if self.by_start[class].is_empty() {
+            let keep = !(1u64 << (class - 1));
+            self.sizes[0] &= keep;
+            self.sizes[1] &= keep;
+        }
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             if let Some(n) = self.near.get_mut(&(class, block)) {
@@ -934,10 +946,17 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
-            if starts.is_empty() {
-                continue;
-            }
+        let mut sizes = if end <= crate::mips::HANDLE {
+            self.sizes[0]
+        } else if start >= crate::mips::HANDLE {
+            self.sizes[1]
+        } else {
+            self.sizes[0] | self.sizes[1]
+        };
+        while sizes != 0 {
+            let class = sizes.trailing_zeros() as usize + 1;
+            sizes &= sizes - 1;
+            let starts = &self.by_start[class];
             // (A range that meets the change shares an address with it, so
             // a block of the class: one counted in `near`.)
             let (first, last) = Self::blocks(class, start, end);
@@ -963,6 +982,44 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         self.by_id.len()
     }
 }
+#[test]
+fn test40_mip_and_buffer_changes_match_full_scan_across_boundary_and_reuse() {
+    let base = crate::mips::HANDLE;
+    let mut ranged = Ranged::<u64, u32>::default();
+    let mut reference = std::collections::BTreeMap::new();
+    for step in 0..1024u32 {
+        let id = u64::from(step % 53);
+        if step % 7 == 0 {
+            ranged.remove(id);
+            reference.remove(&id);
+        } else {
+            let (a, b) = match step % 6 {
+                0 => (base - 1, base),
+                1 => (base, base + 1),
+                2 => (base - 5, base + 6),
+                3 => (0, u64::MAX),
+                4 => (1 << 18, 1 << 22),
+                _ => (base + id, base + id + 1),
+            };
+            ranged.insert(id, step, a, b);
+            reference.insert(id, (step, a, b));
+        }
+        for (lo, hi) in [(0, 1), (base - 3, base), (base, base + 1), (base - 1, base + 1),
+            (base + id, base + id + 1), (u64::MAX - 1, u64::MAX), (0, u64::MAX)]
+        {
+            let mut got = Vec::new();
+            ranged.meeting(lo, hi, |i, &v| got.push((i, v)));
+            let mut expected: Vec<_> = reference.iter().filter_map(|(&i, &(v, a, b))| {
+                (lo < b && hi > a).then_some((Ranged::<u64, u32>::class(a, b), a, i, v))
+            }).collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected.into_iter().map(|(_, _, i, v)| (i, v)).collect::<Vec<_>>());
+        }
+    }
+    for &id in reference.keys() { ranged.remove(id); }
+    assert_eq!(ranged.sizes, [0, 0]);
+}
+
 /// The table's kept views with a range: by entry index, with the generation
 /// the view answers.
 static RANGED: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
