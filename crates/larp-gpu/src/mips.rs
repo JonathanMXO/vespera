@@ -2772,12 +2772,55 @@ fn foreground_first(mut pace: Pace, waiting: u64) -> Pace {
     pace
 }
 
-/// The texture copies a move of a texture of `shape` records: every level
-/// of every slice (a volume's one).
-fn move_copies(shape: &Shape) -> usize {
+fn resident_range((base, held): (u32, u32), end: u32) -> std::ops::Range<u32> {
+    base.max(held)..end
+}
+
+fn move_layout(shape: &Shape) -> (std::ops::Range<u32>, u32) {
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    layout.desc.mips as usize * slices as usize
+    (resident_range(shape.levels(), layout.desc.mips), slices)
+}
+
+// Source and replacement have the same shape. A missing resident
+// subresource invalidates the move, never the original visible texture.
+fn complete_move(
+    levels: std::ops::Range<u32>, slices: u32, mut pair: impl FnMut(u32, u32) -> Option<(u32, u32)>,
+) -> Option<Vec<(u32, u32)>> {
+    let copies = levels.len().checked_mul(slices as usize)?;
+    if copies == 0 {
+        return None;
+    }
+    let mut result = Vec::with_capacity(copies.min(HURRY_MOVE_COPIES_MOST));
+    for level in levels {
+        for slice in 0..slices {
+            result.push(pair(level, slice)?);
+        }
+    }
+    Some(result)
+}
+
+#[test]
+fn compaction_only_exchanges_complete_resident_ranges() {
+    for end in 0..=16 {
+        for held in 0..=end + 1 {
+            for base in [0, 1, held] {
+                for slices in [1, 6, 12] {
+                    let levels = resident_range((base, held), end);
+                    let expected: Vec<_> = (0..end).filter(|&i| i >= held && i >= base)
+                        .flat_map(|i| (0..slices).map(move |s| (i, s))).collect();
+                    let copies = complete_move(levels.clone(), slices, |i, s| Some((i, s)));
+                    assert_eq!(copies.is_none(), expected.is_empty());
+                    assert_eq!(copies.unwrap_or_default(), expected);
+                    if let Some(&missing) = expected.get(expected.len() / 2) {
+                        assert!(complete_move(levels, slices, |i, s|
+                            ((i, s) != missing).then_some((i, s))).is_none());
+                    }
+                }
+            }
+        }
+    }
+    assert!(complete_move(1..8, 0, |_, _| panic!()).is_none());
 }
 
 /// Where a shown texture a sweep saw lies: by its handle's slot index.
@@ -3106,7 +3149,9 @@ fn evacuate(frame: u64) {
                 return Continue(());
             };
             // (Still seen: the next pass may move it.)
-            let n = move_copies(shape);
+            let (levels, slices) = move_layout(shape);
+            let n = levels.len() * slices as usize;
+            if n == 0 { return Continue(()); }
             if !within_copies(copies, n, pace.copies_most) {
                 return Break(());
             }
@@ -3174,17 +3219,10 @@ fn exchange_moved(slots: &mut [Slot], store: &mut Store, mv: &Move) -> bool {
     if !movable(store, r).is_some_and(|(h, ..)| Arc::ptr_eq(h, &mv.old)) {
         return false;
     }
-    let layout = mv.shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let subresources: Vec<(u32, u32)> = (0..layout.desc.mips)
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter_map(|(level, slice)| {
-            Some((subresource(&mv.shape, &mv.old, level, slice)?, subresource(&mv.shape, &mv.new, level, slice)?))
-        })
-        .collect();
-    if subresources.is_empty() {
-        return false;
-    }
+    let (levels, slices) = move_layout(&mv.shape);
+    let Some(subresources) = complete_move(levels, slices, |level, slice| {
+        Some((subresource(&mv.shape, &mv.old, level, slice)?, subresource(&mv.shape, &mv.new, level, slice)?))
+    }) else { return false };
     add(CARD_COPIES, subresources.len() as u64);
     add(CARD_BYTES, mv.bytes);
     let ops = vec![Op::Copy { from: mv.old.clone(), into: mv.new.clone(), subresources, moved: true }];
