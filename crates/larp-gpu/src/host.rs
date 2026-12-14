@@ -6411,6 +6411,154 @@ fn recheck_plan() -> bool {
     })
 }
 
+/// Groups every `Planned::Wait(list, from, to)` once per submission in
+/// ascending list order and coalesces overlapping or adjacent ranges within
+/// the same list, preserving per-list wait points without ever advancing a
+/// read ahead of its own list.
+fn grouped_waits<'a>(planned: impl Iterator<Item = &'a Planned>) -> Vec<(usize, usize, usize)> {
+    let mut waits: Vec<(usize, usize, usize)> = planned
+        .filter_map(|v| match *v {
+            Planned::Wait(l, a, b) => Some((l, a, b)),
+            _ => None,
+        })
+        .collect();
+    if waits.len() > 1 {
+        waits.sort_unstable();
+        let mut out = 0usize;
+        for i in 1..waits.len() {
+            let (l, a, b) = waits[i];
+            if waits[out].0 == l && a <= waits[out].2 {
+                waits[out].2 = waits[out].2.max(b);
+            } else {
+                out += 1;
+                waits[out] = (l, a, b);
+            }
+        }
+        waits.truncate(out + 1);
+    }
+    waits
+}
+
+#[cfg(test)]
+mod grouped_waits_tests {
+    use super::{FastMap, Planned, grouped_waits, touches};
+
+    #[test]
+    fn grouped_waits_preserves_list_boundaries_and_merges_only_within_a_list() {
+        let mut map: FastMap<usize, Planned> = FastMap::default();
+        map.insert(1, Planned::Refresh(Vec::new()));
+        map.insert(2, Planned::Wait(3, 400, 500));
+        map.insert(3, Planned::Wait(1, 200, 300));
+        map.insert(4, Planned::Wait(1, 100, 200)); // adjacent in list 1 -> merges to [100, 300)
+        map.insert(5, Planned::Wait(1, 250, 350)); // overlaps in list 1 -> merges to [100, 350)
+        map.insert(6, Planned::Wait(2, 100, 200)); // same bytes in list 2 -> must NOT merge with list 1
+        map.insert(7, Planned::Wait(1, 600, 640)); // disjoint in list 1 -> stays separate
+
+        let grouped = grouped_waits(map.values());
+        assert_eq!(grouped, vec![(1, 100, 350), (1, 600, 640), (2, 100, 200), (3, 400, 500)]);
+
+        // Equivalence check against the original per-list scan over many written intervals.
+        let mut cursor = 0usize;
+        for list in 0..5 {
+            let start = cursor;
+            while cursor < grouped.len() && grouped[cursor].0 == list {
+                cursor += 1;
+            }
+            let slice = &grouped[start..cursor];
+            let legacy: Vec<(usize, usize)> = map
+                .values()
+                .filter_map(|v| match *v {
+                    Planned::Wait(l, a, b) if l == list => Some((a, b)),
+                    _ => None,
+                })
+                .collect();
+            for w0 in (50..700).step_by(25) {
+                for len in [1, 25, 100] {
+                    let written = [(w0, w0 + len)];
+                    let got = slice.iter().any(|&(_, a, b)| touches(&written, a, b));
+                    let expected = legacy.iter().any(|&(a, b)| touches(&written, a, b));
+                    assert_eq!(got, expected, "list {list} written {written:?}");
+                }
+            }
+        }
+        assert_eq!(cursor, grouped.len());
+
+        let no_waits = [Planned::Refresh(Vec::new())];
+        let empty = grouped_waits(no_waits.iter());
+        assert!(empty.is_empty() && empty.capacity() == 0);
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for Planned::Wait grouping"]
+    fn test40_bench_grouped_waits() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // Realistic submission: 64 lists, 128 planned steps, 16 Planned::Wait spread across lists.
+        let mut map: FastMap<usize, Planned> = FastMap::default();
+        for k in 0..112 {
+            map.insert(k, Planned::Refresh(Vec::new()));
+        }
+        for k in 0..16 {
+            let list = (k * 4) % 64;
+            let base = 0x10000 + (k % 4) * 0x80;
+            map.insert(200 + k, Planned::Wait(list, base, base + 0x100));
+        }
+        let written = [(0x50000usize, 0x51000usize)];
+        let runs = 64usize;
+        let mut runs_us = [Vec::new(), Vec::new()];
+        for round in 0..13 {
+            for mode in [round % 2, 1 - round % 2] {
+                let t0 = Instant::now();
+                let mut hits = 0usize;
+                for _ in 0..20_000 {
+                    let m = black_box(&map);
+                    if mode == 0 {
+                        let any_waits = m.values().any(|v| matches!(v, Planned::Wait(..)));
+                        for i in 0..runs {
+                            if any_waits {
+                                let waits: Vec<(usize, usize)> = m
+                                    .values()
+                                    .filter_map(|v| match *v {
+                                        Planned::Wait(l, a, b) if l == i => Some((a, b)),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if !waits.is_empty()
+                                    && waits.iter().any(|&(a, b)| touches(black_box(&written), a, b))
+                                {
+                                    hits += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        let waits = grouped_waits(m.values());
+                        let mut cursor = 0usize;
+                        for i in 0..runs {
+                            let start = cursor;
+                            while cursor < waits.len() && waits[cursor].0 == i {
+                                cursor += 1;
+                            }
+                            if start < cursor
+                                && waits[start..cursor]
+                                    .iter()
+                                    .any(|&(_, a, b)| touches(black_box(&written), a, b))
+                            {
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+                black_box(hits);
+                runs_us[mode].push(t0.elapsed().as_micros());
+            }
+        }
+        for v in &mut runs_us {
+            v.sort_unstable();
+        }
+        println!("grouped_waits 20k*64lists median us: {} -> {}", runs_us[0][6], runs_us[1][6]);
+    }
+}
+
 /// Diagnostics: a title buffer copy whose bytes flights write, said for
 /// the first 24 (destination, source, bytes): the copies on both sides,
 /// whose writes it meets, the pipelines its list binds, and why it is not
@@ -10973,32 +11121,37 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
-        let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        let grouped_waits = PLANNED.with(|p| {
+            let p = p.borrow();
+            if p.is_empty() {
+                Vec::new()
+            } else {
+                grouped_waits(p.values())
+            }
+        });
+        let mut wait_cursor = 0usize;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        let waiting = std::time::Instant::now();
-                        {
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                            relay_wait(WHY_READ, |line| !met(line));
-                        }
-                        let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
+            let wait_start = wait_cursor;
+            while wait_cursor < grouped_waits.len() && grouped_waits[wait_cursor].0 == i {
+                wait_cursor += 1;
+            }
+            if wait_start < wait_cursor {
+                let waits = &grouped_waits[wait_start..wait_cursor];
+                let met = |line: &Line| waits.iter().any(|&(_, a, b)| touches(&line.written, a, b));
+                if met(&line()) {
+                    let waiting = std::time::Instant::now();
+                    {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_READ, |line| !met(line));
                     }
+                    let waited = waiting.elapsed();
+                    FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                    FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                    settled += waited;
                 }
             }
             list.run_deferred(&mut batch);
