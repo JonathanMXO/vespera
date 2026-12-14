@@ -223,6 +223,50 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// not make one).
 /// Only read or charge the snapshot in `request`. Never call the allocator
 /// from the callback while the lock is held.
+/// The card's room under the target at the last look, with the count of
+/// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+/// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
+/// reports none. One word, so a reader never pairs one look's count with
+/// another look's room. Before a look: count 0, no figures.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// The room's unit in [`ROOM_LOOK`]: the pager's own (it counts its use in
+/// 64 KiB). A room is rounded down to it, never up past what the look gave.
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+/// A look that gave `room` (`None`: no figures), published in `word` in one
+/// store with the next count of looks (wrapping at 32 bits; a count is only
+/// compared with another for change).
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+/// The count of looks and the room (`None`: no figures) in `word`, both of
+/// one look ([`publish_room`]).
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look, `None` where the
+/// system reports no figures, with the count of looks it is from: without
+/// a look, for a caller under the title's pager lock, which a look (this
+/// module's lock, the system's figures) must not be taken under
+/// (`crate::pager`'s loan).
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+/// A look at the card that gave `room` (`None`: no figures), for tests.
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    publish_room(&ROOM_LOOK, room);
+}
+
 fn look<T>(request: impl FnOnce(&mut Look) -> T) -> T {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
@@ -243,6 +287,7 @@ fn look<T>(request: impl FnOnce(&mut Look) -> T) -> T {
         dedicated,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -629,8 +674,29 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Figures, RESERVE_LEAST_SMALL, SPARES_ROOM, SPARES_TIGHT, reserve_for, spare_blocks, spare_blocks_for};
+    use super::{NO_FIGURES, ROOM_UNIT, publish_room, read_room};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const GB: u64 = 1 << 30;
+
+    /// The pager's loan reads a look's room without a look: count and room
+    /// come from one look, rounded down to 64 KiB (from larpcity/larp #2203).
+    #[test]
+    fn a_look_is_read_with_its_own_room() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 << 20));
+        assert_eq!(read_room(&word), (1, Some(300 << 20)));
+        publish_room(&word, Some((1 << 20) + 1));
+        assert_eq!(read_room(&word), (2, Some(1 << 20)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+        word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
+        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
         Some(Figures { budget, system: budget, used, dedicated: 0 })
