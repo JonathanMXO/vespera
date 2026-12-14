@@ -29,8 +29,9 @@
 //! memory and positions' pool (`crate::sparse`), whose takers write every
 //! byte before it is read too.
 //!
-//! **Heaps go back.** A piece is taken from the fullest heap that has room
-//! for it, so that pieces gather in few heaps and the others empty. A heap
+//! **Heaps go back.** Small-card buffers take the closest fitting hole,
+//! preferring the fullest heap on ties. Other pools use the fullest
+//! fitting heap so that pieces gather in few heaps. A heap
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers: made and let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
@@ -213,9 +214,45 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; SLOTS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A piece of `len` bytes of a heap of `kind` in the pool `slot` ([`slot`]):
-/// the heap, its number and the offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
+// On small cards, preserve wide holes for the next large buffer. Tie
+// break by occupancy, then heap number and offset. Never move live data.
+fn choose_piece<'a>(
+    heaps: impl Iterator<Item = (usize, u64, &'a BTreeMap<u64, u64>)>,
+    len: u64,
+    pack: bool,
+) -> Option<(usize, u64, u64)> {
+    let mut choice = None;
+    let mut score = (u64::MAX, u64::MAX);
+    for (i, free, holes) in heaps {
+        if free < len || (score.0 == len && free >= score.1) { continue; }
+        for (&at, &n) in holes {
+            if n < len { continue; }
+            let rank = (if pack { n } else { len }, free);
+            if rank < score {
+                choice = Some((i, at, n));
+                score = rank;
+                if score == (len, len) { return choice; }
+            }
+            if !pack || n == len { break; }
+        }
+    }
+    choice
+}
+
+#[test]
+fn buffer_packing_preserves_a_wide_run_and_ignores_fragmented_totals() {
+    let a = BTreeMap::from([(0, 8), (12, 2)]);
+    let b = BTreeMap::from([(0, 3), (8, 3)]);
+    let c = BTreeMap::from([(4, 2), (10, 2)]);
+    let pool = [(0, 10, &a), (1, 6, &b), (2, 4, &c)];
+    assert_eq!(choose_piece(pool.into_iter(), 4, true), Some((0, 0, 8)));
+    assert_eq!(choose_piece(pool.into_iter(), 2, true), Some((2, 4, 2)));
+    assert_eq!(choose_piece(pool[..2].iter().copied(), 2, true), Some((0, 12, 2)));
+    assert_eq!(choose_piece(pool[..2].iter().copied(), 2, false), Some((1, 0, 3)));
+    assert_eq!(choose_piece(pool.into_iter(), 9, true), None);
+}
+
+/// A piece of `len` bytes from this pool. A heap is made when none
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
@@ -231,17 +268,13 @@ fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3
     {
         let mut pools = pools();
         let pool = &mut pools[slot];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let pack = slot == Kind::Card as usize
+            && pool.heaps.iter().flatten().next().is_some_and(|h| h.size == SMALL_CARD_HEAP);
+        let offers = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            Some((i, h.free_bytes, &h.free))
+        });
+        if let Some((i, at, n)) = choose_piece(offers, len, pack)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
