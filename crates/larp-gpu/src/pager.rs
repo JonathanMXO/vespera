@@ -958,6 +958,9 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 // asset ID: the title may recycle an address. No addresses leave the pager.
 // Calls already hold the title lock. Each slot stores a tag and first frame.
 static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+// Paired with RETRIES under Locked. A recycled slot gets a new context
+// only on rejection. A direct admission with a different tag leaves it intact.
+static INITIAL: [AtomicU32; RETRIES.len()] = [const { AtomicU32::new(0) }; RETRIES.len()];
 static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SHORT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 // Lock-free mirror of the global `State::populated` bitmasks, initialized to
@@ -1000,6 +1003,22 @@ fn shortage(bytes: u64) -> usize {
     }
 }
 
+// Round up to 64 KiB pages and saturate each count independently.
+// Rank by age first, then initial shortfall, then estimated request size.
+// One atomic maximum keeps all three values tied to the same sample.
+fn initial_pages(gap: u64, estimate: u64) -> u32 {
+    let pages = |bytes: u64| bytes.div_ceil(PAGE as u64).min(u64::from(u16::MAX)) as u32;
+    (pages(gap) << 16) | pages(estimate)
+}
+
+fn delay_peak(age: u32, initial: u32) -> u64 {
+    (u64::from(age) << 32) | u64::from(initial)
+}
+
+fn delay_fields(peak: u64) -> (u32, u16, u16) {
+    ((peak >> 32) as u32, (peak >> 16) as u16, peak as u16)
+}
+
 fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Option<u32>) {
     let age = frame.wrapping_sub(previous as u32);
     let same = previous != 0 && (previous >> 32) as u32 == tag && age <= 1800;
@@ -1019,7 +1038,8 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfal
         ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
     let hash = ((map as u64) ^ shape).wrapping_mul(0x9e3779b97f4a7c15);
     if hash >> 58 != 0 { return; }
-    let cell = &RETRIES[((hash >> 46) & 4095) as usize];
+    let slot = ((hash >> 46) & 4095) as usize;
+    let cell = &RETRIES[slot];
     let tag = ((hash >> 14) as u32).max(1);
     let previous = cell.load(Relaxed);
     let (next, age) = retry_stamp(previous, tag, crate::frame::current() as u32, accepted);
@@ -1031,11 +1051,13 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfal
         (true, Some(_)) => 3,
     };
     if age.is_none() && let Some(bytes) = shortfall {
+        INITIAL[slot].store(initial_pages(bytes, total), Relaxed);
         SHORT[shortage(bytes)].fetch_add(1, Relaxed);
     }
     PROGRESS[counter].fetch_add(1, Relaxed);
     if let Some(age) = age {
-        PROGRESS[4 + usize::from(accepted)].fetch_max(u64::from(age), Relaxed);
+        let peak = delay_peak(age, INITIAL[slot].load(Relaxed));
+        PROGRESS[4 + usize::from(accepted)].fetch_max(peak, Relaxed);
     }
 }
 
@@ -1481,13 +1503,16 @@ pub(crate) fn line(frames: f64) {
     }
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     if crate::cardzones::times() {
-        let [first, repeat, direct, recovered, retry_age, admit_age] =
+        let [first, repeat, direct, recovered, retry_peak, admit_peak] =
             PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
         let [short64k, short1m, short8m, short200m, larger] = SHORT.each_ref().map(|c| c.swap(0, Relaxed));
-        if first | repeat | direct | recovered | short64k | short1m | short8m | short200m | larger != 0 {
+        if first | repeat | direct | recovered | short64k | short1m | short8m | short200m | larger | retry_peak | admit_peak != 0 {
+            let (retry_age, retry_initial_gap_pages, retry_estimate_pages) = delay_fields(retry_peak);
+            let (admit_age, admit_initial_gap_pages, admit_estimate_pages) = delay_fields(admit_peak);
             tracing::info!(frame = crate::frame::current(), first, repeat, direct, recovered,
                 short64k, short1m, short8m, short200m, larger,
-                retry_age, admit_age, "stream map progress, sampled 1/64 by address and shape, ages in frames");
+                retry_age, admit_age, retry_initial_gap_pages, retry_estimate_pages,
+                admit_initial_gap_pages, admit_estimate_pages, "stream map progress, sampled 1/64 by address and shape, ages in frames");
         }
     }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
@@ -1613,6 +1638,19 @@ mod tests {
             assert_eq!(shortage(top), i);
             assert_eq!(shortage(top + 1), i + 1);
         }
+    }
+
+    #[test]
+    fn retry_peak_keeps_original_deficit_with_longest_admission() {
+        let page = PAGE as u64;
+        let late = delay_peak(468, initial_pages(page + 1, 3 * page));
+        let short = delay_peak(422, initial_pages(u64::MAX, u64::MAX));
+        assert_eq!(delay_fields(late.max(short)), (468, 2, 3));
+        assert_eq!(delay_fields(short), (422, 65535, 65535));
+        let tied = delay_peak(468, initial_pages(3 * page, 1));
+        assert_eq!(delay_fields(tied.max(late)), (468, 3, 1));
+        assert_eq!(delay_fields(delay_peak(0, initial_pages(1, page))), (0, 1, 1));
+        assert_eq!(delay_fields(0), (0, 0, 0));
     }
 
     #[test]
