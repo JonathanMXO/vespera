@@ -1150,8 +1150,6 @@ pub(crate) fn report() {
     }
 }
 
-/// One kind's entry in the report's dispatches line: `ms` a frame of its
-/// stretches, which hold `w` over `frames` frames.
 fn animation_stage(name: &str) -> Option<usize> {
     let key = name.strip_prefix("compute ")?.split_ascii_whitespace().next()?;
     ["da1656ad2910e4c7", "269b802f878c24e1", "f8425d3c03df62a0"].iter()
@@ -1167,6 +1165,8 @@ fn test40_animation_stages_require_the_whole_compute_name() {
     assert_eq!(animation_stage("pixel da1656ad2910e4c7"), None);
 }
 
+/// One kind's entry in the report's dispatches line: `ms` a frame of its
+/// stretches, which hold `w` over `frames` frames.
 fn dispatch_entry(name: &str, ms: f64, w: Work, frames: f64) -> String {
     let per_group = if w.indirect == 0 && w.groups > 0 {
         format!(", {:.3} us a group", ms * frames * 1e3 / w.groups as f64)

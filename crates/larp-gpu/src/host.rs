@@ -8583,12 +8583,32 @@ impl Host {
         drop(ops);
         let changes = shows.len();
         let _slots = (!shows.is_empty()).then(|| PrepLap::start(PREP_MIP_SLOTS));
+        // Reuse the snapshot buffer, never the snapshot. A writer may
+        // rebind a slot between two consecutive Shows of the same handle.
+        let mut slots = Vec::new();
+        let timed = _slots.is_some() && crate::cardzones::times();
+        let mut lookup = std::time::Duration::ZERO;
+        let mut longest = std::time::Duration::ZERO;
+        let mut rebuilt = 0usize;
         for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
+            let start = timed.then(std::time::Instant::now);
+            crate::texevents::slots_showing_into(handle, &mut slots);
+            if let Some(start) = start { lookup += start.elapsed(); }
+            rebuilt += slots.len();
             crate::mips::remade(slots.len() as u64);
             tex_count(tex::MIP_SLOTS, slots.len() as u64);
-            for slot in slots {
+            for &slot in &slots {
+                let start = timed.then(std::time::Instant::now);
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                if let Some(start) = start { longest = longest.max(start.elapsed()); }
+            }
+        }
+        if timed && let Some(lap) = &_slots {
+            let us = lap.1.elapsed().as_micros() as u64;
+            if us >= 8_000 {
+                tracing::info!(frame = crate::frame::current(), changes, rebuilt, us,
+                    lookup_us = lookup.as_micros() as u64, worst_view_us = longest.as_micros() as u64,
+                    "slow mip view refresh, registry snapshots and longest descriptor");
             }
         }
         if crate::cardzones::times() {

@@ -737,16 +737,54 @@ struct Registry {
     cursor: u64,
 }
 
+// Preserve the exact order of forget_slot followed by push, including
+// the other slots at this address. No descriptor write is skipped.
+fn renew_slot<T>(slots: &mut [(u64, T)], handle: u64, new: T) -> bool {
+    let Some(i) = slots.iter().position(|(h, _)| *h == handle) else { return false };
+    slots[i].1 = new;
+    slots[i..].rotate_left(1);
+    true
+}
+
+#[test]
+fn test40_renew_slot_keeps_every_other_view_in_order() {
+    for n in 1..=16 {
+        for h in 0..=n {
+            let mut slots: Vec<_> = (0..n).map(|i| (i, i + 1)).collect();
+            let mut expected = slots.clone();
+            if h < n {
+                expected.retain(|(key, _)| *key != h);
+                expected.push((h, 90));
+            }
+            assert_eq!(renew_slot(&mut slots, h, 90), h < n);
+            assert_eq!(slots, expected);
+        }
+    }
+}
+
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+    fn show(&mut self, handle: u64, view: &View, found: &Found, same_address: bool) {
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let next = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        if same_address && let Some(old) = self.by_handle.get_mut(&handle)
+            && old.address == at
+            && let Some(slots) = self.by_address.get_mut(&at)
+            && renew_slot(slots, handle, hosted.clone())
+        {
+            self.lingering.remove(&handle);
+            *old = next;
+            return;
+        }
+        self.forget_slot(handle);
+        self.by_handle.insert(handle, next);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -2135,11 +2173,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
+        let same_address = !released && showing.is_some_and(|(old, _)| old.address == address);
         let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.show(handle, view, &texture, same_address);
             }
             return (texture, Err(released));
         };
@@ -2202,7 +2241,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(handle, view, &texture, same_address);
         }
         (texture, Ok((new, class, early, keep, diag)))
     });
@@ -2721,14 +2760,14 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
+        let mut ahead = waiting.drain(..=at);
+        let Some(entry) = ahead.next_back() else { return false };
         add(HANDLE_PASSED, ahead.len() as u64);
         for e in ahead {
             e.hosted.leave();
+        }
+        if waiting.is_empty() {
+            r.waiting.remove(&handle);
         }
         // (The handle's entry leaves only at its release, which takes
         // those waiting with it.)
@@ -2748,7 +2787,18 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+    let mut slots = Vec::new();
+    slots_showing_into(address, &mut slots);
+    slots
+}
+
+pub(crate) fn slots_showing_into(address: u64, slots: &mut Vec<u64>) {
+    slots.clear();
+    with_registry(|r| {
+        if let Some(v) = r.by_address.get(&address) {
+            slots.extend(v.iter().map(|(handle, _)| *handle));
+        }
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
