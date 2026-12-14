@@ -2817,7 +2817,7 @@ struct Mover {
     /// Where the shown textures seen lie, by slot index, and by heap what
     /// was seen in it ([`Seen`]'s, summed as they come and go: a pass
     /// weighs the heaps with no walk over the textures).
-    at: HashMap<u32, Seen>,
+    at: crate::host::FastMap<u32, Seen>,
     by_unit: HashMap<u64, UnitSeen>,
     /// The heap being emptied.
     current: Option<u64>,
@@ -2860,6 +2860,29 @@ fn movable<'a>(store: &Store, r: &'a Record) -> Option<(&'a Arc<Hosted>, &'a Arc
         None => true,
     };
     alone.then_some((hosted, shape, *first))
+}
+
+// Visit indices in the original order without cloning a whole heap's
+// tree. The callback may forget any visited slot, never a future one.
+fn scan_unit(
+    mover: &mut Mover, unit: u64, mut visit: impl FnMut(&mut Mover, u32) -> std::ops::ControlFlow<()>,
+) {
+    let Some(heap) = mover.by_unit.get(&unit) else { return };
+    let mut first = [0; HURRY_MOVE_MOST];
+    let n = heap.indices.len().min(first.len());
+    for (slot, &index) in first.iter_mut().zip(&heap.indices) { *slot = index; }
+    for &index in &first[..n] {
+        if visit(mover, index).is_break() { return; }
+    }
+    // Stale candidates can make us walk past the normal move limit.
+    // Snapshot the remaining suffix once instead of reseeking each chunk.
+    if n == first.len() && let Some(heap) = mover.by_unit.get(&unit) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let rest: Vec<_> = heap.indices.range((Excluded(first[n - 1]), Unbounded)).copied().collect();
+        for index in rest {
+            if visit(mover, index).is_break() { break; }
+        }
+    }
 }
 
 impl Mover {
@@ -3027,39 +3050,38 @@ fn evacuate(frame: u64) {
                 m.store.drop_kept(since, name, frame, false);
             }
         }
-        let indices: Vec<u32> = mover.by_unit.get(&unit).map(|u| u.indices.iter().copied().collect()).unwrap_or_default();
         let mut moves = Vec::new();
         let mut copies = 0;
-        for index in indices {
-            if moves.len() >= pace.move_most {
-                break;
-            }
-            let Some(seen) = mover.at.get(&index).copied() else { continue };
+        use std::ops::ControlFlow::{Break, Continue};
+        scan_unit(mover, unit, |mover, index| {
+            if moves.len() >= pace.move_most { return Break(()); }
+            let Some(seen) = mover.at.get(&index).copied() else { return Continue(()) };
             if mover.tokens < seen.piece.bytes {
-                break;
+                return Break(());
             }
             let Ok(r) = record_in(&mut m.slots, seen.handle) else {
                 mover.forget(index);
-                continue;
+                return Continue(());
             };
             let Some((old, shape, first)) = movable(&m.store, r).filter(|(h, ..)| Arc::as_ptr(h) as usize == seen.hosted)
             else {
                 mover.forget(index);
-                continue;
+                return Continue(());
             };
             // (Still seen: the next pass may move it.)
             let n = move_copies(shape);
             if !within_copies(copies, n, pace.copies_most) {
-                break;
+                return Break(());
             }
-            let Some(new) = Hosted::for_handle(shape) else { continue };
+            let Some(new) = Hosted::for_handle(shape) else { return Continue(()) };
             let (old, shape) = (old.clone(), shape.clone());
             copies += n;
             mover.tokens -= seen.piece.bytes;
             // Seen again by the next sweep, where it lies then.
             mover.forget(index);
             moves.push(Move { handle: seen.handle, unit, floor: live, first, shape, old, new, bytes: seen.piece.bytes });
-        }
+            if moves.len() >= pace.move_most { Break(()) } else { Continue(()) }
+        });
         (moves, pace)
     });
     if moves.is_empty() {
@@ -3144,7 +3166,7 @@ mod mover_tests {
     use super::{
         BURST_SECONDS, CHOOSE_EVERY, HURRY_FROM, HURRY_FROM_TIGHT, HURRY_MOVE_COPIES_MOST, HURRY_UNTIL,
         HURRY_UNTIL_TIGHT, MOVE_COPIES_MOST, MOVE_MOST, Mover,
-        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, refill, within_budget,
+        PASS_BUDGET_US, Pace, SWEEP, Seen, Sparse, UnitSeen, claims_pass, heap_to_empty, refill, scan_unit, within_budget,
         within_copies,
     };
     use std::sync::atomic::AtomicU64;
@@ -3350,6 +3372,32 @@ mod mover_tests {
 
     fn seen(handle: u64, unit: u64, bytes: u64) -> Seen {
         Seen { handle, hosted: handle as usize, piece: crate::texheap::Piece { unit, bytes, size: BLOCK } }
+    }
+
+    #[test]
+    fn test40_unit_visit_matches_snapshot_after_stale_slots_and_removal() {
+        use std::ops::ControlFlow::{Break, Continue};
+        for n in [0, 1, 11, 12, 13, 100, 1024] {
+            for stop in [1, 4, 12, 13, 900, 2048] {
+                let mut m = Mover::default();
+                let ids: Vec<_> = (0..n).map(|i| i * 3).collect();
+                for &i in ids.iter().rev() { m.note(i, seen(i as u64, 7, MB)); }
+                m.note(1, seen(1, 3, MB));
+                let mut got = Vec::new();
+                scan_unit(&mut m, 7, |m, i| {
+                    got.push(i);
+                    if i % 2 == 0 { m.forget(i); }
+                    if got.len() == stop { Break(()) } else { Continue(()) }
+                });
+                assert_eq!(got, ids[..ids.len().min(stop)]);
+                for (pos, id) in ids.iter().enumerate() {
+                    assert_eq!(m.at.contains_key(id), pos >= stop || id % 2 != 0);
+                }
+                assert_eq!(m.by_unit[&3].shown, MB);
+                scan_unit(&mut m, 7, |m, i| { m.forget(i); Continue(()) });
+                assert!(!m.by_unit.contains_key(&7));
+            }
+        }
     }
 
     #[test]
