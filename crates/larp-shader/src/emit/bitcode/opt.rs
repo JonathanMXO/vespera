@@ -1118,6 +1118,21 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
+                // GatherVBuffer materializes ray status as 254/255 or
+                // 1/0, then compares against either code. Keep the bit
+                // only when both arms provably map back to the predicate.
+                if packed && matches!(p, pred::EQ | pred::NE)
+                    && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
+                {
+                    let (v, k) = if matches!(a, V::Const(_)) { (b, a) } else { (a, b) };
+                    if let V::Inst(j) = v
+                        && let Op::Select(c, t, f) = self.insts[j as usize].op
+                        && let (Some((32, x)), Some((32, y)), Some((32, z))) = (self.int_k(t), self.int_k(f), self.int_k(k))
+                        && holds(x, z, 32) && !holds(y, z, 32)
+                    {
+                        return Some(c);
+                    }
+                }
                 if zero_tests && matches!(p, pred::EQ | pred::NE) && self.int_k(b) == Some((32, 0))
                     && let V::Inst(j) = a
                 {
@@ -1914,6 +1929,25 @@ fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test40_gather_status_must_identify_exactly_the_true_arm() {
+        let _hash = crate::emit::by_hash::enter_hash(0xb58e_b3ca_6ee4_6427);
+        let mut m = Module::default();
+        let b = m.new_block();
+        let bit = m.int(1);
+        let c = m.undef(bit);
+        for (a, d, k, p, ok) in [(254,255,254,pred::EQ,true), (1,0,0,pred::NE,true),
+            (254,255,255,pred::EQ,false), (1,0,2,pred::NE,false), (1,1,1,pred::EQ,false)] {
+            let (a, d, k) = (m.i32(a), m.i32(d), m.i32(k));
+            let v = m.select(b, c, a, d);
+            for (x,y) in [(v,k),(k,v)] {
+                let V::Inst(i) = m.cmp(b, p, x, y) else { unreachable!() };
+                assert_eq!(m.simplify(i, &mut false, true, false, false, false), None);
+                assert_eq!(m.simplify(i, &mut false, true, true, false, false), ok.then_some(c));
+            }
+        }
+    }
+
     #[test]
     fn sky_alignment_needs_proven_low_bits_and_matching_mask() {
         let mut m = Module::default();
