@@ -634,6 +634,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // Equal-size textures elsewhere, committed fallbacks and buffers stay unmarked.
     let mut subject = None;
     if watch {
+        if let Ok(mut observed) = OBSERVED.try_lock() {
+            *observed = [None; 4];
+        }
         let mut matches = 0;
         for (heap, there) in placed.iter().enumerate() {
             for (k, &(from, to, i)) in there.iter().enumerate() {
@@ -943,10 +946,56 @@ fn private_tail(there: &[(u64, u64, usize)], k: usize, partner: usize, placing: 
 static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PROGRAM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// One coherent last observation for each view at screenshot time.
+// Independent of the periodic counter reset. Bounded and nonblocking:
+// if another thread owns the probe, a sample may be missed.
+#[derive(Clone, Copy, Default)]
+struct PairObservation {
+    token: u64,
+    stage: u64,
+    mask: u8,
+}
+
+type PairHistory = [Option<PairObservation>; 4];
+static OBSERVED: std::sync::Mutex<PairHistory> = std::sync::Mutex::new([None; 4]);
+
+fn observe_pair(history: &mut PairHistory, sample: PairObservation) {
+    for (i, slot) in history.iter_mut().enumerate() {
+        if sample.mask & (1 << i) != 0 {
+            *slot = Some(sample);
+        }
+    }
+}
+
+const PAIR_VIEWS: [&str; 4] = ["half_srv", "full_srv", "half_uav", "full_uav"];
+
+pub(crate) fn screenshot_pair(frame: u64) {
+    let Ok(history) = OBSERVED.try_lock().map(|h| *h) else { return };
+    for (view, entry) in PAIR_VIEWS.into_iter().zip(history) {
+        if let Some(PairObservation { token, stage, mask }) = entry {
+            tracing::info!(frame, token, view, mask, last_stage = %format_args!("{stage:016x}"),
+                "screenshot: float pair observation");
+        }
+    }
+}
+
+#[test]
+fn test40_pair_observation_preserves_a_previous_writer_candidate() {
+    let mut history = [None; 4];
+    observe_pair(&mut history, PairObservation { token: 9, stage: 77, mask: 0b0110 });
+    observe_pair(&mut history, PairObservation { token: 10, stage: 99, mask: 0b0011 });
+    assert_eq!(history.map(|v| v.map(|x| (x.stage, x.token))),
+        [Some((99,10)), Some((99,10)), Some((77,9)), None]);
+    assert_eq!(history[2].unwrap().mask, 0b0110);
+}
+
 pub(crate) fn probe_bind(mask: u8, p: &crate::pipeline::host::HostPipeline) {
     let Some(stage) = p.stages.last() else { return };
     let Some(prefix) = stage.shader.hash.get(..16) else { return };
     let Ok(id) = u64::from_str_radix(prefix, 16) else { return };
+    if let Ok(mut observed) = OBSERVED.try_lock() {
+        observe_pair(&mut observed, PairObservation { token: crate::frame::current(), stage: id, mask });
+    }
     for i in 0..4 {
         if mask & (1 << i) != 0 {
             PROGRAM[i].store(id, Relaxed);
@@ -956,7 +1005,7 @@ pub(crate) fn probe_bind(mask: u8, p: &crate::pipeline::host::HostPipeline) {
 }
 
 pub(crate) fn probe_report() {
-    for (i, view) in ["half_srv", "full_srv", "half_uav", "full_uav"].into_iter().enumerate() {
+    for (i, view) in PAIR_VIEWS.into_iter().enumerate() {
         let binds = BINDS[i].swap(0, Relaxed);
         if binds != 0 {
             let id = PROGRAM[i].load(Relaxed);
