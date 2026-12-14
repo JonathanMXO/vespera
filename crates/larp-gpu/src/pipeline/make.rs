@@ -467,13 +467,17 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     })
 }
 
+fn preload_run() -> bool {
+    static PRELOAD: OnceLock<bool> = OnceLock::new();
+    *PRELOAD.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
+}
+
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        !preload_run() && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -501,19 +505,21 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+fn drawn_set() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1493,17 +1499,92 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+/// Inputs to [`should_queue_unasked`]: whether an unasked pipeline is queued
+/// during blocking startup/load preparation or deferred on-demand until its
+/// first draw ([`ready`]).
+///
+/// Adapted from the balanced preparation split in `vodka` 0.7.3
+/// (`apps/larp/src/translate/prepare.rs`, `PrepareMode::Balanced`: warm compute
+/// and previously drawn graphics) and `jaxe` v2026.12.14.1
+/// (`crates/jaxe-gpu/src/pipeline/opening.rs`: leave unseen pipelines lazy once
+/// prior usage history exists).
+#[derive(Clone, Copy, Debug)]
+struct StartupQueuePolicy {
+    compute: bool,
+    lasting: bool,
+    quad_variant: bool,
+    drawn_before: bool,
+    world: bool,
+    asked: bool,
+    keep_graphics: bool,
+    preload: bool,
+    keep_drawn_enabled: bool,
+    has_drawn_history: bool,
+    manifest_verify: bool,
+}
+
+fn should_queue_unasked(p: StartupQueuePolicy) -> bool {
+    // Explicit full-residency, preload, manifest-verify, opt-out, or brand-new
+    // installs without prior drawn-pipeline history keep the full blocking queue.
+    if p.keep_graphics || p.preload || p.manifest_verify || !p.keep_drawn_enabled || !p.has_drawn_history {
+        return true;
+    }
+    // With disposable graphics (`keep_graphics_pipelines=false`) and prior
+    // drawn history, block startup only on compute, lasting bakes, quad mask
+    // variants, previously drawn graphics, world-load kept graphics, and live
+    // requests; unseen disposable graphics compile on demand in `ready()` and
+    // record themselves in `drawn-pipelines.txt` for subsequent starts.
+    p.compute || p.lasting || p.quad_variant || p.drawn_before || p.world || p.asked
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueOutcome {
+    Queued,
+    DeferredUnseen,
+    Skipped,
+}
+
+/// Hands `p` to the workers unless it is queued or made, deferred as an unseen
+/// disposable graphics pipeline, or one of its shaders is skipped
+/// (`LARP_SKIP_PIPELINES`).
+fn queue(p: &Arc<Pending>) -> QueueOutcome {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
-        return;
+        return QueueOutcome::Skipped;
+    }
+    let keep_graphics = keep_graphics_pipelines();
+    let preload = preload_run();
+    let manifest_verify = super::manifest::verify_requested();
+    let keep_drawn_enabled = keep_drawn_pipelines_enabled();
+    let (has_drawn_history, drawn) = if !keep_graphics && !preload && !manifest_verify && keep_drawn_enabled {
+        let set = drawn_set();
+        (!set.is_empty(), set.contains(p.key()))
+    } else {
+        (false, false)
+    };
+    let policy = StartupQueuePolicy {
+        compute: p.computes(),
+        lasting: p.lasting(),
+        quad_variant: p.base.is_some(),
+        drawn_before: drawn,
+        world: p.world.load(Ordering::Relaxed),
+        asked: p.asked.load(Ordering::Relaxed) != u64::MAX,
+        keep_graphics,
+        preload,
+        keep_drawn_enabled,
+        has_drawn_history,
+        manifest_verify,
+    };
+    if !should_queue_unasked(policy) {
+        return QueueOutcome::DeferredUnseen;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
+        QueueOutcome::Queued
+    } else {
+        QueueOutcome::Skipped
     }
 }
 
@@ -1662,14 +1743,16 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut deferred, mut variants] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            match queue(&p) {
+                QueueOutcome::DeferredUnseen => deferred += 1,
+                QueueOutcome::Queued | QueueOutcome::Skipped => queued += 1,
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1686,7 +1769,7 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                let _ = queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
             p
@@ -1703,9 +1786,11 @@ fn listed() {
             }
             None => 0,
         };
+        LISTED_DEFERRED.store(deferred, Ordering::Relaxed);
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + deferred + without_shader,
             queued,
+            deferred_unseen_graphics = deferred,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1750,6 +1835,8 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Listed unseen disposable graphics pipelines left on-demand at startup.
+static LISTED_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1885,6 +1972,7 @@ fn progress() {
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                     tracing::info!(
                         made,
+                        deferred_unseen_graphics = LISTED_DEFERRED.load(Ordering::Relaxed),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1907,7 +1995,7 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload_run() {
                         preload_done(made);
                     }
                     shown = None;
@@ -2863,6 +2951,56 @@ mod tests {
         assert!(!queue_skips_warmed(false, true));
         assert!(queue_skips_warmed(true, false));
         assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn startup_queue_policy_prioritizes_used_and_compute_when_drawn_history_exists() {
+        let base = StartupQueuePolicy {
+            compute: false,
+            lasting: false,
+            quad_variant: false,
+            drawn_before: false,
+            world: false,
+            asked: false,
+            keep_graphics: false,
+            preload: false,
+            keep_drawn_enabled: true,
+            has_drawn_history: true,
+            manifest_verify: false,
+        };
+        // Unseen disposable graphics stay on-demand when drawn history exists.
+        assert!(!should_queue_unasked(base));
+
+        // Blocking startup always keeps compute, lasting bakes, quad variants,
+        // previously drawn graphics, world-load marked graphics, and live asks.
+        assert!(should_queue_unasked(StartupQueuePolicy { compute: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { lasting: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { quad_variant: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { drawn_before: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { world: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { asked: true, ..base }));
+
+        // Full retention, preload, verify, opt-out, or missing drawn history keep full startup queueing.
+        assert!(should_queue_unasked(StartupQueuePolicy { keep_graphics: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { preload: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { manifest_verify: true, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { keep_drawn_enabled: false, ..base }));
+        assert!(should_queue_unasked(StartupQueuePolicy { has_drawn_history: false, ..base }));
+    }
+
+    #[test]
+    fn deferred_pipeline_still_queues_as_requested_on_first_draw() {
+        let mut queue = Queue::new();
+        let compute = pending("compute", "c1");
+        let drawn = pending("vertex", "g_drawn");
+        let deferred = pending("vertex", "g_unseen");
+        assert_eq!(deferred.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(queue.push(&compute, QUEUED), Some(true));
+        assert_eq!(queue.push(&drawn, QUEUED), Some(true));
+        // When a draw later asks for the deferred pipeline, ready() pushes it
+        // as REQUESTED and it jumps ahead of queued compute/graphics work.
+        assert_eq!(queue.push(&deferred, REQUESTED), Some(true));
+        assert_eq!(drained(&mut queue), ["g_unseen", "c1", "g_drawn"]);
     }
 
     #[test]

@@ -139,6 +139,18 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Cached `LARP_WARM_MANIFEST` mode, readable before [`load`] finishes so
+/// startup pipeline queueing can observe `Mode::Verify` without racing `load`.
+fn configured_mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref()))
+}
+
+/// Whether `LARP_WARM_MANIFEST=verify` is requested, even before [`load`] runs.
+pub(crate) fn verify_requested() -> bool {
+    configured_mode() == Mode::Verify
+}
+
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
@@ -146,7 +158,7 @@ pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
     }
-    let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
+    let mode = configured_mode();
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
