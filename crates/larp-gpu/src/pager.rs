@@ -529,7 +529,8 @@ struct State {
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
     /// run (1 to 16) the pages that have it.
-    small: BTreeMap<u32, Small>,
+    // Page IDs are internal. Ordering belongs to runs, never this lookup.
+    small: crate::host::FastMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Bit n means the class has pages whose longest free run is n.
     populated: [u32; 2],
@@ -574,7 +575,7 @@ impl State {
             pages,
             buddy: Buddy::new(pages),
             blocks: BTreeMap::new(),
-            small: BTreeMap::new(),
+            small: crate::host::FastMap::default(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             populated: [0; 2],
             resting: Vec::new(),
@@ -1506,6 +1507,29 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn test40_lookup_preserves_lowest_first_across_mutation_and_emptying() {
+        let mut st = State::new(0, 512);
+        let mut seed = 113u32;
+        for step in 0..8192 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let page = (seed >> 19) & 255;
+            if step % 7 == 0 {
+                if let Some(old) = st.small.remove(&page) { st.index(page, old, false); }
+            } else {
+                st.set_small(page, Small { gpu: seed >> 31 != 0, used: seed as u16 });
+            }
+            for gpu in [true, false] {
+                for n in 1..=16 {
+                    let expected = st.runs[usize::from(gpu)][n..].iter()
+                        .filter_map(|set| set.first().copied()).min();
+                    assert_eq!(st.existing_page(n as u32, gpu), expected);
+                    assert_eq!(st.has_run(n as u32, gpu), expected.is_some());
+                }
+            }
+        }
+    }
 
     #[test]
     fn test40_retry_tracks_a_late_admission_without_crossing_shapes() {

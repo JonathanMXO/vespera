@@ -653,8 +653,8 @@ impl<T> Pending<T> {
     // A burst can arrive between the last drain and this frame's sweep.
     // Read just enough of the uncounted suffix to detect a full frame.
     // Do not mark it counted or change the drain's telemetry.
-    fn full_frame(&self, copies: impl Fn(&T) -> u64) -> bool {
-        let mut left = COPIES_A_FRAME.saturating_sub(self.waiting);
+    fn reaches(&self, limit: u64, copies: impl Fn(&T) -> u64) -> bool {
+        let mut left = limit.saturating_sub(self.waiting);
         left == 0 || self.ops[self.counted..].iter().any(|op| {
             left = left.saturating_sub(copies(op));
             left == 0
@@ -804,11 +804,27 @@ mod copies_a_frame_tests {
         q.append([512u64, 250, 0]);
         assert_eq!(q.take(|x| *x, 0, 512), (vec![512], 512, 250));
         q.append([0, 261]);
-        assert!(!q.full_frame(|x| *x));
+        assert!(!q.reaches(512, |x| *x));
         q.append([1, 8]);
-        assert!(q.full_frame(|x| *x));
+        assert!(q.reaches(512, |x| *x));
         assert_eq!(q.take(|x| *x, 0, 512), (vec![250, 0, 0, 261, 1], 512, 8));
-        assert!(!q.full_frame(|x| *x));
+        assert!(!q.reaches(512, |x| *x));
+    }
+
+    #[test]
+    fn test40_protects_the_next_drain_before_optional_moves_fill_it() {
+        let limit = super::move_pressure_threshold(144);
+        assert_eq!(limit, 369);
+        assert_eq!(super::move_pressure_threshold(0), 512);
+        let mut q = super::Pending::new();
+        q.append([512u64, 340]);
+        assert_eq!(q.take(|x| *x, 0, 512).2, 340);
+        q.append([28, 0]);
+        assert!(!q.reaches(limit, |x| *x));
+        q.append([32]);
+        assert!(q.reaches(limit, |x| *x));
+        assert!(!q.reaches(512, |x| *x));
+        assert_eq!(q.take(|x| *x, 0, 512), (vec![340, 28, 0, 32], 400, 0));
     }
 
     #[test]
@@ -2707,6 +2723,10 @@ fn within_copies(planned: usize, n: usize, most: usize) -> bool {
     planned == 0 || planned.saturating_add(n) <= most
 }
 
+fn move_pressure_threshold(optional: usize) -> u64 {
+    COPIES_A_FRAME.saturating_sub(optional as u64).saturating_add(1).min(COPIES_A_FRAME)
+}
+
 // An urgent compaction pass may add 144 copies behind a queue that
 // already owes a full frame. In the adaptive policy keep normal progress
 // instead until that pressure subsides. No reordering or extra uploads.
@@ -2965,8 +2985,11 @@ fn evacuate(frame: u64) {
         if over && policy.adaptive && hurry {
             // Don't wait for producers or a drain. Only slow optional moves.
             let last = LEFT_AFTER_DRAIN.load(Relaxed);
-            let burst = last < COPIES_A_FRAME && OPS.try_lock().is_ok_and(|q| q.full_frame(op_copies));
-            pace = foreground_first(pace, if burst { COPIES_A_FRAME } else { last });
+            // A full urgent pass can push foreground copies into the next
+            // frame. Reserve space for them before the burst is complete.
+            let limit = move_pressure_threshold(pace.copies_most);
+            let burst = last >= limit || OPS.try_lock().is_ok_and(|q| q.reaches(limit, op_copies));
+            if burst { pace = foreground_first(pace, COPIES_A_FRAME); }
         }
         if !over {
             // Nothing carried into the next stretch past the target.
