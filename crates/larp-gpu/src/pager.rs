@@ -939,6 +939,19 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 // Calls already hold the title lock. Each slot stores a tag and first frame.
 static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static SHORT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+// Shortfall of the title's conservative estimate at first observed
+// rejection. Neither physical VRAM nor a prediction of later success.
+fn shortage(bytes: u64) -> usize {
+    match bytes {
+        0..=65536 => 0,
+        65537..=1048576 => 1,
+        1048577..=8388608 => 2,
+        8388609..=209715200 => 3,
+        _ => 4,
+    }
+}
 
 fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Option<u32>) {
     let age = frame.wrapping_sub(previous as u32);
@@ -952,7 +965,8 @@ fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Opt
 }
 
 #[inline]
-fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), accepted: bool) {
+fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfall: Option<u64>) {
+    let accepted = shortfall.is_none();
     if !crate::cardzones::times() { return; }
     let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
         ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
@@ -969,6 +983,9 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), accepted
         (true, None) => 2,
         (true, Some(_)) => 3,
     };
+    if age.is_none() && let Some(bytes) = shortfall {
+        SHORT[shortage(bytes)].fetch_add(1, Relaxed);
+    }
     PROGRESS[counter].fetch_add(1, Relaxed);
     if let Some(age) = age {
         PROGRESS[4 + usize::from(accepted)].fetch_max(u64::from(age), Relaxed);
@@ -1009,7 +1026,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
-            progress(map as usize, total, slots, (virtuals, physicals), false);
+            progress(map as usize, total, slots, (virtuals, physicals), Some(used.wrapping_add(total) - budget));
             add(reason, 1);
             add(REFUSED_BUDGET_BYTES, total);
             false
@@ -1092,7 +1109,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
-    progress(map as usize, total, slots, (virtuals, physicals), true);
+    progress(map as usize, total, slots, (virtuals, physicals), None);
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -1409,8 +1426,10 @@ pub(crate) fn line(frames: f64) {
     if crate::cardzones::times() {
         let [first, repeat, direct, recovered, retry_age, admit_age] =
             PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
-        if first | repeat | direct | recovered != 0 {
+        let [short64k, short1m, short8m, short200m, larger] = SHORT.each_ref().map(|c| c.swap(0, Relaxed));
+        if first | repeat | direct | recovered | short64k | short1m | short8m | short200m | larger != 0 {
             tracing::info!(frame = crate::frame::current(), first, repeat, direct, recovered,
+                short64k, short1m, short8m, short200m, larger,
                 retry_age, admit_age, "stream map progress, sampled 1/64 by address and shape, ages in frames");
         }
     }
@@ -1528,6 +1547,14 @@ mod tests {
                     assert_eq!(st.has_run(n as u32, gpu), expected.is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test40_map_shortage_uses_disjoint_inclusive_buckets() {
+        for (i, top) in [64 << 10, 1 << 20, 8 << 20, 200 << 20].into_iter().enumerate() {
+            assert_eq!(shortage(top), i);
+            assert_eq!(shortage(top + 1), i + 1);
         }
     }
 

@@ -1153,7 +1153,8 @@ pub(crate) fn report() {
 }
 
 fn animation_stage(name: &str) -> Option<usize> {
-    let key = name.strip_prefix("compute ")?.split_ascii_whitespace().next()?;
+    let name = name.strip_suffix(" (compute queue)").unwrap_or(name);
+    let key = name.strip_prefix("compute ").or_else(|| name.strip_suffix(']')?.rsplit_once(" [compute ").map(|(_, s)| s))?;
     ["da1656ad2910e4c7", "269b802f878c24e1", "f8425d3c03df62a0"].iter()
         .position(|&program| key == program)
 }
@@ -1164,6 +1165,8 @@ fn test40_animation_stages_require_the_whole_compute_name() {
     assert_eq!(animation_stage("compute f8425d3c03df62a0"), Some(2));
     assert_eq!(animation_stage("compute 269b802f878c24e1"), Some(1));
     assert_eq!(animation_stage("compute 269b802f878c24e10"), None);
+    assert_eq!(animation_stage("Pose [compute da1656ad2910e4c7] (compute queue)"), Some(0));
+    assert_eq!(animation_stage("compute da1656ad2910e4c7 + pixel"), None);
     assert_eq!(animation_stage("pixel da1656ad2910e4c7"), None);
 }
 
