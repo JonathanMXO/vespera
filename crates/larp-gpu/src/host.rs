@@ -4930,16 +4930,59 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// bottom-of-pipe writes, signals) never before the flight.
 fn landable(
     line: impl Iterator<Item = Option<(usize, u64)>>,
-    completed: [u64; 2],
+    mut query: impl FnMut(usize) -> u64,
 ) -> Result<usize, (usize, u64)> {
+    // Query each relevant queue once, while the line is locked. A
+    // signal-only prefix or an unfinished first flight need not cross
+    // the driver boundary for the other queue.
+    let mut completed = [None; 2];
     let mut n = 0;
     for item in line {
-        if let Some((q, fence)) = item && fence > completed[q] {
+        if let Some((q, fence)) = item && fence > *completed[q].get_or_insert_with(|| query(q)) {
             return if n == 0 { Err((q, fence)) } else { Ok(n) };
         }
         n += 1;
     }
     Ok(n)
+}
+
+#[test]
+#[ignore = "D3D12 queue-fence A/B, no dispatch"]
+fn test40_bench_queue_fences() {
+    use std::hint::black_box;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: standard D3D12 device creation and owned, idle test fences.
+    let fences: [ID3D12Fence; 2] = unsafe {
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).unwrap();
+        let d = dev.unwrap();
+        std::array::from_fn(|_| d.CreateFence(1, D3D12_FENCE_FLAG_NONE).unwrap())
+    };
+    for second in [0, 1] {
+        let line = [Some((0, 1)), None, Some((second, 1)), None];
+        let mut runs = [Vec::new(), Vec::new()];
+        for i in 0..13 {
+            for mode in [i % 2, 1 - i % 2] {
+                let begin = std::time::Instant::now();
+                for _ in 0..262144 {
+                    let iter = black_box(&line).iter().copied();
+                    // SAFETY: only reads the two idle fences above.
+                    let read = |q: usize| unsafe { fences[q].GetCompletedValue() };
+                    let result = if mode == 0 {
+                        let completed = [read(0), read(1)];
+                        let n = iter.take_while(|v| v.is_none_or(|(q, f)| f <= completed[q])).count();
+                        Ok(n)
+                    } else {
+                        landable(iter, read)
+                    };
+                    assert_eq!(black_box(result), Ok(4));
+                }
+                runs[mode].push(begin.elapsed().as_micros());
+            }
+        }
+        for v in &mut runs { v.sort_unstable(); }
+        println!("second={second} us {} -> {}", runs[0][6], runs[1][6]);
+    }
 }
 
 #[test]
@@ -4952,13 +4995,21 @@ fn landing_stops_at_the_first_unfinished_queue_without_reading_the_tail() {
                 let q = &items[..i];
                 let expected = q.iter().position(|f| f.is_some_and(|(k, v)| v > completed[k])).unwrap_or(i);
                 let mut visits = 0;
-                let result = landable(q.iter().copied().inspect(|_| visits += 1), completed);
+                let mut queries = [0; 2];
+                let result = landable(q.iter().copied().inspect(|_| visits += 1), |j| {
+                    queries[j] += 1;
+                    completed[j]
+                });
+                for (j, calls) in queries.into_iter().enumerate() {
+                    let seen = q[..visits].iter().flatten().any(|&(k, _)| k == j);
+                    assert_eq!(calls, usize::from(seen));
+                }
                 assert_eq!(result, if i > 0 && expected == 0 { Err((0, 3)) } else { Ok(expected) });
                 assert_eq!(visits, i.min(expected + 1));
             }
         }
     }
-    assert_eq!(landable(items[2..].iter().copied(), [4, 4]), Err((1, 5)));
+    assert_eq!(landable(items[2..].iter().copied(), |_| 4), Err((1, 5)));
 }
 
 
@@ -7054,9 +7105,8 @@ fn relay_worker() {
                     Late::Run(flight) => Some((flight.queue, flight.fence)),
                     _ => None,
                 });
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = match landable(fences, completed) {
+                // SAFETY: the host owns both live queue fences.
+                let n = match landable(fences, |q| unsafe { host.fences[q].GetCompletedValue() }) {
                     Ok(n) => n,
                     Err(fence) => break Err(fence),
                 };
