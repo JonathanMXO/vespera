@@ -461,10 +461,14 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // Merging replaces data operands, never branch targets. Only
+            // pruning changes predecessors and invalidates the tree here.
+            let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
+                let mut changed = self.merge(passes, &mut tree);
+                if passes & FOLD != 0 && self.prune() {
+                    tree = None;
+                    changed = true;
                 }
                 if !changed {
                     break;
@@ -499,8 +503,9 @@ impl Module {
         }
         if changed {
             self.prune();
+            let mut tree = None;
             for _ in 0..3 {
-                if !self.merge(passes) {
+                if !self.merge(passes, &mut tree) {
                     break;
                 }
             }
@@ -1365,12 +1370,12 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, cached: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
-        let tree = self.dominator_tree();
+        let tree = cached.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1398,7 +1403,7 @@ impl Module {
                             match one {
                                 None => one = Some(v),
                                 Some(o) if o == v => {}
-                                Some(_) => same = false,
+                                Some(_) => { same = false; break; }
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
@@ -1502,9 +1507,10 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0;
+            for pos in 0..body.len() {
+                let i = body[pos];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     if !has_bits {
@@ -1561,9 +1567,11 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = resolve(&repl, c);
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
@@ -2495,12 +2503,33 @@ mod tests {
     }
 
     #[test]
+    fn test40_pruned_predecessors_are_not_reused_by_later_folds() {
+        let mut m = Module::default();
+        let (entry, left, right, join) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (a, b) = (m.i32(4), m.i32(7));
+        let ty = m.int(32);
+        let cond = m.cmp(entry, pred::IULT, a, b);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+        m.terminate(left, Term::Br(join));
+        m.terminate(right, Term::Br(join));
+        let phi = m.phi(join, ty);
+        m.set_phi(phi, vec![(a, left), (b, right)]);
+        let ptr = m.global("check", ty, 3);
+        m.store(join, ptr, phi);
+        m.terminate(join, Term::Ret);
+        m.optimise(MODULE);
+        assert_eq!(m.reached(), [true, true, false, true]);
+        let Op::Store(p, v) = m.insts[m.blocks[join].body[0] as usize].op else { panic!() };
+        assert_eq!((p, v), (ptr, a));
+    }
+
+    #[test]
     fn four_influences_keep_order_and_final_values() {
         let (mut m, ptr) = influence_loop(1, Some(4096), 0);
         assert!(m.expand_pose_influences());
         assert!(m.prune());
         for _ in 0..3 {
-            m.merge(MODULE);
+            m.merge(MODULE, &mut None);
         }
         let Op::Store(p, result) = m.insts[m.blocks[3].body[0] as usize].op else { panic!() };
         assert_eq!(p, ptr);
