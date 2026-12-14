@@ -2297,7 +2297,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if !keep {
             if entry.watch.0.get() != 0 && texture.texture.is_ok() {
                 let reached = entry.watch.reached(for_draw);
-                if reached & 1 != 0 { observe_age(1, entry.frame); }
+                if reached & 1 != 0 {
+                    observe_age(1, entry.frame);
+                    crate::pager::late::visible(address);
+                }
                 if reached & 2 != 0 { observe_age(2, entry.frame); }
             }
             r.show(handle, view, &texture, same_address);

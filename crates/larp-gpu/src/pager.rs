@@ -1030,14 +1030,22 @@ fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Opt
     (next, same.then_some(age))
 }
 
+pub(crate) mod late;
+
+/// Successful address-based storage reads only. A read may cover just
+/// part of the sampled chunk; this is not a whole-resource ready signal.
+pub fn read_completed(at: usize, len: usize) {
+    late::note(at, len, None);
+}
+
 #[inline]
-fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfall: Option<u64>) {
+fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfall: Option<u64>) -> Option<u32> {
     let accepted = shortfall.is_none();
-    if !crate::cardzones::times() { return; }
+    if !crate::cardzones::times() { return None; }
     let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
         ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
     let hash = ((map as u64) ^ shape).wrapping_mul(0x9e3779b97f4a7c15);
-    if hash >> 58 != 0 { return; }
+    if hash >> 58 != 0 { return None; }
     let slot = ((hash >> 46) & 4095) as usize;
     let cell = &RETRIES[slot];
     let tag = ((hash >> 14) as u32).max(1);
@@ -1059,6 +1067,7 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), shortfal
         let peak = delay_peak(age, INITIAL[slot].load(Relaxed));
         PROGRESS[4 + usize::from(accepted)].fetch_max(peak, Relaxed);
     }
+    age.filter(|&frames| accepted && frames >= 30)
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1095,7 +1104,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
-            progress(map as usize, total, slots, (virtuals, physicals), Some(used.wrapping_add(total) - budget));
+            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some(used.wrapping_add(total) - budget));
             count_rejection(reason, total, &REFUSALS_BY_SIZE, &FRAME);
             false
         };
@@ -1186,7 +1195,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
-    progress(map as usize, total, slots, (virtuals, physicals), None);
+    if let Some(waited) = progress(map as usize, total, slots, (virtuals, physicals), None)
+        && let Some(i) = (0..count).max_by_key(|&i| size(i))
+    {
+        // SAFETY: the selected chunk is in this live map. All destination
+        // fields have been initialized by the successful hand-out above.
+        let start = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
+        late::begin(start, size(i) as usize, waited);
+    }
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -1218,6 +1234,11 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    // Forget before any address can be reused, including a kept prefix.
+    let watched = late::active();
+    if watched != 0 && (0..virtuals + physicals).any(|i| field(i, 1) as usize == watched) {
+        late::release(watched);
+    }
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
@@ -1533,6 +1554,7 @@ pub(crate) fn line(frames: f64) {
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     collect_rejections(&REFUSALS_BY_SIZE, &mut n);
     if crate::cardzones::times() {
+        late::report();
         let [first, repeat, direct, recovered, retry_peak, admit_peak] =
             PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
         let [short64k, short1m, short8m, short200m, larger] = SHORT.each_ref().map(|c| c.swap(0, Relaxed));

@@ -570,6 +570,10 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        if result.is_ok() && matches!(job.into, Some(Destination::Title))
+            && let Some((at, len)) = job.request.address_destination() {
+            larp_gpu::pager::read_completed(at, len);
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {

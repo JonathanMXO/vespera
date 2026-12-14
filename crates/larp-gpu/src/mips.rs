@@ -3727,6 +3727,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            crate::pager::late::note(l.memory, l.size as usize, Some(handle));
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.append(ops);
         }
