@@ -90,6 +90,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// IEEE binary16 (`half`): only with native 16-bit operations ([`Module::native16`]).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -160,6 +162,16 @@ pub(crate) enum Rmw {
     UMin = 10,
 }
 
+/// The module's data layout: 16-bit types aligned to 16 bits with native 16-bit operations,
+/// to 32 without (DXC's two layouts; the validator holds a module to the one its flags say).
+pub(crate) fn data_layout(native16: bool) -> &'static [u8] {
+    if native16 {
+        b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+    } else {
+        b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cast {
     Trunc = 0,
@@ -169,6 +181,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// To a narrower float (`float` to `half`): with native 16-bit operations only.
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -296,6 +310,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// See [`Module::set_native16`].
+    native16: bool,
 }
 
 impl Module {
@@ -352,6 +368,16 @@ impl Module {
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
+    }
+    /// `half`. A module with it, or with `i16`, is laid out for native 16-bit operations
+    /// ([`Self::native16`]), which its shader flags must then declare.
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    /// The module is laid out for native 16-bit operations (`i16:16`, `f16:16`): as its
+    /// shader flags say (`UseNativeLowPrecision`), which the validator holds it to.
+    pub fn set_native16(&mut self, on: bool) {
+        self.native16 = on;
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -936,6 +962,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -964,11 +991,7 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        w.record_bytes(3, &[], data_layout(self.native16));
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

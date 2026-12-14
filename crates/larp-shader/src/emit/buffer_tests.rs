@@ -996,6 +996,170 @@ mod gpu {
         }
     }
 
+    /// `v_cvt_pkrtz_f16_f32 v0, v1, v2` (both halves toward zero), with the host's own
+    /// conversion or not ([`lower::native_half_conversions`]).
+    fn pkrtz(hash: u64, wave32: bool, native: bool) -> HostShader {
+        let _hash = super::super::by_hash::enter_hash(hash);
+        let old = (lower::TEST_HOST_WAVE32.replace(Some(wave32)), lower::TEST_HOST_NATIVE16.replace(Some(native)));
+        let cs = build_valu_cs(&[0x2f << 25 | 2 << 9 | u32::from(vgpr(1))]);
+        lower::TEST_HOST_WAVE32.set(old.0);
+        lower::TEST_HOST_NATIVE16.set(old.1);
+        cs
+    }
+
+    /// The f16 of `x` toward zero as the console makes it: the largest half for an
+    /// overflow, f32 denormals as zeros, a NaN's top payload bits quieted.
+    fn half_toward_zero(x: u32) -> u32 {
+        let (s, a) = ((x >> 16) & 0x8000, x & 0x7fff_ffff);
+        s | match a {
+            0x7f80_0001.. => (a >> 13) & 0x3ff | 0x7e00,
+            0x7f80_0000 => 0x7c00,
+            0x4780_0000.. => 0x7bff,
+            0x3880_0000.. => (a - 0x3800_0000) >> 13,
+            0x0080_0000.. => (f32::from_bits(a) * 16_777_216.0).trunc() as u32,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn native_half_conversion_is_scoped_to_its_hosts_and_rounding() {
+        for hash in [0, 0xfb93_cb23_cbe5_8dc0, 0x3b8e_20bf_bc47_af72, 0xa0f0_a3c9_7bd2_074d] {
+            for wave32 in [true, false] {
+                let native = pkrtz(hash, wave32, true);
+                assert_ne!(native.dxil, pkrtz(hash, wave32, false).dxil, "hash {hash:x}");
+                // SFI0's native 16-bit operations bit, as the runtime reads it.
+                assert_ne!(sfi0(&native.dxil) & 0x4_0000, 0);
+                assert_eq!(sfi0(&pkrtz(hash, wave32, false).dxil) & 0x4_0000, 0);
+            }
+        }
+        // Conversions to nearest even stay integer: the host's does not round so.
+        let rne = |hash, native| {
+            let old = lower::TEST_HOST_NATIVE16.replace(Some(native));
+            let cs = strand_half(hash, true);
+            lower::TEST_HOST_NATIVE16.set(old);
+            cs
+        };
+        for hash in [0, 0x59b1_ba49_4f18_c894, 0x0a5d_4f90_47b3_dce4, 0x269b_802f_878c_24e1] {
+            let native = rne(hash, true);
+            assert_eq!(native.dxil, rne(hash, false).dxil, "hash {hash:x}");
+            assert_eq!(sfi0(&native.dxil) & 0x4_0000, 0);
+        }
+        let layout = |native| String::from_utf8(super::super::bitcode::data_layout(native).to_vec()).unwrap();
+        assert!(layout(true).contains("-i16:16-") && layout(true).contains("-f16:16-"));
+        assert!(layout(false).contains("-i16:32-") && layout(false).contains("-f16:32-"));
+        assert_eq!(half_toward_zero(0x3300_0001), 0);
+        assert_eq!(half_toward_zero(0x3380_0000), 1);
+        assert_eq!(half_toward_zero(0xc77f_ffff), 0xfbff);
+        assert_eq!(half_toward_zero(0x7fc0_0000), 0x7e00);
+    }
+
+    /// The feature bits of a container's `SFI0` part.
+    fn sfi0(container: &[u8]) -> u64 {
+        let parts = u32::from_le_bytes(container[28..32].try_into().unwrap()) as usize;
+        for k in 0..parts {
+            let at = u32::from_le_bytes(container[32 + 4 * k..36 + 4 * k].try_into().unwrap()) as usize;
+            if &container[at..at + 4] == b"SFI0" {
+                return u64::from_le_bytes(container[at + 8..at + 16].try_into().unwrap());
+            }
+        }
+        panic!("no SFI0 part")
+    }
+
+    #[test]
+    #[ignore = "requires native wave32 D3D12 with native 16-bit operations"]
+    fn native_half_conversion_matches_toward_zero_on_hardware() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        let mut inputs = Vec::new();
+        // Every exponent, both signs, either side of a tie, and NaN payloads.
+        for exp in 0..=255u32 {
+            for sign in [0, 1 << 31] {
+                for mant in [0, 1, 2, 4095, 4096, 4097, 0x2000, 0x3000, 0x40_0000, 0x40_1000, 0x7f_e000, 0x7f_ffff] {
+                    inputs.push(sign | (exp << 23) | mant);
+                }
+            }
+        }
+        // Half-subnormal steps at every power of two, and their neighbours.
+        for n in [1u32, 2, 3, 7, 15, 31, 63, 127, 255, 511, 512, 1022, 1023, 1024] {
+            let step = (n as f32 / 16_777_216.0).to_bits();
+            for bits in [step - 1, step, step + 1] {
+                inputs.extend([bits, bits | 0x8000_0000]);
+            }
+        }
+        // And a sweep of the whole range: 65,536 inputs 65,537 apart.
+        inputs.extend((0..=u32::from(u16::MAX)).map(|i| i.wrapping_mul(65_537)));
+        // Each input in the low half, its neighbour in the high one.
+        let cases: Vec<_> = inputs.iter().zip(inputs.iter().cycle().skip(1)).map(|(&lo, &hi)| [lo, hi, 0, 0]).collect();
+        let model: Vec<_> = cases.iter().map(|c| half_toward_zero(c[0]) | half_toward_zero(c[1]) << 16).collect();
+        for hash in [0, 0xfb93_cb23_cbe5_8dc0] {
+            let integer = run(&host, &pkrtz(hash, true, false), &cases, None).expect("integer");
+            let native = run(&host, &pkrtz(hash, true, true), &cases, None).expect("native");
+            for (name, got) in [("integer", &integer), ("native", &native)] {
+                let wrong: Vec<_> = cases.iter().zip(got.iter().zip(&model))
+                    .filter(|(_, (g, e))| g != e).take(8)
+                    .map(|(c, (g, e))| format!("{:#010x} {:#010x}: {g:#010x} not {e:#010x}", c[0], c[1])).collect();
+                assert!(wrong.is_empty(), "hash {hash:x}, {name}: {wrong:?}");
+            }
+        }
+    }
+
+    /// GPU time of `v_cvt_pkrtz_f16_f32`, integer against native: 1,024 lanes, each a loop
+    /// of case word 0 rounds over two independent chains of 32 conversions, each conversion
+    /// fed the last one's bits. A dispatch's time is the difference between 17 dispatches
+    /// and one, over 16, median of 7 runs a way in A B B A order.
+    #[test]
+    #[ignore = "requires native wave32 D3D12 with native 16-bit operations; a benchmark"]
+    fn bench_native_half_conversion_toward_zero() {
+        use std::time::Instant;
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("hardware");
+        const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u16) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | (src0 as u32 & 0x1FF)
+        }
+        let mut body = Vec::new();
+        for _ in 0..32 {
+            body.push(vop2(0x2f, 0, 2, vgpr(1))); // v0 = pkrtz(v1, v2)
+            body.push(vop2(0x1d, 1, 0, vgpr(1))); // v1 ^= v0
+            body.push(vop2(0x2f, 5, 4, vgpr(3))); // v5 = pkrtz(v3, v4)
+            body.push(vop2(0x1d, 3, 5, vgpr(3))); // v3 ^= v5
+        }
+        let back = -(body.len() as i32 + 3) as i16;
+        body.push(0x8000_0000 | 1 << 23 | 129 << 8); // s_sub_u32 s0, s0, 1
+        body.push(0xBF00_0000 | 7 << 16 | 128 << 8); // s_cmp_lg_u32 s0, 0
+        body.push(0xBF80_0000 | 5 << 16 | u32::from(back as u16)); // s_cbranch_scc1 loop
+        body.push(vop2(0x1d, 0, 5, vgpr(0))); // v0 ^= v5
+        let build = |native: bool| {
+            let old = (lower::TEST_HOST_WAVE32.replace(Some(true)), lower::TEST_HOST_NATIVE16.replace(Some(native)));
+            let cs = build_cs_with(&body, false, [1024, 1, 1], false, false);
+            lower::TEST_HOST_WAVE32.set(old.0);
+            lower::TEST_HOST_NATIVE16.set(old.1);
+            cs
+        };
+        let shaders = [build(false), build(true)];
+        let rounds = 2048u32;
+        let case = [rounds, 0x3f80_1234, 0x4123_4567, 0xbeef_1234];
+        let check = run(&host, &shaders[0], &[case], None).expect("integer");
+        assert_eq!(run(&host, &shaders[1], &[case], None).expect("native"), check);
+        let mut times = [Vec::new(), Vec::new()];
+        for r in 0..14 {
+            let way = [0, 1, 1, 0][r % 4];
+            let t = |n: usize| {
+                let t0 = Instant::now();
+                run(&host, &shaders[way], &vec![case; n], None).expect("bench");
+                t0.elapsed().as_secs_f64()
+            };
+            let (one, many) = (t(1), t(17));
+            times[way].push((many - one) / 16.0 * 1e3);
+        }
+        for v in &mut times {
+            v.sort_by(f64::total_cmp);
+        }
+        println!(
+            "pkrtz bench, ms a dispatch (1,024 lanes x {rounds} rounds x 64 conversions): integer {:.3} -> native {:.3} ({:+.1} %)",
+            times[0][3], times[1][3], (times[1][3] / times[0][3] - 1.0) * 100.0
+        );
+    }
+
     fn scalar_heap_pair(hash: u64, wave32: bool) -> HostShader {
         let _hash = super::super::by_hash::enter_hash(hash);
         let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));

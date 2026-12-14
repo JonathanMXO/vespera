@@ -2633,6 +2633,36 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`native_half_conversions`] as `Some(on)`, whatever
+    /// [`set_host_native16`] said.
+    pub(super) static TEST_HOST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host's own f32-to-f16 conversion (`fptrunc` to `half`, a native 16-bit
+/// operation) is the console's toward zero: a Windows NVIDIA card whose driver reports native
+/// 16-bit operations (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`). On an RTX 4050 laptop it
+/// rounds toward zero, half subnormals and the largest half for an overflow included, on
+/// every one of 75,764 inputs of every exponent, tie and range but NaNs (whose bits the
+/// conversion sets as before); so it does not round to nearest even, and the conversions
+/// that do keep their integer forms. No other host has been measured: they keep them all.
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether conversions to f16 toward zero (`v_cvt_pkrtz_f16_f32`, a mode that rounds toward
+/// zero) are the host's own ([`set_host_native16`]).
+pub fn native_half_conversions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE16.get() {
+        return on;
+    }
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card whose driver reports
 /// no byte offset views (`D3D12_OPTIONS22`), as every RDNA 2 card does and no RDNA 3 or 4 one
 /// ([`heap_first_lane`], [`heap_nonuniform_programs`]).
@@ -5485,7 +5515,9 @@ impl<'a> Lower<'a> {
         // Keep PreSkin on its existing conversion. The compact form
         // helped Style, but not the short PreSkin dispatches.
         let hash = super::by_hash::current_hash();
-        let r = if !rtz && self.max_shift && (strand_dynamics(hash) || scene_integer_rne(hash))
+        let r = if rtz && native_half_conversions() {
+            self.native_rtz(a)
+        } else if !rtz && self.max_shift && (strand_dynamics(hash) || scene_integer_rne(hash))
         {
             if scene_integer_rne(hash)
                 || matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
@@ -5506,6 +5538,20 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// The host's own conversion of the magnitude `a` (sign bit clear) to a half, rounded
+    /// toward zero, in the low 16 bits ([`native_half_conversions`]). Its NaNs are the
+    /// host's, replaced by the caller's; f32 denormals read as zero, as in the integer
+    /// form.
+    fn native_rtz(&mut self, a: V) -> V {
+        let c = self.cur;
+        self.s.flags |= super::shader::flags::LOW_PRECISION | super::shader::flags::NATIVE_LOW_PRECISION;
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let x = self.as_float(a);
+        let h = self.s.m.cast(c, Cast::FpTrunc, x, half);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
     }
 
     /// At 0.5 the f32 step is exactly the binary16 subnormal step, 2^-24.
