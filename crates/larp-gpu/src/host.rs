@@ -17086,37 +17086,63 @@ fn for_each_mip_wave(seen_len: usize, resolved: &[MipWaveOp], mut emit: impl FnM
     if resolved.is_empty() {
         return;
     }
-    // 0 = untouched in current wave, 1 = COPY_SOURCE, 2 = COPY_DEST.
-    let mut wave_state = vec![0u8; seen_len];
-    let mut touched = Vec::new();
-    let mut start = 0usize;
+    // The current wave owns two consecutive nonzero markers. A fresh
+    // pair invalidates every previous role without tracking touched slots.
+    let mut roles = vec![0u8; seen_len];
+    let mut src = 1u8;
+    let mut start = 0;
     for (k, op) in resolved.iter().enumerate() {
-        let conflict = op.from.is_some_and(|f| wave_state[f] == 2)
-            || wave_state[op.into] == 1
+        let conflict = op.from.is_some_and(|f| roles[f] == src + 1)
+            || roles[op.into] == src
             || op.from == Some(op.into);
         if conflict && k > start {
             emit(start..k);
-            for &idx in &touched {
-                wave_state[idx] = 0;
+            if src == 253 {
+                roles.fill(0);
+                src = 1;
+            } else {
+                src += 2;
             }
-            touched.clear();
             start = k;
         }
         if let Some(f) = op.from {
-            if wave_state[f] == 0 {
-                touched.push(f);
-            }
-            wave_state[f] = 1;
+            roles[f] = src;
         }
-        if wave_state[op.into] == 0 {
-            touched.push(op.into);
-        }
-        wave_state[op.into] = 2;
+        roles[op.into] = src + 1;
     }
-    if start < resolved.len() {
-        emit(start..resolved.len());
-    }
+    emit(start..resolved.len());
 }
+
+#[test]
+fn mip_wave_markers_wrap_without_reusing_stale_accesses() {
+    // Independent reference: check prior operations in the same wave directly.
+    let mut seed = 41u32;
+    for count in [1, 2, 7, 32, 512] {
+        let mut ops = Vec::new();
+        for op in 0..8192 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let into = (seed >> 16) as usize % count;
+            let from = (seed & 3 != 0).then_some((seed >> 2) as usize % count);
+            ops.push(MipWaveOp { op, from, into });
+        }
+        let mut expected = Vec::new();
+        let mut start = 0;
+        for (i, op) in ops.iter().enumerate() {
+            if i > start && (op.from == Some(op.into) || ops[start..i].iter().any(|prev|
+                op.from == Some(prev.into) || (prev.from == Some(op.into) && prev.into != op.into)
+            )) {
+                expected.push(start..i);
+                start = i;
+            }
+        }
+        expected.push(start..ops.len());
+        let mut actual = Vec::new();
+        for_each_mip_wave(count, &ops, |range| actual.push(range));
+        assert_eq!(actual, expected);
+    }
+    for_each_mip_wave(0, &[], |_| panic!("empty batch"));
+}
+
 
 #[test]
 fn test41_mip_barrier_waves_coalesce_independent_ops_and_preserve_hazards() {
