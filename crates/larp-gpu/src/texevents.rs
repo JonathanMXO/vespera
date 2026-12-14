@@ -687,8 +687,54 @@ impl Drop for Hosted {
 /// address (a new number there), whatever texture that event made.
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
+// Sampled under the existing registry lock, per entry rather than per slot.
+struct Milestones(std::cell::Cell<u8>);
+
+impl Milestones {
+    // Bit 0: registry picked a visible view. Bit 1: a draw requested
+    // a remake. Cached descriptor hits need no remake and aren't counted.
+    fn reached(&self, draw: bool) -> u8 {
+        let left = self.0.get();
+        let reached = left & if draw { 3 } else { 1 };
+        self.0.set(left & !reached);
+        reached
+    }
+}
+
+#[test]
+fn test40_mip_view_and_draw_are_independent_one_shots() {
+    let watch = Milestones(std::cell::Cell::new(3));
+    assert_eq!(watch.reached(false), 1);
+    assert_eq!(watch.reached(false), 0);
+    assert_eq!(watch.reached(true), 2);
+    assert_eq!(watch.reached(true), 0);
+    let both = Milestones(std::cell::Cell::new(3));
+    assert_eq!(both.reached(true), 3);
+    assert_eq!(both.reached(false), 0);
+}
+
+static AGE: [[AtomicU64; 7]; 3] = [const { [const { AtomicU64::new(0) }; 7] }; 3];
+
+fn observe_age(step: usize, frame: u64) {
+    let age = crate::frame::current().saturating_sub(frame);
+    let bucket = match age { 0 => 0, 1 => 1, 2..=4 => 2, 5..=15 => 3, 16..=60 => 4, _ => 5 };
+    AGE[step][bucket].fetch_add(1, Relaxed);
+    AGE[step][6].fetch_max(age, Relaxed);
+}
+
+pub(crate) fn view_ages() {
+    for (step, stage) in ["published_after_wait", "first_view", "first_draw_remake"].into_iter().enumerate() {
+        let [same, one, to4, to15, to60, later, peak] = AGE[step].each_ref().map(|c| c.swap(0, Relaxed));
+        if same | one | to4 | to15 | to60 | later != 0 {
+            tracing::info!(frame = crate::frame::current(), stage, same, one, to4, to15, to60, later, peak,
+                "mip handle age from exchange in frames");
+        }
+    }
+}
+
 /// A texture the title placed, by its start address.
 struct Entry {
+    watch: Milestones,
     key: [u32; 14],
     /// The first level its last event showed.
     first: u32,
@@ -1571,6 +1617,7 @@ pub(crate) fn placed(view: &View) {
             let replaced = r.entries.insert(
                 address,
                 Entry {
+                    watch: Milestones(std::cell::Cell::new(0)),
                     key,
                     first,
                     serial,
@@ -1792,12 +1839,16 @@ impl Found {
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
+    let key = crate::resource::placed_desc_key(resource);
+    find_entry(r.entries.get(&address), address, &key, desc)
+}
+
+fn find_entry(entry: Option<&Entry>, address: u64, key: &[u32; 14], desc: &[u32; 16]) -> Found {
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
-        Some(e) if e.key == key => e,
+    let e = match entry {
+        Some(e) if &e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
         None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
@@ -2165,7 +2216,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
-        let texture = find(r, view);
+        // One tree search for both the view and the hold decision.
+        let entry = r.entries.get(&address);
+        let texture = find_entry(entry, address, &new_key, desc);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -2174,7 +2227,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
         let same_address = !released && showing.is_some_and(|(old, _)| old.address == address);
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(entry) = entry.filter(|e| e.key == new_key) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2182,6 +2235,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             return (texture, Err(released));
         };
+        let new = entry.hosted.clone();
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
         // by its name, the slot's own record or not.
@@ -2241,6 +2295,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
+            if entry.watch.0.get() != 0 && texture.texture.is_ok() {
+                let reached = entry.watch.reached(for_draw);
+                if reached & 1 != 0 { observe_age(1, entry.frame); }
+                if reached & 2 != 0 { observe_age(2, entry.frame); }
+            }
             r.show(handle, view, &texture, same_address);
         }
         (texture, Ok((new, class, early, keep, diag)))
@@ -2718,6 +2777,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
+            watch: Milestones(std::cell::Cell::new(if crate::cardzones::times() { 3 } else { 0 })),
             key,
             first,
             serial,
@@ -2775,6 +2835,9 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
             entry.hosted.leave();
             return false;
         };
+        if crate::cardzones::times() {
+            observe_age(0, entry.frame);
+        }
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
         true

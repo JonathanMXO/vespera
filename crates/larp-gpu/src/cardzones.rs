@@ -1014,6 +1014,7 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
+    crate::texevents::view_ages();
     crate::poolheap::probe_report();
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
