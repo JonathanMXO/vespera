@@ -24,7 +24,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -524,6 +527,48 @@ fn access_violation_detail(
     format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
+// Query the OS only on an unhandled access violation. Never take a GPU
+// or title lock here: the faulting thread could already hold either one.
+fn fault_memory() -> String {
+    let mut system = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both output buffers are writable and sized for their APIs.
+    // The current process pseudo-handle needs no close.
+    let (thread, sys_ok, proc_ok) = unsafe {
+        (
+            GetCurrentThreadId(),
+            K32GetPerformanceInfo(&mut system, system.cb) != 0,
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) != 0,
+        )
+    };
+    memory_line(thread, sys_ok.then_some(&system), proc_ok.then_some(&process))
+}
+
+fn memory_line(thread: u32, sys: Option<&PERFORMANCE_INFORMATION>, process: Option<&PROCESS_MEMORY_COUNTERS>) -> String {
+    use std::fmt::Write;
+    let mut text = format!("  fault memory (MiB) thread={thread}");
+    if let Some(info) = sys.filter(|i| i.PageSize != 0) {
+        let mib = |pages: usize| pages.saturating_mul(info.PageSize) >> 20;
+        let _ = write!(text, " commit={} limit={} headroom={} available_ram={}",
+            mib(info.CommitTotal), mib(info.CommitLimit),
+            mib(info.CommitLimit.saturating_sub(info.CommitTotal)), mib(info.PhysicalAvailable));
+    } else {
+        text.push_str(" system=unavailable");
+    }
+    if let Some(p) = process {
+        let _ = write!(text, " process_commit={} working_set={}", p.PagefileUsage >> 20, p.WorkingSetSize >> 20);
+    } else {
+        text.push_str(" process=unavailable");
+    }
+    text
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -625,6 +670,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         }
     }
     if to_file {
+        if code == EXCEPTION_ACCESS_VIOLATION {
+            line(fault_memory());
+        }
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
@@ -914,6 +962,36 @@ mod tests {
                 .cast::<u32>()
                 .write_unaligned(value);
         }
+    }
+
+    #[test]
+    fn fault_memory_separates_commit_from_ram_and_handles_missing_queries() {
+        let mut system = PERFORMANCE_INFORMATION {
+            PageSize: 4096, CommitTotal: 3 * 256, CommitLimit: 5 * 256, PhysicalAvailable: 256,
+            ..Default::default()
+        };
+        let process = PROCESS_MEMORY_COUNTERS {
+            PagefileUsage: 2 << 20, WorkingSetSize: 1 << 20, ..Default::default()
+        };
+        let full = memory_line(7, Some(&system), Some(&process));
+        assert!(full.contains("thread=7 commit=3 limit=5 headroom=2 available_ram=1"));
+        assert!(full.ends_with("process_commit=2 working_set=1"));
+        system.CommitTotal = system.CommitLimit + 1;
+        let partial = memory_line(7, Some(&system), None);
+        assert!(partial.contains("headroom=0"));
+        assert!(partial.ends_with("process=unavailable"));
+        system.PageSize = 0;
+        assert!(memory_line(7, Some(&system), Some(&process)).contains("system=unavailable process_commit=2"));
+        assert!(memory_line(7, None, None).ends_with("system=unavailable process=unavailable"));
+    }
+
+    #[test]
+    #[ignore = "requires native Windows process and commit counters"]
+    fn live_memory_sample_without_triggering_a_fault() {
+        let line = fault_memory();
+        println!("{line}");
+        assert!(!line.contains("unavailable"));
+        assert!(line.contains(" headroom=") && line.contains(" working_set="));
     }
 
     #[test]
