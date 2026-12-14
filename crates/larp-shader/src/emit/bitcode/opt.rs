@@ -1233,6 +1233,22 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
+                // A u32 converted to f32 lies in [0, 2^32]. Its reciprocal
+                // is +inf for zero and at least 2^-32 otherwise. Neither can
+                // equal zero, even with denormal flushing. Keep the actual
+                // division, product and any unrelated zero test untouched.
+                if zero_tests && matches!(p, pred::OEQ | pred::UNE)
+                    && matches!(super::super::by_hash::current_hash(),
+                        0xa53a_7977_fe76_2268 | 0x2fe0_7814_6e70_45ff)
+                    && let (V::Inst(j), V::Const(k)) = (a, b)
+                    && matches!(self.consts[k as usize].1, Const::Float(0))
+                    && let Op::Bin(Bin::SDiv, V::Const(one), V::Inst(d)) = self.insts[j as usize].op
+                    && matches!(self.consts[one as usize].1, Const::Float(0x3f80_0000))
+                    && let Op::Cast(Cast::UiToFp, x) = self.insts[d as usize].op
+                    && self.int_bits(self.type_of(x)) == Some(32)
+                {
+                    return Some(self.bool(p == pred::UNE));
+                }
                 // Negation cannot change an ordered-zero test. Keep the
                 // original subtraction for any other use (including -0).
                 if zero_tests && matches!(p, pred::OEQ | pred::UNE)
@@ -2166,6 +2182,42 @@ mod tests {
             assert!(changed && matches!(m.insts[i as usize].op, Op::Cmp(q,a,b) if (q,a,b)==(inv,x,y)));
             for relation in [1, 2, 4, 8] {
                 assert_eq!(inv & relation != 0, p & relation == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn reciprocal_zero_fold_needs_unsigned_dword_unit_numerator_and_profile() {
+        for hash in [0xa53a_7977_fe76_2268, 0x2fe0_7814_6e70_45ff, 0] {
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            let mut m = Module::default();
+            let b = m.new_block();
+            let ft = m.float();
+            let one = m.f32(0x3f80_0000);
+            let zero = m.f32(0);
+            let it = m.int(32);
+            let word = m.undef(it);
+            let other = m.undef(ft);
+            let den = m.cast(b, Cast::UiToFp, word, ft);
+            let signed = m.cast(b, Cast::SiToFp, word, ft);
+            let xt = m.int(64);
+            let wide = m.undef(xt);
+            let large = m.cast(b, Cast::UiToFp, wide, ft);
+            for (x, y, test, rhs, enabled, valid) in [
+                (one, den, pred::OEQ, zero, true, true),
+                (one, den, pred::UNE, zero, true, true),
+                (one, den, pred::OEQ, zero, false, false),
+                (zero, den, pred::OEQ, zero, true, false),
+                (one, signed, pred::OEQ, zero, true, false),
+                (one, large, pred::OEQ, zero, true, false),
+                (one, other, pred::OEQ, zero, true, false),
+                (one, den, pred::OEQ, one, true, false),
+                (one, den, pred::OLT, zero, true, false),
+            ] {
+                let r = m.bin(b, Bin::SDiv, x, y);
+                let V::Inst(i) = m.cmp(b, test, r, rhs) else { unreachable!() };
+                let got = m.simplify(i, &mut false, true, true, enabled, false);
+                assert_eq!(got, (valid && hash != 0).then(|| m.bool(test == pred::UNE)));
             }
         }
     }
