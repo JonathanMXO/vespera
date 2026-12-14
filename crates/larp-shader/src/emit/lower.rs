@@ -1983,12 +1983,12 @@ pub(super) fn scene_pass(hash: u64) -> bool {
     )
 }
 
-// Only round-to-nearest uses the shorter integer path. Never RTZ.
+// Only round-to-nearest uses the shorter half-float path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
     matches!(hash, 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
         0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 | 0xb58e_b3ca_6ee4_6427 |
         0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
-        0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 |
+        0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 | 0xa0f0_a3c9_7bd2_074d |
         0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935)
 }
 
@@ -5429,9 +5429,9 @@ impl<'a> Lower<'a> {
         let hash = super::by_hash::current_hash();
         let r = if !rtz && self.max_shift && (strand_dynamics(hash) || scene_integer_rne(hash))
         {
-            if matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
-                | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec
-                | 0xf842_5d3c_03df_62a0)
+            if scene_integer_rne(hash)
+                || matches!(hash, 0x8080_af82_aaac_33df | 0x5b6e_ed17_c131_f881
+                    | 0xae83_305f_523f_4b1b | 0x006d_583a_371f_22ec)
             {
                 self.interpolated_rne(a, rebased, k13)
             } else {

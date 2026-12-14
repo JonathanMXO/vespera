@@ -894,11 +894,16 @@ mod gpu {
     fn interpolated_half_preserves_wave64_and_other_programs() {
         let reference = strand_half(0, false).dxil;
         let style = strand_half(0x269b_802f_878c_24e1, true).dxil;
+        let interp = strand_half(0x8080_af82_aaac_33df, true).dxil;
         let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
         for key in [0x8080_af82_aaac_33df, 0x5b6e_ed17_c131_f881,
-                    0xae83_305f_523f_4b1b, 0x006d_583a_371f_22ec] {
+                    0xae83_305f_523f_4b1b, 0x006d_583a_371f_22ec,
+                    0x59b1_ba49_4f18_c894, 0xfb93_cb23_cbe5_8dc0,
+                    0x3b8e_20bf_bc47_af72, 0x674e_860f_9713_b8ce,
+                    0xa0f0_a3c9_7bd2_074d] {
             assert_eq!(strand_half(key, false).dxil, reference);
             assert_eq!(strand_half(key, true).dxil != style, fold);
+            assert_eq!(strand_half(key, true).dxil, interp);
         }
     }
 
