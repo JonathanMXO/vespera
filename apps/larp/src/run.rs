@@ -21,8 +21,15 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    // The device beside the title's loading: it took longer than the loading (`make_host_early`).
+    if execute {
+        larp_gpu::make_host_early();
+    }
+    let started = std::time::Instant::now();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let read_ms = started.elapsed().as_millis();
     let prepared = larp_loader::prepare(&original)?;
+    let prepared_ms = started.elapsed().as_millis() - read_ms;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
@@ -48,7 +55,14 @@ pub fn run(
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    let before_load = started.elapsed().as_millis();
     let image = larp_loader::load(&prepared, &images)?;
+    tracing::info!(
+        read_ms,
+        prepared_ms,
+        loaded_ms = started.elapsed().as_millis() - before_load,
+        "start: the title read, prepared and its image written or found the same"
+    );
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {

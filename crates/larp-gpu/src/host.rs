@@ -2637,6 +2637,36 @@ fn max_wave_to_set(kept: u32, device: u32) -> u32 {
     if kept != 0 { kept } else { device }
 }
 
+/// Starts making the host device on a thread of its own, at the start of a run: the run reads,
+/// prepares and binds the title meanwhile, and its first use of the device ([`host`], the
+/// upscaler's prepare) waits for this one instead of making it. The making took 9 to 11 s on an
+/// RTX 4050 laptop in Tests 42-44 (6 s before them), most of it the NVIDIA driver opening its
+/// shader cache for this program's name (8 + 4 GB of `DXCache` files; the same
+/// `D3D12CreateDevice` under another name: 0.2-0.4 s), and it waited behind the 5 to 7 s of
+/// reading and preparing the title.
+///
+/// Not under Wine (vkd3d's options are set in the environment as the device is made), with
+/// Streamline (made through its proxy, from its own start) or a PIX capture (its libraries hook
+/// the making): there the device is made where it was.
+pub fn make_host_early() {
+    if !made_early(!on_wine(), crate::slfg::backend_streamline(), crate::pix::capturing()) {
+        return;
+    }
+    let made = std::thread::Builder::new().name("larp-host-early".to_owned()).spawn(|| {
+        let at = std::time::Instant::now();
+        let made = host().is_some();
+        tracing::info!(made, ms = at.elapsed().as_millis() as u64, "host device: made at the run's start, beside the title's loading");
+    });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "host device: no thread to make it early; made at its first use");
+    }
+}
+
+/// Whether [`make_host_early`] makes the device: native Windows, neither Streamline nor PIX.
+fn made_early(native: bool, streamline: bool, pix: bool) -> bool {
+    native && !streamline && !pix
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
@@ -2650,6 +2680,14 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+#[test]
+fn the_device_is_made_early_only_where_nothing_hooks_its_making() {
+    assert!(made_early(true, false, false));
+    assert!(!made_early(false, false, false), "Wine: vkd3d reads its options as the device is made");
+    assert!(!made_early(true, true, false), "Streamline makes the queue through its proxy");
+    assert!(!made_early(true, false, true), "PIX's libraries hook the making");
 }
 
 /// What a host device's ray-tracing tier means for a run.
