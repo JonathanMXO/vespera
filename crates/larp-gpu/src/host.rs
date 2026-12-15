@@ -15355,10 +15355,14 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let build = build_name();
-        let prefix = if caption.is_empty() { "Vespera" } else { " | Vespera" };
+        // A window we named (`WINDOW_NAME`) is not named twice.
+        let ours: Vec<u16> = crate::WINDOW_NAME.encode_utf16().collect();
+        let lead: &[u16] = if *caption == ours { &[] } else { caption };
+        let name = crate::WINDOW_NAME;
+        let prefix = if lead.is_empty() { name.to_owned() } else { format!(" | {name}") };
         let tag = if build == "dev" { String::new() } else { format!(" {build}") };
-        let text = format!("{prefix}{tag} Â· {fps:.0} fps Â· {ms:.1} ms Â· {draws:.0} draws");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let text = format!("{prefix}{tag} · {fps:.0} fps · {ms:.1} ms · {draws:.0} draws");
+        let mut text: Vec<u16> = lead.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and

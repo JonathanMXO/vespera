@@ -151,6 +151,12 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The title's window, fitted to the screen, with our procedure in front of
+/// its own. A top-level window is named [`larp_gpu::WINDOW_NAME`]: the title
+/// names it with its internal code name, which showed in the title bar and
+/// the taskbar for the second before the picture went full screen. The title
+/// never looks a window up by its name (no `FindWindow` or `GetWindowText` in
+/// its image).
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -166,7 +172,10 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let ours: Vec<u16> = larp_gpu::WINDOW_NAME.encode_utf16().chain([0]).collect();
+    let name = if parent.is_null() { ours.as_ptr() } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window named ours).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -192,7 +201,10 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let ours: Vec<u8> = larp_gpu::WINDOW_NAME.bytes().chain([0]).collect();
+    let name = if parent.is_null() { ours.as_ptr() } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window named ours).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,

@@ -76,6 +76,10 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+
+/// The name of the title's window (`larp_hle` `CreateWindowExW`), and the
+/// first word of its caption with the frame rate.
+pub const WINDOW_NAME: &str = "Vespera";
 pub mod descriptor;
 pub mod device;
 mod draw;
