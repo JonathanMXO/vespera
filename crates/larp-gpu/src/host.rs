@@ -3023,6 +3023,22 @@ fn create() -> windows::core::Result<Host> {
                  views) pixel programs read heap indices as one value for the wave"
             );
         }
+        // NVIDIA (VendorId 0x10DE) under Windows, with native 16-bit operations
+        // (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), before any program is translated:
+        // the f32-to-f16 conversions to nearest even are the card's own (its `fptrunc`
+        // rounds so). Other hosts, and every conversion toward zero, translate as before.
+        let nvidia = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10DE);
+        let native16 = nvidia && native && {
+            let mut options = [0i32; 3];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(43), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[2] != 0
+        };
+        larp_shader::emit::set_host_native16(native16);
+        if native16 {
+            tracing::info!("host device: NVIDIA GPU with native 16-bit operations: f32-to-f16 conversions to nearest even are native");
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

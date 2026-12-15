@@ -80,6 +80,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane()),
         ]);
+        // And the card's own f32-to-f16 conversions (NVIDIA's native 16-bit operations).
+        hash.update(&[u8::from(larp_shader::emit::native_half_conversions())]);
         for program in larp_shader::emit::heap_nonuniform_programs() {
             hash.update(&program.to_le_bytes());
         }
