@@ -701,6 +701,8 @@ namespace Larp
             SaveNotice();
             CancelPaths();
             FrameGeneration();
+            // The start's card stays until the game's window, which came at 14 to 22 s in Tests 42-44.
+            Same("the start's card outlasts the engine's start", (MainForm.DefaultCloseWait >= 30).ToString(), "True");
             // The dark ink on Play and on the primary buttons (amber to coral) reads at 4.5:1 or more,
             // lightened under the mouse and darkened while pressed (FlatButton's own mixes).
             {

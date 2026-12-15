@@ -1923,7 +1923,11 @@ namespace Larp
         LaunchProgress progress;
         readonly System.Windows.Forms.Timer progressWatch = new System.Windows.Forms.Timer();
         DateTime progressFrom;
-        public static double CloseWait = 10;   // the tests' launcher closes sooner
+        // The engine's window came 14 to 22 s after Play in Tests 42-44 (the device's making, 9 to 11 s, and the
+        // title's loading): closing at 10 s left nothing on screen for the rest. A window that never comes still
+        // closes the launcher at this cap; an engine that ends, at once.
+        public const double DefaultCloseWait = 45;
+        public static double CloseWait = DefaultCloseWait;   // the tests' launcher closes sooner
         // Signal indeterminate activity only until a window exists.
         void ShowProgress(int pid, bool closing)
         {
@@ -1941,7 +1945,7 @@ namespace Larp
             progress.BringToFront();
             progressFrom = DateTime.Now;
             progressWatch.Stop();
-            progressWatch.Interval = 250;
+            progressWatch.Interval = 120;   // the game's window seen within an eighth of a second; stops with it
             progressWatch.Tick -= OnProgressTick;
             progressWatch.Tick += OnProgressTick;
             progressPid = pid;
