@@ -1982,11 +1982,22 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         0xd4f7_cbbb_f181_e452 | 0xd9fc_b8a4_425f_c59b | 0xdf4b_2c77_98c1_4c90 |
         0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 | 0x4e35_b816_f2f9_1d68 |
         0xda22_b2ad_fd4f_76d3 |
+        // Test 43 driving low-FPS pixel.
+        0x43fc_2af1_f709_20f1 |
         // Vehicle and pedestrian surfaces, transforms and composition.
         0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
         0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
         0xdbbc_6ccc_5696_3935
     )
+}
+
+#[test]
+fn test44_driving_pixel_takes_scene_folds_without_half_rounding() {
+    let hash = 0x43fc_2af1_f709_20f1;
+    assert!(scene_pass(hash) && exterior_word_offsets(hash) && compact_view_shift(hash));
+    // It converts no float to half, so the shorter RNE path stays off.
+    assert!(!scene_integer_rne(hash));
+    assert!(!scene_pass(hash ^ 1) && !exterior_word_offsets(hash ^ 1));
 }
 
 // Only round-to-nearest uses the shorter half-float path. Never RTZ.
@@ -2171,7 +2182,7 @@ fn exterior_word_offsets(hash: u64) -> bool {
         0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 | 0x659f_e9ca_e59d_bd88 |
         0xd4f7_cbbb_f181_e452 | 0xd9fc_b8a4_425f_c59b | 0xdf4b_2c77_98c1_4c90 |
         0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 | 0x4e35_b816_f2f9_1d68 |
-        0xda22_b2ad_fd4f_76d3
+        0xda22_b2ad_fd4f_76d3 | 0x43fc_2af1_f709_20f1
     )
 }
 
