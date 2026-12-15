@@ -1977,6 +1977,11 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         0xf842_5d3c_03df_62a0 | 0x87bf_9e3f_2bf2_f052 |
         // Profiled exterior pixel and compute programs. Wave32-only folds.
         0xfb93_cb23_cbe5_8dc0 | 0x26cf_79a8_14c4_a7c8 | 0x3e28_ebd6_128b_d351 |
+        // Test 43 low-FPS pixels, foliage mesh/pixel and their geometry stages.
+        0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 | 0x659f_e9ca_e59d_bd88 |
+        0xd4f7_cbbb_f181_e452 | 0xd9fc_b8a4_425f_c59b | 0xdf4b_2c77_98c1_4c90 |
+        0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 | 0x4e35_b816_f2f9_1d68 |
+        0xda22_b2ad_fd4f_76d3 |
         // Vehicle and pedestrian surfaces, transforms and composition.
         0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
         0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
@@ -1990,7 +1995,30 @@ fn scene_integer_rne(hash: u64) -> bool {
         0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 | 0xb58e_b3ca_6ee4_6427 |
         0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
         0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 | 0xa0f0_a3c9_7bd2_074d |
-        0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935)
+        0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935 |
+        0x659f_e9ca_e59d_bd88 | 0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 |
+        0xdf4b_2c77_98c1_4c90 | 0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63)
+}
+
+#[test]
+fn test44_low_fps_profiles_keep_integer_rne_scoped() {
+    for (hash, rne) in [
+        (0x659f_e9ca_e59d_bd88, true),
+        (0x19ac_d330_dacc_8f32, true),
+        (0x11f0_5e25_425b_af60, true),
+        (0xdf4b_2c77_98c1_4c90, true),
+        (0x0a2e_a81c_a59d_6510, true),
+        (0x29f7_805f_fefc_2e63, true),
+        (0xd4f7_cbbb_f181_e452, false),
+        (0xd9fc_b8a4_425f_c59b, false),
+        (0x4e35_b816_f2f9_1d68, false),
+        (0xda22_b2ad_fd4f_76d3, false),
+    ] {
+        assert!(scene_pass(hash) && exterior_word_offsets(hash) && compact_view_shift(hash));
+        assert_eq!(scene_integer_rne(hash), rne);
+        assert!(!scene_pass(hash ^ 1) && !exterior_word_offsets(hash ^ 1));
+        assert!(!strand_or_pose(hash) && !light_select(hash));
+    }
 }
 
 #[test]
@@ -2139,7 +2167,11 @@ fn exterior_word_offsets(hash: u64) -> bool {
         0xdbbc_6ccc_5696_3935 | 0xff2a_fa5e_9a46_0ff0 | 0x45f0_8139_6c2c_59ba |
         0xbc6c_a78d_5425_c179 | 0x2dc3_64df_5d32_78b8 | 0x4ee6_e34d_8e00_8c63 |
         0xa0f0_a3c9_7bd2_074d | 0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb |
-        0x6d7f_e774_5ab9_c6d8
+        0x6d7f_e774_5ab9_c6d8 |
+        0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 | 0x659f_e9ca_e59d_bd88 |
+        0xd4f7_cbbb_f181_e452 | 0xd9fc_b8a4_425f_c59b | 0xdf4b_2c77_98c1_4c90 |
+        0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 | 0x4e35_b816_f2f9_1d68 |
+        0xda22_b2ad_fd4f_76d3
     )
 }
 
