@@ -467,13 +467,21 @@ impl Locked {
         // title reads it under the lock this holds.
         unsafe { (self.0.budget as *mut u64).write_volatile(v) }
     }
-    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
-    fn streaming_pause(&self) -> bool {
+    /// The title's pause reasons (`g_sys_pause_q`), 0 where unknown.
+    fn pause_byte(&self) -> u8 {
+        if self.0.pause == 0 {
+            return 0;
+        }
         // SAFETY: the title's pause reasons, a byte in its image, written
         // under the title's own lock of its pause requests: a read without
         // it sees the byte before or after a change, both states the title
         // was in.
-        self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+        unsafe { (self.0.pause as *const u8).read_volatile() }
+    }
+
+    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
+    fn streaming_pause(&self) -> bool {
+        self.pause_byte() & STREAMING_PAUSE != 0
     }
 
     /// A hand-out of `asked` bytes does not fit under the budget. The
@@ -489,12 +497,17 @@ impl Locked {
             return false;
         };
         if need <= self.budget() {
+            pausewatch::lent(pausewatch::Lend::Fits);
             return true;
         }
         let mb = |b: u64| b >> 20;
         let (ceiling, room) = match pause {
-            Pause::Off => return false,
+            Pause::Off => {
+                pausewatch::lent(pausewatch::Lend::Off);
+                return false;
+            }
             Pause::Blind => {
+                pausewatch::lent(pausewatch::Lend::Blind);
                 if PAUSE_SAID.fetch_or(SAID_BLIND, Relaxed) & SAID_BLIND == 0 {
                     tracing::info!(
                         "streamed memory: the title holds the game for the streaming around a point and its pool is \
@@ -508,8 +521,10 @@ impl Locked {
             Pause::Ready { look, room } => (self.pause_ceiling(look, room), room),
         };
         let Some(to) = loan(self.used(), asked, self.budget(), ceiling) else {
+            pausewatch::lent(pausewatch::Lend::OverCeiling);
             return false;
         };
+        pausewatch::lent(pausewatch::Lend::Lent);
         if PAUSE_SAID.fetch_or(SAID_LENT, Relaxed) & SAID_LENT == 0 {
             tracing::info!(
                 budget_mb = mb(self.budget()),
@@ -571,6 +586,8 @@ impl Locked {
     /// is left as it stands. Once the pause is over a lent budget steps
     /// back to the lowered one with the use ([`repaid`]).
     fn settle(&self) -> Pause {
+        // Diagnostics only: where the pause byte changes (`pausewatch`).
+        pausewatch::look(self.pause_byte(), crate::frame::current());
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 {
             return Pause::Off;
@@ -1124,6 +1141,7 @@ impl State {
         });
         if !fits {
             refuse(REFUSED_BUDGET, asked);
+            pausewatch::refused(t.pause_byte());
             return None;
         }
         self.settle();
@@ -1324,6 +1342,7 @@ fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Opt
 }
 
 pub(crate) mod late;
+mod pausewatch;
 
 /// Successful address-based storage reads only. A read may cover just
 /// part of the sampled chunk; this is not a whole-resource ready signal.
@@ -1334,8 +1353,16 @@ pub fn read_completed(at: usize, len: usize) {
 #[inline]
 /// `refusal`: the bytes over the budget and the reason, for a refused map.
 /// For an admitted one sampled after 30 frames or more of refusals: the
-/// frames waited and its latest refusal's [`refusal_code`].
-fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), refusal: Option<(u64, usize)>) -> Option<(u32, u8)> {
+/// frames waited, its latest refusal's [`refusal_code`] and the pause bytes
+/// seen at its refusals ([`pausewatch`]). `pause`: the pause byte now.
+fn progress(
+    map: usize,
+    total: u64,
+    slots: u32,
+    counts: (usize, usize),
+    refusal: Option<(u64, usize)>,
+    pause: u8,
+) -> Option<(u32, u8, u8)> {
     let accepted = refusal.is_none();
     if !crate::cardzones::times() { return None; }
     let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
@@ -1346,8 +1373,12 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), refusal:
     let cell = &RETRIES[slot];
     let tag = ((hash >> 14) as u32).max(1);
     let previous = cell.load(Relaxed);
-    let (next, age) = retry_stamp(previous, tag, crate::frame::current() as u32, accepted);
+    let frame = crate::frame::current() as u32;
+    let (next, age) = retry_stamp(previous, tag, frame, accepted);
     if next != previous { cell.store(next, Relaxed); }
+    if !accepted {
+        pausewatch::sample_refused(slot, frame, pause, age.is_none());
+    }
     let counter = match (accepted, age) {
         (false, None) => 0,
         (false, Some(_)) => 1,
@@ -1366,7 +1397,8 @@ fn progress(map: usize, total: u64, slots: u32, counts: (usize, usize), refusal:
         let peak = delay_peak(age, INITIAL[slot].load(Relaxed));
         PROGRESS[4 + usize::from(accepted)].fetch_max(peak, Relaxed);
     }
-    age.filter(|&frames| accepted && frames >= 30).map(|frames| (frames, LAST_REFUSAL[slot].load(Relaxed)))
+    age.filter(|&frames| accepted && frames >= 30)
+        .map(|frames| (frames, LAST_REFUSAL[slot].load(Relaxed), pausewatch::sample_seen(slot)))
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1405,12 +1437,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let (used, budget) = (t.used(), t.budget());
     let over = used.wrapping_add(total) > budget && !t.lend(total);
     let budget = t.budget();
+    // The pause byte as the budget was decided (diagnostics only, `pausewatch`).
+    let pause = t.pause_byte();
     let mut g = if over {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
-            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some((used.wrapping_add(total) - budget, reason)));
+            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some((used.wrapping_add(total) - budget, reason)), pause);
             count_rejection(reason, total, &REFUSALS_BY_SIZE, &FRAME);
+            pausewatch::refused(pause);
             false
         };
         let room = budget.saturating_sub(used);
@@ -1505,7 +1540,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
-    if let Some((waited, refusal)) = progress(map as usize, total, slots, (virtuals, physicals), None)
+    if let Some((waited, refusal, pause_refused)) = progress(map as usize, total, slots, (virtuals, physicals), None, pause)
         && let Some(i) = (0..count).max_by_key(|&i| size(i))
     {
         // SAFETY: the selected chunk is in this live map. All destination
@@ -1518,6 +1553,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             estimate: total,
             room: budget.saturating_sub(used),
             refusal,
+            pause_refused,
+            pause_admitted: pause,
         };
         late::begin(start, size(i) as usize, waited, shape);
     }
@@ -1887,6 +1924,20 @@ pub(crate) fn line(frames: f64) {
                 short64k, short1m, short8m, short200m, larger,
                 retry_age, admit_age, retry_initial_gap_pages, retry_estimate_pages,
                 admit_initial_gap_pages, admit_estimate_pages, "stream map progress, sampled 1/64 by address and shape, ages in frames");
+        }
+        let w = pausewatch::window();
+        let open = pausewatch::open(&RETRIES, crate::frame::current() as u32);
+        if !w.is_empty() || open != pausewatch::Open::default() {
+            let [refused_no_pause, refused_streaming_pause, refused_other_pause] = w.refused;
+            let [lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling] = w.lends;
+            tracing::info!(frame = crate::frame::current(),
+                pause_now = %format_args!("{:#04x}", w.now), pause_changes = w.changes,
+                refused_no_pause, refused_streaming_pause, refused_other_pause,
+                lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling,
+                sampled_open_long = open.long, sampled_open_oldest = open.oldest,
+                sampled_given_up = open.given_up, sampled_given_up_long = open.given_up_long,
+                "stream map pause per window: budget refusals by the title's pause reasons, loan decisions, \
+                 sampled waits still open (30 frames or more) and given up (no refusal in 60 frames, never admitted)");
         }
     }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
@@ -2670,13 +2721,18 @@ mod tests {
     /// The loan's statics are the process's: its tests run one at a time.
     static LOAN_SERIAL: Mutex<()> = Mutex::new(());
 
+    /// [`LOAN_SERIAL`], for the tests of the loan's diagnostics (`pausewatch`).
+    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+        LOAN_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A title of its own words (pool `used` of a budget lowered to
     /// `lowered` from 3977 MB, out of any pause, nothing lent, a look at the
     /// card with `room`), held by a lock that does nothing, and the pause
     /// byte to set.
     fn loan_title(used: u64, lowered: u64, room: Option<u64>) -> (Locked, &'static AtomicU8, std::sync::MutexGuard<'static, ()>) {
         extern "system" fn noop(_: usize) {}
-        let serial = LOAN_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let serial = serial();
         let word = |v: u64| Box::leak(Box::new(AtomicU64::new(v))).as_ptr() as usize;
         let pause: &'static AtomicU8 = Box::leak(Box::new(AtomicU8::new(0)));
         let title: &'static Title = Box::leak(Box::new(Title {
@@ -2816,6 +2872,63 @@ mod tests {
         crate::cardmem::set_room(Some(0));
         t.settle();
         assert_eq!(t.budget(), 2600 * MIB);
+        end_loan_test();
+    }
+
+    /// Test 42 had no loan line: the probe counts every loan decision by
+    /// what it found and every change of the pause byte, without changing a
+    /// decision (the budgets are those of the tests above).
+    #[test]
+    fn the_probe_counts_loan_decisions_and_pause_changes() {
+        let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(1024 * MIB));
+        pausewatch::reset();
+        let chunk = 1408 << 10;
+        // Out of any pause, and in another kind of pause alone: no loan.
+        assert!(!t.lend(chunk));
+        pause.store(1, Relaxed);
+        assert!(!t.lend(chunk));
+        // The streaming pause lends, as before.
+        pause.store(STREAMING_PAUSE | 1, Relaxed);
+        assert!(t.lend(chunk));
+        // What fits under the lent budget needs no loan; past the ceiling none.
+        assert!(t.lend(0x10000));
+        assert!(!t.lend(2048 * MIB));
+        let w = pausewatch::window();
+        assert_eq!(w.lends, [2, 0, 1, 1, 1], "off, blind, fits, lent, over the ceiling");
+        assert_eq!((w.changes, w.now), (2, STREAMING_PAUSE | 1));
+        drop((t, _serial));
+        // With no figures of the card: blind.
+        let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, None);
+        pausewatch::reset();
+        pause.store(STREAMING_PAUSE, Relaxed);
+        assert!(!t.lend(chunk));
+        assert_eq!(pausewatch::window().lends, [0, 1, 0, 0, 0]);
+        pausewatch::reset();
+        end_loan_test();
+    }
+
+    /// A refusal for a new small page is counted by the pause byte at it.
+    #[test]
+    fn a_small_page_refused_is_classed_by_the_pause() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let (t, pause, _serial) = loan_title(page, page, Some(1024 * MIB));
+        LOWERED.store(0, Relaxed);
+        pausewatch::reset();
+        // SAFETY: a test-owned reservation of two pages, released below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 2);
+        assert_eq!(st.slots(&t, 1, false, 0), None, "the budget is the use");
+        pause.store(STREAMING_PAUSE, Relaxed);
+        assert_eq!(st.slots(&t, 1, false, 0), None, "a budget not lowered lends nothing");
+        pause.store(1, Relaxed);
+        assert_eq!(st.slots(&t, 1, false, 0), None);
+        assert_eq!(pausewatch::window().refused, [1, 1, 1]);
+        drop(st);
+        // SAFETY: the reservation made above; nothing of it is used now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        pausewatch::reset();
         end_loan_test();
     }
 

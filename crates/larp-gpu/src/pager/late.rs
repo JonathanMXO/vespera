@@ -9,7 +9,9 @@ static WATCH: Mutex<Option<Sample>> = Mutex::new(None);
 
 /// The admitted map the sample follows: its chunks, whether the followed
 /// one is the GPU's, the title's estimate of it and the room under the
-/// pool's budget before it, and its latest refusal (`super::refusal_name`).
+/// pool's budget before it, its latest refusal (`super::refusal_name`), and
+/// the title's pause reasons seen at its refusals and at its admission
+/// (`super::pausewatch`).
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub(super) struct Shape {
     pub virtuals: u8,
@@ -18,6 +20,8 @@ pub(super) struct Shape {
     pub estimate: u64,
     pub room: u64,
     pub refusal: u8,
+    pub pause_refused: u8,
+    pub pause_admitted: u8,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -116,6 +120,8 @@ pub(super) fn report() {
         chunks = %format_args!("{}+{}", shape.virtuals, shape.physicals),
         chunk_window = if shape.gpu { "gpu" } else { "cpu" },
         estimate_kb = shape.estimate >> 10, room_kb = shape.room >> 10,
+        pause_refused = %format_args!("{:#04x}", shape.pause_refused),
+        pause_admitted = %format_args!("{:#04x}", shape.pause_admitted),
         chunk_bytes = sample.len, read_frames = ?sample.read,
         loaded_frames = ?sample.loaded, view_frames = ?sample.view,
         "late stream map: first observed events after admission, largest chunk");
@@ -145,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_recycled_range_cannot_inherit_a_view() {
-        let shape = Shape { virtuals: 1, physicals: 1, gpu: true, estimate: 3 << 20, room: 1 << 20, refusal: 6 };
+        let shape = Shape { virtuals: 1, physicals: 1, gpu: true, estimate: 3 << 20, room: 1 << 20, refusal: 6, pause_refused: 2, pause_admitted: 0 };
         begin(4096, 4096, 468, shape);
         assert_eq!(WATCH.lock().unwrap().unwrap().shape, shape);
         note(4096, 8, Some(17));
