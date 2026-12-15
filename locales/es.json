@@ -667,6 +667,15 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "wait.auto_start": "Al terminar, el juego continúa solo: no hace falta pulsar nada.",
+        "wait.count": "{0} de {1} pipelines",
+        "wait.loading_detail": "Leyendo los shaders que tu tarjeta gráfica ya preparó: el juego arranca en unos segundos.",
+        "wait.tip": "CONSEJO",
+        "wait.tip.f10": "F10 abre los ajustes de Vespera en cualquier momento de la partida.",
+        "wait.tip.f12": "F12 guarda una captura en la carpeta de esta sesión.",
+        "wait.tip.f8": "F8 alterna el autocentrado de la cámara al conducir.",
+        "wait.tip.f9": "F9 muestra el panel de rendimiento: pequeño, mediano, grande o apagado.",
+        "wait.tip.quit": "Sal desde F10 para guardar la caché de pipelines: el próximo arranque es más rápido."
     }
 }

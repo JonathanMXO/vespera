@@ -669,6 +669,15 @@
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
-        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre."
+        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre.",
+        "wait.auto_start": "Une fois terminé, le jeu continue tout seul : inutile d’appuyer sur une touche.",
+        "wait.count": "{0} sur {1} pipelines",
+        "wait.loading_detail": "Lecture des shaders déjà préparés par ta carte graphique : le jeu démarre dans quelques secondes.",
+        "wait.tip": "ASTUCE",
+        "wait.tip.f10": "F10 ouvre les réglages de Vespera à tout moment de la partie.",
+        "wait.tip.f12": "F12 enregistre une capture dans le dossier de cette session.",
+        "wait.tip.f8": "F8 active ou désactive le recentrage auto de la caméra en conduite.",
+        "wait.tip.f9": "F9 affiche le panneau de performances : petit, moyen, grand ou masqué.",
+        "wait.tip.quit": "Quitte depuis F10 pour garder le cache des pipelines : le prochain démarrage est plus rapide."
     }
 }

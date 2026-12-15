@@ -666,6 +666,15 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "wait.auto_start": "Al termine il gioco prosegue da solo: non serve premere nulla.",
+        "wait.count": "{0} di {1} pipeline",
+        "wait.loading_detail": "Lettura degli shader già preparati dalla tua scheda grafica: il gioco parte tra pochi secondi.",
+        "wait.tip": "SUGGERIMENTO",
+        "wait.tip.f10": "F10 apre le impostazioni di Vespera in qualsiasi momento della partita.",
+        "wait.tip.f12": "F12 salva uno screenshot nella cartella di questa sessione.",
+        "wait.tip.f8": "F8 attiva o disattiva il ricentraggio automatico della telecamera alla guida.",
+        "wait.tip.f9": "F9 mostra il pannello delle prestazioni: piccolo, medio, grande o spento.",
+        "wait.tip.quit": "Esci da F10 per salvare la cache delle pipeline: il prossimo avvio è più rapido."
     }
 }

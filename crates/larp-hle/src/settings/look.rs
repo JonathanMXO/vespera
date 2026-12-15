@@ -595,6 +595,13 @@ const THEMES: [(&str, &str, Palette); 3] = [
     ("plum", "look.theme.plum", PALETTE_PLUM),
 ];
 
+mod wait;
+
+/// Gives the overlay the wait screen's painter, in the menu's theme as the file keeps it.
+pub(super) fn register_wait(s: &State) {
+    wait::register(menu::value(s, "theme").as_deref());
+}
+
 fn theme_choice(s: &State) -> (&'static str, &'static str, Palette) {
     let kept = menu::value(s, "theme");
     THEMES.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(THEMES[0])

@@ -669,6 +669,15 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待游戏帧重置。"
+        "status.waits_frame_reset": "等待游戏帧重置。",
+        "wait.auto_start": "完成后游戏会自动继续，无需按任何键。",
+        "wait.count": "{0} / {1} 个管线",
+        "wait.loading_detail": "正在读取显卡已准备好的着色器，游戏将在几秒内启动。",
+        "wait.tip": "提示",
+        "wait.tip.f10": "F10 可在游戏中随时打开 Vespera 设置。",
+        "wait.tip.f12": "F12 会将截图保存到本次会话的文件夹。",
+        "wait.tip.f8": "F8 切换驾驶时的镜头自动回正。",
+        "wait.tip.f9": "F9 显示性能面板：小、中、大或关闭。",
+        "wait.tip.quit": "通过 F10 退出可保存管线缓存，下次启动更快。"
     }
 }

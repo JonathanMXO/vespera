@@ -668,6 +668,15 @@
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待遊戲幀重置。"
+        "status.waits_frame_reset": "等待遊戲幀重置。",
+        "wait.auto_start": "完成後遊戲會自動繼續，無需按任何鍵。",
+        "wait.count": "{0} / {1} 個管線",
+        "wait.loading_detail": "正在讀取顯示卡已準備好的著色器，遊戲將在幾秒內啟動。",
+        "wait.tip": "提示",
+        "wait.tip.f10": "F10 可在遊戲中隨時開啟 Vespera 設定。",
+        "wait.tip.f12": "F12 會將截圖儲存到本次工作階段的資料夾。",
+        "wait.tip.f8": "F8 切換駕駛時的鏡頭自動回正。",
+        "wait.tip.f9": "F9 顯示效能面板：小、中、大或關閉。",
+        "wait.tip.quit": "透過 F10 退出可保存管線快取，下次啟動更快。"
     }
 }

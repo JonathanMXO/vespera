@@ -666,6 +666,15 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
-        "status.waits_frame_reset": "Waits for the title's frame reset."
+        "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "wait.auto_start": "When it finishes, the game carries on by itself: no need to press anything.",
+        "wait.count": "{0} of {1} pipelines",
+        "wait.loading_detail": "Reading the shaders your graphics card already prepared: the game starts in a few seconds.",
+        "wait.tip": "TIP",
+        "wait.tip.f10": "F10 opens the Vespera settings at any moment of play.",
+        "wait.tip.f12": "F12 saves a screenshot in this session's folder.",
+        "wait.tip.f8": "F8 toggles the camera's auto-centre while driving.",
+        "wait.tip.f9": "F9 shows the performance panel: small, medium, large or off.",
+        "wait.tip.quit": "Quit from F10 to keep the pipeline cache: the next start is faster."
     }
 }

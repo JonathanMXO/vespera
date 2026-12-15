@@ -144,16 +144,19 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and the
+/// whole output under all of them (the wait screen, [`show_wait`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
     Screenshot = 3,
+    Backdrop = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Screenshot];
+/// The places in the order they are drawn: the backdrop first, under the rest.
+const PLACES: [Place; 5] = [Place::Backdrop, Place::Middle, Place::Corner, Place::Top, Place::Screenshot];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -216,6 +219,47 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// What the title waits for on its first screen while it is held there
+/// (`crate::pipeline` `HOLD`): the pipelines made or loaded so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wait {
+    pub made: u64,
+    pub of: u64,
+    /// Read from the cache rather than made anew.
+    pub loading_cache: bool,
+    /// Made anew on a first run (or a new driver), with the minutes left
+    /// when known.
+    pub first_run: bool,
+    pub minutes_left: Option<u64>,
+    /// Milliseconds since the screen first showed: the painter's clock for
+    /// its slow motion.
+    pub ms: u64,
+}
+
+/// Paints the wait screen for an output `width` x `height` (as a [`Painter`]).
+pub type WaitPainter = fn(&Wait, u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)>;
+
+static WAIT_PAINTER: std::sync::OnceLock<WaitPainter> = std::sync::OnceLock::new();
+
+/// The painter of the wait screen (the settings' look, `larp_hle`); without
+/// one, the progress shows as the panel at the top.
+pub fn set_wait_painter(painter: WaitPainter) {
+    let _ = WAIT_PAINTER.set(painter);
+}
+
+/// Shows the wait screen over the whole output, under every panel, from the
+/// next present on; false without a painter.
+pub(crate) fn show_wait(wait: Wait) -> bool {
+    let Some(&paint) = WAIT_PAINTER.get() else { return false };
+    put_content(Place::Backdrop, Content::Painted(std::sync::Arc::new(move |w, h| paint(&wait, w, h))));
+    true
+}
+
+/// Shows no wait screen from the next present on.
+pub(crate) fn hide_wait() {
+    take_away(Place::Backdrop);
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
@@ -1116,7 +1160,7 @@ mod copy {
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
-                Place::Middle => {
+                Place::Middle | Place::Backdrop => {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
@@ -1191,7 +1235,7 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle | Place::Backdrop => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Screenshot => (width - f.Width - inset, inset),

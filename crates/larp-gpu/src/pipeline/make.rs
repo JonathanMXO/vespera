@@ -1953,6 +1953,8 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // When the wait screen first showed (its painter's clock), if it has.
+        let mut wait_from: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -2030,6 +2032,9 @@ fn progress() {
                         preload_done(made);
                     }
                     shown = None;
+                    if wait_from.take().is_some() {
+                        crate::overlay::hide_wait();
+                    }
                     crate::overlay::show_startup_ready();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -2050,6 +2055,29 @@ fn progress() {
                 while rate_samples.len() > 1 && rate_samples[1].0.elapsed() >= RATE_WINDOW {
                     rate_samples.pop_front();
                 }
+            }
+            // Held at its first screen, the title shows nothing: the wait
+            // screen takes the output, painted anew at each look (its slow
+            // motion), until the hold ends.
+            if hold {
+                let first_run = !loading_cache;
+                let minutes_left = first_run
+                    .then(|| {
+                        let (at, from) = rate_samples.front().copied().unwrap_or((Instant::now(), made));
+                        minutes_left(made.saturating_sub(from), waiting, at.elapsed())
+                    })
+                    .flatten();
+                let ms = wait_from.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
+                let wait = crate::overlay::Wait { made, of, loading_cache, first_run, minutes_left, ms };
+                if crate::overlay::show_wait(wait) {
+                    if shown.take().is_some() {
+                        crate::overlay::hide_top();
+                    }
+                    continue;
+                }
+                wait_from = None;
+            } else if wait_from.take().is_some() {
+                crate::overlay::hide_wait();
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));

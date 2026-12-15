@@ -665,6 +665,15 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "wait.auto_start": "Ao terminar, o jogo continua sozinho: não precisa apertar nada.",
+        "wait.count": "{0} de {1} pipelines",
+        "wait.loading_detail": "Lendo os shaders que sua placa de vídeo já preparou: o jogo começa em alguns segundos.",
+        "wait.tip": "DICA",
+        "wait.tip.f10": "F10 abre as configurações do Vespera a qualquer momento da partida.",
+        "wait.tip.f12": "F12 salva uma captura de tela na pasta desta sessão.",
+        "wait.tip.f8": "F8 alterna a centralização automática da câmera ao dirigir.",
+        "wait.tip.f9": "F9 mostra o painel de desempenho: pequeno, médio, grande ou desligado.",
+        "wait.tip.quit": "Saia pelo F10 para guardar o cache de pipelines: a próxima inicialização é mais rápida."
     }
 }

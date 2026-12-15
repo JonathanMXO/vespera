@@ -665,6 +665,15 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
-        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
+        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+        "wait.auto_start": "Po zakończeniu gra ruszy sama: nie trzeba niczego naciskać.",
+        "wait.count": "{0} z {1} potoków",
+        "wait.loading_detail": "Wczytywanie shaderów, które karta graficzna już przygotowała: gra wystartuje za kilka sekund.",
+        "wait.tip": "WSKAZÓWKA",
+        "wait.tip.f10": "F10 otwiera ustawienia Vespera w dowolnym momencie gry.",
+        "wait.tip.f12": "F12 zapisuje zrzut ekranu w folderze tej sesji.",
+        "wait.tip.f8": "F8 przełącza automatyczne centrowanie kamery podczas jazdy.",
+        "wait.tip.f9": "F9 pokazuje panel wydajności: mały, średni, duży lub wyłączony.",
+        "wait.tip.quit": "Wychodź przez F10, aby zachować pamięć potoków: następne uruchomienie będzie szybsze."
     }
 }

@@ -722,6 +722,9 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    if let Some(s) = state().as_ref() {
+        look::register_wait(s);
+    }
     larp_gpu::on_alt_enter(alt_enter_switched);
 }
 
