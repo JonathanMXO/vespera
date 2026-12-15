@@ -108,7 +108,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -187,6 +187,80 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// in bytes; both 0 while the title's stands (nothing is lent).
 static OWN: AtomicU64 = AtomicU64::new(0);
 static LOWERED: AtomicU64 = AtomicU64::new(0);
+static LOWERED_CAT1: AtomicU64 = AtomicU64::new(0);
+
+/// Asymmetric hysteresis margins and per-window held-raise counters read and
+/// updated directly by the title's fit stubs (`larp_game::margin`). Layout is
+/// ABI-fixed: x86-64 stubs address each field by constant byte offset.
+#[repr(C, align(64))]
+pub struct MarginState {
+    /// Owner adjuster margin in bytes (`i64 >= 0`; `0` disables hysteresis).
+    pub owner_margin: AtomicI64,
+    /// Category 1 restore margin in bytes (`u64`; `0` disables hysteresis).
+    pub cat1_margin: AtomicU64,
+    /// Owner raises held back by `stub_owner_up` since the last window line.
+    pub owner_held: AtomicU64,
+    /// Category 1 passes held in deadband with a lowered entry since the last
+    /// window line.
+    pub cat1_held: AtomicU64,
+}
+
+impl MarginState {
+    pub const fn new() -> Self {
+        Self {
+            owner_margin: AtomicI64::new(0),
+            cat1_margin: AtomicU64::new(0),
+            owner_held: AtomicU64::new(0),
+            cat1_held: AtomicU64::new(0),
+        }
+    }
+}
+
+static MARGIN_STATE: MarginState = MarginState::new();
+
+/// Pointer to the shared hysteresis margin state (`MarginState`) for the
+/// title's fit stubs (`larp_game::margin`).
+pub fn margin_state() -> &'static MarginState {
+    &MARGIN_STATE
+}
+
+const OWNER_MARGIN_MIN: u64 = 32 << 20;
+const OWNER_MARGIN_MAX: u64 = 64 << 20;
+const CAT1_MARGIN_MIN: u64 = 4 << 20;
+const CAT1_MARGIN_MAX: u64 = 6 << 20;
+
+/// Owner adjuster hysteresis margin in bytes: ~2 % of `pool_budget`, clamped
+/// to `[32 MiB, 64 MiB]` (64 KiB-aligned) and strictly below half of
+/// `pool_budget`; `0` while the budget is not lowered or during
+/// [`STREAMING_PAUSE`].
+pub fn owner_margin_for(pool_budget: u64, lowered: bool, paused: bool) -> i64 {
+    if !lowered || paused || pool_budget < 2 {
+        return 0;
+    }
+    let raw = (pool_budget / 50).clamp(OWNER_MARGIN_MIN, OWNER_MARGIN_MAX) & !0xFFFF;
+    let half = (pool_budget / 2).saturating_sub(1);
+    raw.min(half) as i64
+}
+
+/// Category 1 restore hysteresis margin in bytes: ~8 % of `cat1_budget`,
+/// clamped to `[4 MiB, 6 MiB]` (64 KiB-aligned) and strictly below half of
+/// `cat1_budget`; `0` while the pool budget is not lowered or during
+/// [`STREAMING_PAUSE`].
+pub fn cat1_margin_for(cat1_budget: u64, lowered: bool, paused: bool) -> u64 {
+    if !lowered || paused || cat1_budget < 2 {
+        return 0;
+    }
+    let raw = ((u128::from(cat1_budget) * 8 / 100) as u64).clamp(CAT1_MARGIN_MIN, CAT1_MARGIN_MAX) & !0xFFFF;
+    let half = (cat1_budget / 2).saturating_sub(1);
+    raw.min(half)
+}
+
+fn update_fit_margins(lowered: bool, paused: bool) {
+    let pool = if lowered { LOWERED.load(Relaxed) } else { 0 };
+    let cat1 = if lowered { LOWERED_CAT1.load(Relaxed) } else { 0 };
+    MARGIN_STATE.owner_margin.store(owner_margin_for(pool, lowered, paused), Relaxed);
+    MARGIN_STATE.cat1_margin.store(cat1_margin_for(cat1, lowered, paused), Relaxed);
+}
 /// The most the pool may hold in the streaming pause held now
 /// ([`Locked::pause_ceiling`]); 0 while none is set.
 static CEILING: AtomicU64 = AtomicU64::new(0);
@@ -389,7 +463,9 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
+    LOWERED_CAT1.store(categories[1][1], Relaxed);
     BUDGET_FROM.store(from, Relaxed);
+    update_fit_margins(true, false);
     let reuse = matches!(asked, SIX_GB_STREAM_BUDGET | TRIAL_BUDGET)
         && cfg!(target_os = "windows")
         && SIX_GB_CARD.contains(&physical)
@@ -418,6 +494,9 @@ pub fn open(base: usize, len: usize) {
     POPULATED[0].store(0, Relaxed);
     POPULATED[1].store(0, Relaxed);
     REUSE_AT_LIMIT.store(false, Relaxed);
+    LOWERED.store(0, Relaxed);
+    LOWERED_CAT1.store(0, Relaxed);
+    update_fit_margins(false, false);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -618,12 +697,14 @@ impl Locked {
         // Diagnostics only: where the pause byte changes (`pausewatch`).
         pausewatch::look(self.pause_byte(), crate::frame::current());
         let lowered = LOWERED.load(Relaxed);
+        let paused = self.streaming_pause();
+        update_fit_margins(lowered != 0, paused);
         if lowered == 0 {
             return Pause::Off;
         }
         let budget = self.budget();
         let mb = |b: u64| b >> 20;
-        if !self.streaming_pause() {
+        if !paused {
             if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
                 return Pause::Off;
             }
@@ -1374,6 +1455,20 @@ pub(crate) mod late;
 mod pausewatch;
 mod scenewatch;
 
+/// Each frame begun: keeps the fit-hysteresis margins in sync with
+/// [`STREAMING_PAUSE`] even on frames without a pager hand-out or release.
+pub(crate) fn margin_frame() {
+    let lowered = LOWERED.load(Relaxed);
+    if lowered == 0 {
+        return;
+    }
+    let paused = TITLE.get().is_some_and(|t| {
+        // SAFETY: the title's pause byte in its image (`g_sys_pause_q`).
+        t.pause != 0 && unsafe { (t.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+    });
+    update_fit_margins(true, paused);
+}
+
 /// Each frame begun, with `LARP_CARD_TIMES`: the title's cutscenes' steps
 /// (`scenewatch`), for the log only.
 pub(crate) fn scenes_frame() {
@@ -2035,6 +2130,18 @@ pub(crate) fn line(frames: f64) {
                 "cutscenes per window: starts out of the wait for what a scene needs (forced past the title's 10 s, \
                  with an event still loading), holds of a playing scene for late data (let go past 5 s), steps to \
                  another section (past 5 s), ends (before the scene resolved)");
+        }
+        let owner_held = MARGIN_STATE.owner_held.swap(0, Relaxed);
+        let cat1_held = MARGIN_STATE.cat1_held.swap(0, Relaxed);
+        if owner_held != 0 || cat1_held != 0 {
+            tracing::info!(
+                frame = crate::frame::current(),
+                owner_held,
+                cat1_held,
+                owner_margin_mb = MARGIN_STATE.owner_margin.load(Relaxed) >> 20,
+                cat1_margin_kib = MARGIN_STATE.cat1_margin.load(Relaxed) >> 10,
+                "stream fit margin per window: raises held back by hysteresis margin (owners and category 1)"
+            );
         }
     }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
@@ -3082,6 +3189,74 @@ mod tests {
         drop(st);
         // SAFETY: the reservation made above; nothing of it is used now.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        end_loan_test();
+    }
+
+    #[test]
+    fn fit_margins_respect_bounds_pause_and_unlowered_budget() {
+        const MIB: u64 = 1 << 20;
+        // Big card / unlowered budget: always 0.
+        assert_eq!(owner_margin_for(3977 * MIB, false, false), 0);
+        assert_eq!(cat1_margin_for(95 * MIB, false, false), 0);
+        // STREAMING_PAUSE active: always 0 even when lowered.
+        assert_eq!(owner_margin_for(2600 * MIB, true, true), 0);
+        assert_eq!(cat1_margin_for(62 * MIB, true, true), 0);
+        // 6 GB card lowered budgets (2600 MiB pool, ~62 MiB cat1).
+        assert_eq!(owner_margin_for(2600 * MIB, true, false), (52 * MIB) as i64);
+        let c1_6gb = cat1_margin_for(62 * MIB, true, false);
+        assert!((4 * MIB..=6 * MIB).contains(&c1_6gb), "62 MiB cat1 margin was {c1_6gb}");
+        assert!(c1_6gb < 31 * MIB);
+        // Clamping at lower and upper ends.
+        assert_eq!(owner_margin_for(1000 * MIB, true, false), (32 * MIB) as i64);
+        assert_eq!(owner_margin_for(3400 * MIB, true, false), (64 * MIB) as i64);
+        assert_eq!(cat1_margin_for(40 * MIB, true, false), 4 * MIB);
+        assert_eq!(cat1_margin_for(95 * MIB, true, false), 6 * MIB);
+        // Small synthetic budgets: strictly below half of the budget, 0 for tiny/zero.
+        for small_cat1 in [0, 1, 2, 1024, 6 * MIB, 8 * MIB, 10 * MIB] {
+            let m = cat1_margin_for(small_cat1, true, false);
+            if small_cat1 < 2 {
+                assert_eq!(m, 0);
+            } else {
+                assert!(m < small_cat1 / 2, "cat1 budget {small_cat1}: margin {m} not < half");
+            }
+        }
+        assert_eq!(owner_margin_for(0, true, false), 0);
+        assert_eq!(owner_margin_for(1, true, false), 0);
+        assert!(owner_margin_for(40 * MIB, true, false) < (20 * MIB) as i64);
+        // ABI layout check for x86-64 stubs.
+        assert_eq!(std::mem::offset_of!(MarginState, owner_margin), 0x00);
+        assert_eq!(std::mem::offset_of!(MarginState, cat1_margin), 0x08);
+        assert_eq!(std::mem::offset_of!(MarginState, owner_held), 0x10);
+        assert_eq!(std::mem::offset_of!(MarginState, cat1_held), 0x18);
+    }
+
+    #[test]
+    fn settle_zeroes_margins_during_streaming_pause_and_restores_them_after() {
+        let (t, pause, _serial) = loan_title(2500 * MIB, 2600 * MIB, Some(512 * MIB));
+        LOWERED_CAT1.store(62 * MIB, Relaxed);
+        update_fit_margins(true, false);
+        assert_eq!(MARGIN_STATE.owner_margin.load(Relaxed), (52 * MIB) as i64);
+        assert!(MARGIN_STATE.cat1_margin.load(Relaxed) >= 4 * MIB);
+
+        // Entering STREAMING_PAUSE drops both margins to 0.
+        pause.store(STREAMING_PAUSE, Relaxed);
+        let _ = t.settle();
+        assert_eq!(MARGIN_STATE.owner_margin.load(Relaxed), 0);
+        assert_eq!(MARGIN_STATE.cat1_margin.load(Relaxed), 0);
+
+        // Leaving STREAMING_PAUSE restores both margins.
+        pause.store(0, Relaxed);
+        let _ = t.settle();
+        assert_eq!(MARGIN_STATE.owner_margin.load(Relaxed), (52 * MIB) as i64);
+        assert!(MARGIN_STATE.cat1_margin.load(Relaxed) >= 4 * MIB);
+
+        // Unlowered budget keeps both margins at 0.
+        LOWERED.store(0, Relaxed);
+        let _ = t.settle();
+        assert_eq!(MARGIN_STATE.owner_margin.load(Relaxed), 0);
+        assert_eq!(MARGIN_STATE.cat1_margin.load(Relaxed), 0);
+
+        LOWERED_CAT1.store(0, Relaxed);
         end_loan_test();
     }
 }
