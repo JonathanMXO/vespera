@@ -27,6 +27,16 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_KIB: AtomicU64 = AtomicU64::new(0);
 static AGAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static AGAIN_KIB: AtomicU64 = AtomicU64::new(0);
+/// Kept textures found again by name (and their KiB): read from the card,
+/// not read, detiled and copied again (the grace's gain).
+static FOUND_KEPT: AtomicU64 = AtomicU64::new(0);
+static FOUND_KEPT_KIB: AtomicU64 = AtomicU64::new(0);
+
+/// A kept texture of `bytes` was found again by its name.
+pub(super) fn found_kept(bytes: u64) {
+    FOUND_KEPT.fetch_add(1, Relaxed);
+    FOUND_KEPT_KIB.fetch_add(bytes.div_ceil(1024), Relaxed);
+}
 
 /// A name's hash, from its three words.
 pub(super) fn hash(path: u32, index: u32, first: u32) -> u64 {
@@ -78,6 +88,8 @@ pub(super) struct Window {
     pub dropped_kib: u64,
     pub again: [u64; 4],
     pub again_kib: u64,
+    pub found_kept: u64,
+    pub found_kept_kib: u64,
 }
 
 pub(super) fn window() -> Window {
@@ -87,6 +99,8 @@ pub(super) fn window() -> Window {
         dropped_kib: DROPPED_KIB.swap(0, Relaxed),
         again: AGAIN.each_ref().map(|c| c.swap(0, Relaxed)),
         again_kib: AGAIN_KIB.swap(0, Relaxed),
+        found_kept: FOUND_KEPT.swap(0, Relaxed),
+        found_kept_kib: FOUND_KEPT_KIB.swap(0, Relaxed),
     }
 }
 
@@ -119,6 +133,10 @@ mod tests {
         assert_eq!((w.dropped, w.dropped_kib), (2, 1028));
         assert_eq!(w.again, [1, 0, 1, 0]);
         assert_eq!(w.again_kib, 1028);
+        found_kept(1 << 20);
+        found_kept(1);
+        let w = window();
+        assert_eq!((w.found_kept, w.found_kept_kib), (2, 1025));
         assert_eq!(window(), Window::default());
     }
 

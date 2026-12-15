@@ -2088,6 +2088,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            ghosts::found_kept(s.bytes);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -2334,10 +2335,19 @@ impl Store {
 /// In Test #19, at the wall in a close-up cutscene, the title let levels go
 /// and asked for them back every few frames, and with nothing kept each came
 /// back as a new texture (`COPIES_A_FRAME`).
-const GRACE_FRAMES: u64 = 8;
+///
+/// Test #43 measured it (`ghosts`): the title's fit raises a level set again
+/// as soon as its pool has room (+0x3E4_3EA0, no hysteresis), and of 2.94
+/// million kept textures dropped 85 % were asked for again, 1.34 million of
+/// them within 30 frames, with the card over its budget nearly all the time
+/// and nothing kept. A second at 30 frames a second is the grace, holding
+/// the newest of what was let go within [`GRACE_BYTES`].
+const GRACE_FRAMES: u64 = 30;
 
 /// The most bytes the grace keeps: past them the ceiling holds as before.
-const GRACE_BYTES: u64 = 32 << 20;
+/// Twice the first grace's: the card stood 0.8–1.4 GB over its budget in
+/// Test #43, so the grace stays a small part of that.
+const GRACE_BYTES: u64 = 64 << 20;
 
 /// Whether textures kept, the least recently at frame `oldest`, `kept`
 /// bytes in all, stay at frame `frame` for the grace: kept no more than
@@ -4531,8 +4541,10 @@ pub(crate) fn line(frames: f64) {
             tracing::info!(not_found = g.missed, kept_dropped = g.dropped, kept_dropped_mb = g.dropped_kib >> 10,
                 asked_again_1s = within_1s, asked_again_10s = within_10s, asked_again_60s = within_60s,
                 asked_again_later = later, asked_again_mb = g.again_kib >> 10,
-                "mip kept textures: names not found this interval, kept ones dropped for the card's memory, and \
-                 dropped ones asked for again (read, detiled and copied again) by how long after");
+                found_kept = g.found_kept, found_kept_mb = g.found_kept_kib >> 10,
+                "mip kept textures: names not found this interval, kept ones dropped for the card's memory, \
+                 dropped ones asked for again (read, detiled and copied again) by how long after, and kept ones \
+                 found again");
         }
     }
     #[cfg(feature = "diagnostics")]
