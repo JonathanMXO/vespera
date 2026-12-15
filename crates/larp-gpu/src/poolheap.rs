@@ -617,14 +617,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|o| Placing { size: o.size, alignment: o.alignment, heap: o.heap, address: o.address })
         .collect();
     let allow = |i: usize, j: usize| -> Option<u64> {
-        if !shares[i][j] {
-            return None;
-        }
         let (a, b) = (&ones[i], &ones[j]);
-        if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common[i][j]) {
-            return Some(0);
-        }
-        Some(allowed_overlap(common[i][j], a.bytes, a.size, b.bytes, b.size))
+        pair_overlap_allowance(
+            shares[i][j],
+            (&a.desc, a.bytes, a.size),
+            (&b.desc, b.bytes, b.size),
+            common[i][j],
+        )
     };
     let heaps_n = if one_heap { 1 } else { 3 };
     let (offsets, placed) = pack(&placing, heaps_n, allow);
@@ -866,37 +865,35 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
-/// The shoreline pass's pair: an RGBA32F texture it writes as UAV only and
-/// an R11G11B10 float target (render target and UAV) over part of it on
-/// the console (VODKA 0.6.0, rison1337, PR #443).
-fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
-    let (storage, target) = match (a.Format, b.Format) {
-        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
-        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
-        _ => return false,
-    };
-    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+/// Overlap budget passed to [`pack`] for a pair of alias pool members:
+/// `None` if they share no title page, `Some(0)` if they are an incompatible
+/// partial float UAV alias pair, otherwise the scaled common-byte budget.
+fn pair_overlap_allowance(
+    shares: bool,
+    (desc_a, bytes_a, size_a): (&D3D12_RESOURCE_DESC, u64, u64),
+    (desc_b, bytes_b, size_b): (&D3D12_RESOURCE_DESC, u64, u64),
+    common: u64,
+) -> Option<u64> {
+    if !shares {
+        return None;
+    }
+    if incompatible_float_alias((desc_a, bytes_a), (desc_b, bytes_b), common) {
+        return Some(0);
+    }
+    Some(allowed_overlap(common, bytes_a, size_a, bytes_b, size_b))
 }
 
-/// The shoreline pair, unless it shares every byte: the host's layouts of
-/// the two are opaque and differ, so even overlapping by the title's
-/// offsets left a blue fringe (VODKA, issue #322).
+/// Two float UAV 2D textures of different formats that share only part of
+/// their title bytes (including the shoreline RGBA32F + R11G11B10 pair from
+/// VODKA #322 / PR #443 and the raymarch reflection R16G16B16A16F 128x128 +
+/// RGBA32F 512x512 pair): their host layouts are opaque and differ, so partial
+/// aliasing lets writes to one corrupt live texels in the other.
 fn incompatible_float_alias(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
     common: u64,
 ) -> bool {
-    if common >= bytes_a && common >= bytes_b {
-        return false;
-    }
-    is_shoreline_float_pair(a, b)
+    partial_float_pair((a, bytes_a), (b, bytes_b), common)
 }
 
 fn partial_float_pair(
@@ -1037,6 +1034,82 @@ fn test40_float_pair_requires_exact_real_overlap_and_no_collateral() {
     there[2].0 = n;
     members[0].size = 2 << 20;
     assert_eq!(private_tail(&there, 1, 1, &members), None);
+}
+
+#[test]
+fn test42_partial_float_pair_disallows_overlap_without_affecting_other_pairs() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let small = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 128,
+        Height: 128,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let large = D3D12_RESOURCE_DESC {
+        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Width: 512,
+        Height: 512,
+        ..small
+    };
+    let small_bytes = 3 * PAGE as u64; // 196,608 B
+    let large_bytes = 4 << 20; // 4 MiB
+
+    // The observed raymarch reflection pair (R16G16B16A16F 128x128 + RGBA32F 512x512,
+    // 192 KiB partial overlap) must not overlap in either order.
+    assert_eq!(
+        pair_overlap_allowance(true, (&small, small_bytes, small_bytes), (&large, large_bytes, large_bytes), small_bytes),
+        Some(0)
+    );
+    assert_eq!(
+        pair_overlap_allowance(true, (&large, large_bytes, large_bytes), (&small, small_bytes, small_bytes), small_bytes),
+        Some(0)
+    );
+
+    // Packing the pair places them apart (0 overlap, +192 KiB heap growth).
+    let descs = [(&large, large_bytes, large_bytes), (&small, small_bytes, small_bytes)];
+    let placing = [
+        Placing { size: large_bytes, alignment: PAGE as u64, heap: 0, address: 0 },
+        Placing { size: small_bytes, alignment: PAGE as u64, heap: 0, address: 1 },
+    ];
+    let (offsets, placed) = pack(&placing, 1, |i, j| {
+        pair_overlap_allowance(true, descs[i], descs[j], small_bytes)
+    });
+    assert_eq!(offsets, vec![0, large_bytes]);
+    assert_eq!(placed[0].len(), 2);
+
+    // Same-format partial overlap keeps its common-byte allowance unchanged.
+    let same_fmt_large = D3D12_RESOURCE_DESC { Width: 512, Height: 512, ..small };
+    assert_eq!(
+        pair_overlap_allowance(true, (&small, small_bytes, small_bytes), (&same_fmt_large, large_bytes, large_bytes), small_bytes),
+        Some(small_bytes)
+    );
+
+    // Full overlap of different float formats (every byte shared) keeps its allowance unchanged.
+    assert_eq!(
+        pair_overlap_allowance(true, (&small, large_bytes, large_bytes), (&large, large_bytes, large_bytes), large_bytes),
+        Some(large_bytes)
+    );
+
+    // Non-float, non-UAV, and buffer pairs keep their allowance unchanged.
+    let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..small };
+    let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..small };
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..small };
+    for other in [r8, sampled, buf] {
+        assert_eq!(
+            pair_overlap_allowance(true, (&other, small_bytes, small_bytes), (&large, large_bytes, large_bytes), small_bytes),
+            Some(small_bytes)
+        );
+    }
+
+    // Non-sharing pairs stay None.
+    assert_eq!(
+        pair_overlap_allowance(false, (&small, small_bytes, small_bytes), (&large, large_bytes, large_bytes), small_bytes),
+        None
+    );
 }
 
 #[cfg(test)]
