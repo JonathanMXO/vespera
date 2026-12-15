@@ -163,6 +163,12 @@ static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// `crate::mapmouse::MAP_CURSOR_ACTIVATE_SQ`.
 static MAP_RAW_DX: AtomicI32 = AtomicI32::new(0);
 static MAP_RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Client cursor position first seen (packed by [`pack_xy`]) after gamepad input hid the
+/// arrow off the map, or [`NO_XY`]: the arrow comes back once the mouse really moves
+/// `crate::mapmouse::MAP_CURSOR_ACTIVATE_SQ` from there, so a keyboard-and-mouse player
+/// who touched a pad is never left without one in an uncaptured window.
+static PAD_HIDDEN_XY: AtomicU64 = AtomicU64::new(NO_XY);
+const NO_XY: u64 = u64::MAX;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2516,6 +2522,29 @@ fn map_raw_motion_activates(acc_x: &AtomicI32, acc_y: &AtomicI32, dx: i32, dy: i
     }
 }
 
+fn pack_xy(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) | (u64::from(y as u32) << 32)
+}
+
+/// Whether a `WM_MOUSEMOVE` at `lparam` is real motion away from the position first
+/// seen since gamepad input hid the arrow (stationary and synthetic moves are not).
+fn pad_hidden_motion_reveals(first: &AtomicU64, lparam: isize) -> bool {
+    let x = i32::from(lparam as u16 as i16);
+    let y = i32::from((lparam >> 16) as u16 as i16);
+    let seen = first.load(Ordering::Relaxed);
+    if seen == NO_XY {
+        first.store(pack_xy(x, y), Ordering::Relaxed);
+        return false;
+    }
+    let (dx, dy) = (i64::from(x - seen as u32 as i32), i64::from(y - (seen >> 32) as u32 as i32));
+    if dx * dx + dy * dy >= i64::from(crate::mapmouse::MAP_CURSOR_ACTIVATE_SQ) {
+        first.store(NO_XY, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 /// Posts a `WM_SETCURSOR` refresh to our foreground game window so a stationary
 /// Windows cursor updates or map-close re-capture runs without waiting for
 /// mouse movement (adapted from vodka-0.7.3 `mnk.rs::update_pad_cursor`).
@@ -2561,6 +2590,7 @@ pub(super) fn on_pad_activity() {
     crate::mapmouse::on_pad_activity();
     MAP_RAW_DX.store(0, Ordering::Relaxed);
     MAP_RAW_DY.store(0, Ordering::Relaxed);
+    PAD_HIDDEN_XY.store(NO_XY, Ordering::Relaxed);
     let was_hidden = PAD_CURSOR_HIDDEN.swap(true, Ordering::Relaxed);
     #[cfg(windows)]
     if !was_hidden && !CAPTURED.load(Ordering::Relaxed) && !crate::settings::is_open() {
@@ -2667,6 +2697,16 @@ pub fn handle_window_message(
     } else {
         MAP_RAW_DX.store(0, Ordering::Relaxed);
         MAP_RAW_DY.store(0, Ordering::Relaxed);
+        // Off the map and uncaptured (before the first click, or in a title menu), the
+        // arrow gamepad input hid comes back with real mouse motion, not only a click.
+        if message == wm::WM_MOUSEMOVE
+            && !CAPTURED.load(Ordering::Relaxed)
+            && PAD_CURSOR_HIDDEN.load(Ordering::Relaxed)
+            && pad_hidden_motion_reveals(&PAD_HIDDEN_XY, lparam)
+        {
+            PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+            post_cursor_refresh(true);
+        }
         if !menu_open {
             if MAP_RELEASED.load(Ordering::Relaxed)
                 && !matches!(message, wm::WM_KILLFOCUS | wm::WM_ACTIVATE)
@@ -2697,6 +2737,14 @@ pub fn handle_window_message(
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
         }
+    }
+
+    if matches!(
+        message,
+        wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+    ) {
+        // Any mouse button or the wheel takes control back from the pad, as the left does.
+        PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
     }
 
     if !menu_open && !on_map && CAPTURED.load(Ordering::Relaxed) {
@@ -5209,13 +5257,86 @@ mod tests {
         assert_eq!(s.opened, None);
     }
 
+    /// The window-message tests share the capture and pad statics.
+    #[cfg(windows)]
+    static MAP_PAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn off_the_map_the_arrow_a_pad_hid_comes_back_with_real_mouse_motion_or_any_button() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MAP_PAD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = (
+            CAPTURED.load(Ordering::Relaxed),
+            REGISTERED.load(Ordering::Relaxed),
+            crate::settings::is_open(),
+            MAP_RELEASED.load(Ordering::Relaxed),
+            PAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+        );
+        let xy = |x: i16, y: i16| -> isize {
+            ((u16::from_ne_bytes(x.to_ne_bytes()) as usize)
+                | ((u16::from_ne_bytes(y.to_ne_bytes()) as usize) << 16)) as isize
+        };
+        REGISTERED.store(true, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        CAPTURED.store(false, Ordering::Relaxed);
+        crate::mapmouse::set_map_active_for_test(Some(false));
+        let hwnd = std::ptr::null_mut();
+        let hidden = || {
+            should_hide_active_pad_cursor(
+                PAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+                CAPTURED.load(Ordering::Relaxed),
+                false,
+                false,
+                false,
+            )
+        };
+
+        on_pad_activity();
+        assert!(hidden());
+        // The first position seen, then a 1 px jitter: the arrow stays hidden.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(400, 200)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(401, 200)));
+        assert!(hidden());
+        // Real motion (3 px from where it was first seen) brings it back.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(403, 200)));
+        assert!(!hidden());
+
+        // Each new pad press starts over from a fresh position.
+        on_pad_activity();
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, xy(403, 200)));
+        assert!(hidden());
+
+        // Any button or the wheel, not only the left, brings it back at once.
+        for (m, w) in [
+            (wm::WM_RBUTTONDOWN, 0),
+            (wm::WM_MBUTTONDOWN, 0),
+            (wm::WM_XBUTTONDOWN, 1 << 16),
+            (wm::WM_MOUSEWHEEL, 120 << 16),
+        ] {
+            on_pad_activity();
+            assert!(hidden());
+            handle_window_message(hwnd, m, w, xy(403, 200));
+            assert!(!hidden(), "message {m:#x}");
+        }
+
+        CAPTURED.store(saved.0, Ordering::Relaxed);
+        REGISTERED.store(saved.1, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(saved.2);
+        MAP_RELEASED.store(saved.3, Ordering::Relaxed);
+        PAD_CURSOR_HIDDEN.store(saved.4, Ordering::Relaxed);
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        crate::mapmouse::set_map_active_for_test(None);
+    }
+
     #[cfg(windows)]
     #[test]
     fn gamepad_map_open_keeps_capture_until_real_mouse_motion_and_recaptures_on_close() {
-        use std::sync::Mutex;
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        static MAP_PAD_LOCK: Mutex<()> = Mutex::new(());
         let _guard = MAP_PAD_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
