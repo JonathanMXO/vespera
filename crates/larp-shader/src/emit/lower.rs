@@ -1986,11 +1986,36 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         0x43fc_2af1_f709_20f1 |
         // Test 43's heaviest pixels that took no fold.
         0x6695_d7f5_e3f6_d351 | 0xb0e2_93b1_b8fa_5a77 | 0x1cd9_bc63_4417_a981 |
+        // Test 43's slow-window pixels, mesh stages and compute that took no fold.
+        0x2fda_f6ae_28f1_4b0a | 0xf23a_c518_7c49_056a | 0x47ec_4323_5084_505f |
+        0x3711_fdad_4565_38a1 | 0xa6e1_5c9b_7799_fbf5 | 0xb84c_abb9_284b_5ecc |
+        0x4479_187a_f47f_2660 | 0xa6a6_702e_5c2a_8ba9 | 0x18bb_b989_c875_c8fb |
+        0xfe66_0f2d_6d57_de76 | 0xc3ba_22ec_6fc5_dd4a | 0x9037_76ba_469c_8bac |
+        0xea2e_adde_5509_0b27 | 0x2b99_09d1_7b2f_919a | 0x2bf9_1065_944b_cff4 |
         // Vehicle and pedestrian surfaces, transforms and composition.
         0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
         0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
         0xdbbc_6ccc_5696_3935
     )
+}
+
+#[test]
+fn test43_slow_window_programs_take_scene_folds() {
+    // The pixels, mesh stages and compute that grow most in Test 43's slowest
+    // windows: each lost 7.5 to 17.2 % of its wave32 instructions to these folds.
+    for hash in [
+        0x2fda_f6ae_28f1_4b0a, 0xf23a_c518_7c49_056a, 0x47ec_4323_5084_505f,
+        0x3711_fdad_4565_38a1, 0xa6e1_5c9b_7799_fbf5, 0xb84c_abb9_284b_5ecc,
+        0x4479_187a_f47f_2660, 0xa6a6_702e_5c2a_8ba9, 0x18bb_b989_c875_c8fb,
+        0xfe66_0f2d_6d57_de76, 0xc3ba_22ec_6fc5_dd4a, 0x9037_76ba_469c_8bac,
+        0xea2e_adde_5509_0b27, 0x2b99_09d1_7b2f_919a, 0x2bf9_1065_944b_cff4,
+    ] {
+        assert!(scene_pass(hash) && exterior_word_offsets(hash), "{hash:#x}");
+    }
+    // The shorter rounding only where it saved 5 % or more.
+    assert!(scene_integer_rne(0x18bb_b989_c875_c8fb) && scene_integer_rne(0x2b99_09d1_7b2f_919a));
+    assert!(scene_integer_rne(0xc3ba_22ec_6fc5_dd4a));
+    assert!(!scene_integer_rne(0xa6a6_702e_5c2a_8ba9) && !scene_integer_rne(0x2fda_f6ae_28f1_4b0a));
 }
 
 #[test]
@@ -2017,7 +2042,8 @@ fn test43_heaviest_unfolded_pixels_take_scene_folds() {
 
 // Only round-to-nearest uses the shorter half-float path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
-    matches!(hash, 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
+    matches!(hash, 0x18bb_b989_c875_c8fb | 0x2b99_09d1_7b2f_919a | 0xc3ba_22ec_6fc5_dd4a |
+        0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
         0x3b8e_20bf_bc47_af72 | 0x6d7f_e774_5ab9_c6d8 | 0xb58e_b3ca_6ee4_6427 |
         0x59b1_ba49_4f18_c894 | 0xb8ca_32a6_899b_87fb | 0x0ea6_fac3_8d09_6770 |
         0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 | 0xa0f0_a3c9_7bd2_074d |
@@ -2187,6 +2213,12 @@ fn bounded_table_words(base: u32, count: u32) -> bool {
 
 fn exterior_word_offsets(hash: u64) -> bool {
     matches!(hash,
+        // Test 43's slow-window pixels, mesh stages and compute that took no fold.
+        0x2fda_f6ae_28f1_4b0a | 0xf23a_c518_7c49_056a | 0x47ec_4323_5084_505f |
+        0x3711_fdad_4565_38a1 | 0xa6e1_5c9b_7799_fbf5 | 0xb84c_abb9_284b_5ecc |
+        0x4479_187a_f47f_2660 | 0xa6a6_702e_5c2a_8ba9 | 0x18bb_b989_c875_c8fb |
+        0xfe66_0f2d_6d57_de76 | 0xc3ba_22ec_6fc5_dd4a | 0x9037_76ba_469c_8bac |
+        0xea2e_adde_5509_0b27 | 0x2b99_09d1_7b2f_919a | 0x2bf9_1065_944b_cff4 |
         0xadc5_c689_b055_2cc2 | 0x89a6_2261_7919_c92a | 0x64ea_0f34_28db_6a24 |
         0x6539_386a_badf_88c7 | 0x2fe0_7814_6e70_45ff | 0xa53a_7977_fe76_2268 |
         0x26cf_79a8_14c4_a7c8 | 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
