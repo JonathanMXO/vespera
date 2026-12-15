@@ -722,6 +722,17 @@ namespace Larp
             }
             // No RTX: FSR.
             Same("a delay does not prove compilation", LaunchProgress.Waiting(91.9), "Esperando la ventana del juego · 91 s");
+            // The start's card: its tips turn every few seconds, each with its English text.
+            Same("first tip", LaunchProgress.TipAt(0).ToString(), "0");
+            Same("tip after its time", LaunchProgress.TipAt(LaunchProgress.TipSeconds).ToString(), "1");
+            Same("tips come round", LaunchProgress.TipAt(LaunchProgress.TipSeconds * LaunchProgress.Tips.Length).ToString(), "0");
+            {
+                string was = L.Code;
+                L.Code = "en";
+                foreach (string tip in LaunchProgress.Tips)
+                    if (L.T(tip) == tip) Same("tip in English", tip, "an English text");
+                L.Code = was;
+            }
             Check("NVIDIA GeForce GTX 1080 Ti", 11, 32, 12, 1440, "resolution=2560x1440 upscaler=fsr upscaler_mode=balanced framegen=off fps=60");
             Check(null, 0, 16, 8, 0, "resolution=1920x1080 framegen=off fps=30");
 

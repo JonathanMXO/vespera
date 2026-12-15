@@ -1253,11 +1253,25 @@ namespace Larp
     enum Tone { Info, Good, Warn }
 
     // The engine has not reported a stage or total. Use only elapsed time and window creation.
+    // While the game's window is awaited (some ten seconds), a card: the mark in an orbit of two neon
+    // arcs, the time waited, a light that runs along a line, and the keys of the layer in turn. Its own
+    // clock (FrameMs) runs only while the card shows in a window that is not minimized, with Windows'
+    // animations on and no high contrast, and repaints the card alone; it stops when the game's window
+    // appears (the card is hidden), so nothing of it runs while the game plays.
     class LaunchProgress : Control
     {
         double elapsed;
         readonly Button showLog = Theme.Button(L.T("Ver registro"), false);
         public string LogPath;
+        readonly Timer motion = new Timer();
+        readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
+        public const int FrameMs = 66;   // 15 frames a second, for the ten seconds or so the card shows
+        public const double TipSeconds = 4;
+        internal static readonly string[] Tips =
+        {
+            "F10 · Ajustes de Vespera durante la partida", "F9 · Panel de rendimiento", "F12 · Captura en la carpeta de la sesión",
+            "F8 · Autocentrado de cámara al conducir", "Sal desde F10 para guardar la caché de pipelines"
+        };
 
         [DllImport("user32.dll")]
         static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
@@ -1276,11 +1290,47 @@ namespace Larp
                 catch (Exception ex) { MessageBox.Show(this, ex.Message, AccessibleName); }
             };
             Controls.Add(showLog);
+            motion.Interval = FrameMs;
+            motion.Tick += delegate
+            {
+                Form f = FindForm();
+                if (!Visible || f == null || f.WindowState == FormWindowState.Minimized) { motion.Stop(); return; }
+                Invalidate(Card());
+            };
+        }
+
+        // The window's picture under the card with its veil, painted once for the size shown: each frame
+        // copies its part instead of scaling the backdrop again. Let go when the card hides.
+        Bitmap under;
+
+        void Release() { if (under != null) { under.Dispose(); under = null; } }
+        protected override void Dispose(bool disposing) { if (disposing) { motion.Dispose(); Release(); } base.Dispose(disposing); }
+        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (!Visible) { motion.Stop(); Release(); } }
+        protected override void OnSizeChanged(EventArgs e) { Release(); base.OnSizeChanged(e); }
+
+        Bitmap Under()
+        {
+            if (under != null || Width <= 0 || Height <= 0) return under;
+            under = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(under))
+            {
+                Form f = FindForm();
+                if (f != null) Theme.PaintFormBackdrop(g, f, Theme.OffsetInForm(this, f));
+                using (SolidBrush veil = new SolidBrush(Color.FromArgb(205, Theme.Back)))
+                    g.FillRectangle(veil, ClientRectangle);
+            }
+            return under;
         }
 
         internal static string Waiting(double seconds)
         {
             return L.F("Esperando la ventana del juego · {0} s", (int)Math.Max(0, seconds));
+        }
+
+        // The tip shown after `seconds`.
+        internal static int TipAt(double seconds)
+        {
+            return (int)(Math.Max(0, seconds) / TipSeconds) % Tips.Length;
         }
 
         public void Advance(double seconds)
@@ -1289,40 +1339,124 @@ namespace Larp
             {
                 int enabled;
                 animate = !SystemInformation.HighContrast && SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
+                clock.Reset();
+                clock.Start();
             }
             elapsed = seconds;
+            Rectangle card = Card();
             showLog.Visible = seconds >= 8 && !string.IsNullOrEmpty(LogPath);
-            showLog.SetBounds((Width - Theme.S(160)) / 2, Height / 2 + Theme.S(76), Theme.S(160), Theme.S(34));
-            Invalidate();
+            showLog.SetBounds(card.X + (card.Width - Theme.S(150)) / 2, card.Bottom - Theme.S(44), Theme.S(150), Theme.S(30));
+            if (animate && Visible && !motion.Enabled) motion.Start();
+            if (seconds == 0) Invalidate(); else Invalidate(card);
+        }
+
+        Rectangle Card()
+        {
+            int w = Math.Min(Width - Theme.S(48), Theme.S(600)), h = Theme.S(348);
+            return new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
+        }
+
+        static float Ease(double p) { return (float)(0.5 - 0.5 * Math.Cos(Math.PI * p)); }
+
+        // An arc of the orbit, its glow under it.
+        static void Arc(Graphics g, RectangleF ring, float start, float sweep, Color c)
+        {
+            foreach (int[] layer in new int[][] { new int[] { 9, 34 }, new int[] { 5, 70 }, new int[] { 3, 255 } })
+                using (Pen p = new Pen(Color.FromArgb(layer[1], c), Theme.S(layer[0])))
+                {
+                    p.StartCap = p.EndCap = LineCap.Round;
+                    g.DrawArc(p, ring, start, sweep);
+                }
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            Form f = FindForm();
-            if (f != null) Theme.PaintFormBackdrop(g, f, Theme.OffsetInForm(this, f));
-            using (SolidBrush veil = new SolidBrush(Color.FromArgb(205, Theme.Back)))
-                g.FillRectangle(veil, ClientRectangle);
+            Bitmap back = Under();
+            if (back != null) g.DrawImage(back, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            int w = Math.Min(Width - Theme.S(48), Theme.S(560)), h = Theme.S(300);
-            Rectangle card = new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
-            Theme.FillRound(g, card, Theme.S(14), Color.FromArgb(235, Theme.Surface), Color.FromArgb(170, Theme.Accent));
+            Rectangle card = Card();
+            int w = card.Width;
+            double t = animate ? clock.Elapsed.TotalSeconds : 0;
+
+            // The card: dark glass, an edge from purple to pink, a line of light along its top.
+            int radius = Theme.S(16);
+            Theme.FillRound(g, card, radius, Color.FromArgb(238, Theme.Surface), Color.Empty);
+            using (GraphicsPath edge = Theme.Round(card, radius))
+            using (LinearGradientBrush b = new LinearGradientBrush(card, Theme.AccentPurple, Theme.Accent, 0f))
+            using (Pen p = new Pen(b, Math.Max(1, Theme.S(1))))
+                g.DrawPath(p, edge);
+            using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(card.X, card.Y, w, 2), Color.FromArgb(0, Theme.Accent), Theme.Accent, 0f))
+            {
+                ColorBlend blend = new ColorBlend(3);
+                blend.Colors = new Color[] { Color.FromArgb(0, Theme.AccentPurple), Theme.Accent, Color.FromArgb(0, Theme.AccentPurple) };
+                blend.Positions = new float[] { 0f, 0.5f, 1f };
+                b.InterpolationColors = blend;
+                g.FillRectangle(b, card.X + radius, card.Y, w - 2 * radius, Math.Max(1, Theme.S(2)));
+            }
+
+            // The mark in its orbit.
+            float cx = card.X + w / 2f, cy = card.Y + Theme.S(78), r = Theme.S(46);
+            RectangleF ring = new RectangleF(cx - r, cy - r, 2 * r, 2 * r);
+            // A glow behind it that breathes.
+            using (GraphicsPath halo = new GraphicsPath())
+            {
+                float hr = r * 1.9f;
+                halo.AddEllipse(cx - hr, cy - hr, 2 * hr, 2 * hr);
+                using (PathGradientBrush b = new PathGradientBrush(halo))
+                {
+                    b.CenterColor = Color.FromArgb((int)(52 + 22 * Math.Sin(t * 2.4)), Theme.AccentPurple);
+                    b.SurroundColors = new Color[] { Color.FromArgb(0, Theme.AccentPurple) };
+                    g.FillPath(b, halo);
+                }
+            }
+            using (Pen track = new Pen(Color.FromArgb(60, Theme.AccentPurple), Math.Max(1, Theme.S(2))))
+                g.DrawEllipse(track, ring);
+            float spin = (float)(t * 210 % 360);
+            Arc(g, ring, spin - 90, 78, Theme.Accent);
+            Arc(g, ring, 90 - (float)(t * 140 % 360), 46, Theme.AccentPurple);
             int logo = Theme.S(56);
-            Theme.Logo(g, new Rectangle(card.X + (w - logo) / 2, card.Y + Theme.S(22), logo, logo));
+            Theme.Logo(g, new Rectangle((int)(cx - logo / 2f), (int)(cy - logo / 2f), logo, logo));
+
             TextRenderer.DrawText(g, AccessibleName, Theme.Head,
-                new Rectangle(card.X, card.Y + Theme.S(86), w, Theme.S(44)), Theme.Text, TextFormatFlags.HorizontalCenter);
+                new Rectangle(card.X, card.Y + Theme.S(136), w, Theme.S(40)), Theme.Text, TextFormatFlags.HorizontalCenter);
             TextRenderer.DrawText(g, Waiting(elapsed), Theme.Help,
-                new Rectangle(card.X, card.Y + Theme.S(132), w, Theme.S(42)), Theme.Text, TextFormatFlags.HorizontalCenter);
-            int y = card.Top + Theme.S(186), inset = Theme.S(48);
-            int span = Math.Max(1, w - 2 * inset);
-            using (Pen p = new Pen(Theme.AccentPurple, Theme.S(2))) g.DrawLine(p, card.Left + inset, y, card.Left + inset + span, y);
-            double t = animate
-                ? 0.5 - 0.5 * Math.Cos(elapsed * 2.2) : 0.5;
-            int x = card.Left + inset + (int)(span * t), d = Theme.S(9), s = Theme.S(2);
-            using (Brush b = new SolidBrush(Theme.Text))
-                g.FillPolygon(b, new[] { new Point(x, y-d), new Point(x+s, y-s), new Point(x+d, y), new Point(x+s, y+s),
-                    new Point(x, y+d), new Point(x-s, y+s), new Point(x-d, y), new Point(x-s, y-s) });
+                new Rectangle(card.X, card.Y + Theme.S(178), w, Theme.S(24)), Theme.Dim, TextFormatFlags.HorizontalCenter);
+
+            // A light that runs along the line, eased at its ends (still in the middle without motion).
+            int inset = Theme.S(64);
+            float x0 = card.Left + inset, x1 = card.Right - inset, ly = card.Top + Theme.S(222);
+            using (Pen line = new Pen(Theme.Border, Math.Max(1, Theme.S(2))))
+                g.DrawLine(line, x0, ly, x1, ly);
+            float tail = Theme.S(110);
+            float head = x0 + Ease(animate ? t / 1.7 % 1.0 : 0.5) * (x1 - x0 + tail);
+            float from = Math.Max(x0, head - tail), to = Math.Min(x1, head);
+            if (to - from > 1)
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(head - tail - 1, ly - 3, tail + 2, 6),
+                    Color.FromArgb(0, Theme.AccentPurple), Theme.Accent, 0f))
+                    g.FillRectangle(b, from, ly - Math.Max(1, Theme.S(1)), to - from, Math.Max(2, Theme.S(3)));
+            if (head > x0 && head < x1)
+                using (SolidBrush dot = new SolidBrush(Theme.Text))
+                    g.FillEllipse(dot, head - Theme.S(3), ly - Theme.S(3), Theme.S(6), Theme.S(6));
+
+            // The keys of the layer in turn, with a dot for each.
+            int at = TipAt(animate ? t : elapsed);
+            string label = Theme.Spaced(L.T("CONSEJO"));
+            string tip = L.T(Tips[at]);
+            Size ls = TextRenderer.MeasureText(g, label, Theme.Tag, Size.Empty, TextFormatFlags.NoPadding);
+            Size ts = TextRenderer.MeasureText(g, tip, Theme.Help, Size.Empty, TextFormatFlags.NoPadding);
+            int gap = Theme.S(10), tx = card.X + (w - ls.Width - gap - ts.Width) / 2, ty = card.Y + Theme.S(250);
+            TextRenderer.DrawText(g, label, Theme.Tag, new Rectangle(tx, ty + (ts.Height - ls.Height) / 2, ls.Width + 2, ls.Height), Theme.Accent, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, tip, Theme.Help, new Rectangle(tx + ls.Width + gap, ty, Math.Min(ts.Width + 2, w - Theme.S(24)), ts.Height), Theme.Text,
+                TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            float dy = card.Y + Theme.S(284), step = Theme.S(12);
+            for (int n = 0; n < Tips.Length; n++)
+            {
+                float dx = cx + (n - (Tips.Length - 1) / 2f) * step, d = Theme.S(n == at ? 6 : 4);
+                using (SolidBrush b = new SolidBrush(n == at ? Theme.Accent : Theme.Border))
+                    g.FillEllipse(b, dx - d / 2, dy - d / 2, d, d);
+            }
         }
     }
 
