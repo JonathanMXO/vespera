@@ -691,16 +691,22 @@ pub(crate) fn resident() -> [u64; 4] {
 const IDLE_INTERVALS: u32 = 10;
 
 /// A held pipeline as the [`census`] counts it: 0 ready within [`IDLE_INTERVALS`] of `period`,
-/// 1 asked for this run and not ready since, 2 never asked for this run.
+/// [`CENSUS_NEVER`] never asked for this run, [`CENSUS_IDLE`] asked for this run and not ready
+/// since.
 fn idle_class(asked: u64, used_period: u32, period: u32) -> usize {
     if asked == u64::MAX {
-        2
+        CENSUS_NEVER
     } else if period.saturating_sub(used_period) >= IDLE_INTERVALS {
-        1
+        CENSUS_IDLE
     } else {
         0
     }
 }
+
+/// [`census`]' places in each kind's count, in the order its memory line names them
+/// (`[held, never, idle]`).
+const CENSUS_NEVER: usize = 1;
+const CENSUS_IDLE: usize = 2;
 
 /// Under `LARP_CARD_TIMES`, once a memory line: the host pipelines held now (made and not
 /// released), graphics and compute, each as [held, never asked for this run, asked and idle].
@@ -727,11 +733,14 @@ fn census(period: u32) -> [[u64; 3]; 2] {
 
 #[test]
 fn census_tells_never_asked_from_idle_and_recent() {
-    assert_eq!(idle_class(u64::MAX, 0, 50), 2);
-    assert_eq!(idle_class(u64::MAX, 49, 50), 2);
-    assert_eq!(idle_class(7, 0, IDLE_INTERVALS), 1);
+    // The line unpacks each kind as [held, never, idle]: a pipeline never asked for counts
+    // in the second place, one asked and idle in the third (Test 41 read them crossed).
+    assert_eq!((CENSUS_NEVER, CENSUS_IDLE), (1, 2));
+    assert_eq!(idle_class(u64::MAX, 0, 50), CENSUS_NEVER);
+    assert_eq!(idle_class(u64::MAX, 49, 50), CENSUS_NEVER);
+    assert_eq!(idle_class(7, 0, IDLE_INTERVALS), CENSUS_IDLE);
     assert_eq!(idle_class(7, 1, IDLE_INTERVALS), 0);
-    assert_eq!(idle_class(7, 40, 50), 1);
+    assert_eq!(idle_class(7, 40, 50), CENSUS_IDLE);
     assert_eq!(idle_class(7, 41, 50), 0);
     // A use stamped after the period the census reads (a draw racing the line) is recent.
     assert_eq!(idle_class(7, 51, 50), 0);
