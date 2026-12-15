@@ -100,9 +100,16 @@ const SMALL_CARD_HEAP: u64 = MOST;
 const _: () = assert!(MOST <= SMALL_CARD_HEAP);
 
 /// The size of the card's heaps on a card of `dedicated` bytes (0: not
-/// known, as on a large card).
-fn card_heap_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated <= crate::texheap::SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+/// known, as on a large card), `amd` or not: an 8 GB Radeon's too
+/// (`crate::texheap::AMD_EIGHT_GB_CARD`: 957 MB free in 15 heaps of 128 MiB).
+fn card_heap_for(dedicated: u64, amd: bool) -> u64 {
+    if dedicated != 0
+        && (dedicated <= crate::texheap::SMALL_CARD || crate::texheap::amd_eight_gb(dedicated, amd))
+    {
+        SMALL_CARD_HEAP
+    } else {
+        HEAP
+    }
 }
 
 /// The size of a heap of `kind` on `device`'s card: the card's chosen once,
@@ -115,13 +122,13 @@ fn heap_size(device: &ID3D12Device, kind: Kind) -> u64 {
     *CARD.get_or_init(|| {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
         // SAFETY: plain queries.
-        let dedicated = unsafe {
+        let (dedicated, amd) = unsafe {
             CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter>(device.GetAdapterLuid()))
                 .and_then(|a| a.GetDesc())
-                .map_or(0, |d| d.DedicatedVideoMemory as u64)
+                .map_or((0, false), |d| (d.DedicatedVideoMemory as u64, d.VendorId == 0x1002))
         };
-        let size = card_heap_for(dedicated);
+        let size = card_heap_for(dedicated, amd);
         tracing::info!(
             dedicated_mb = dedicated >> 20,
             heap_mb = size >> 20,
@@ -673,12 +680,15 @@ mod tests {
     #[test]
     fn a_small_card_cuts_its_buffers_from_smaller_heaps_that_still_take_every_piece() {
         // 6 GB cards (5,920 to 6,141 MiB) and below: heaps of 32 MiB.
-        assert_eq!(card_heap_for(5920 << 20), SMALL_CARD_HEAP);
-        assert_eq!(card_heap_for(crate::texheap::SMALL_CARD), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_for(5920 << 20, false), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_for(crate::texheap::SMALL_CARD, false), SMALL_CARD_HEAP);
         assert_eq!(SMALL_CARD_HEAP, 32 << 20);
+        // An 8 GB Radeon too (JJ's RX 6650 XT); not an 8 GB NVIDIA card.
+        assert_eq!(card_heap_for(8147 << 20, true), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_for(8188 << 20, false), HEAP);
         // Larger cards, and a card not known, as before.
-        assert_eq!(card_heap_for(8188 << 20), HEAP);
-        assert_eq!(card_heap_for(0), HEAP);
+        assert_eq!(card_heap_for(12 << 30, true), HEAP);
+        assert_eq!(card_heap_for(0, true), HEAP);
     }
 
     #[test]

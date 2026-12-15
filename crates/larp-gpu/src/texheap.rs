@@ -116,6 +116,23 @@ pub(crate) const SMALL_CARD_BLOCK: u64 = 16 << 20;
 /// the default: 6.5 GiB, so 6 GB cards (5,920 to 6,141 MiB) and below.
 pub(crate) const SMALL_CARD: u64 = 6656 << 20;
 
+/// The most dedicated memory an AMD card has for the small card's heaps (not
+/// the rest of its policy: [`Policy::small`] stays false) to be its default:
+/// 8.5 GiB, so 8 GB Radeons (8,147 MiB for an RX 6650 XT). On one, with
+/// heaps of 64 MiB, 1.9 GB of the card stood free in the layer's heaps (994
+/// MB in 25 heaps of streamed textures, 957 in 15 of placed buffers) while
+/// the use stood 1.0 to 1.1 GB past the target in all of a 40-minute run, at
+/// 6 to 18 fps (JJ's log, 2026-12-14): what a 6 GB card showed before
+/// [`SMALL_CARD_BLOCK`] (Test #3). Not on NVIDIA's 8 GB cards, of which no
+/// log shows it yet.
+pub(crate) const AMD_EIGHT_GB_CARD: u64 = 8704 << 20;
+
+/// Whether a card of `dedicated` bytes, `amd` or not, takes the small card's
+/// heaps without being a small card ([`AMD_EIGHT_GB_CARD`]).
+pub(crate) fn amd_eight_gb(dedicated: u64, amd: bool) -> bool {
+    amd && dedicated > SMALL_CARD && dedicated <= AMD_EIGHT_GB_CARD
+}
+
 /// The empty heaps a pool of a small card keeps while the use is at or under
 /// the target, in bytes: [`crate::cardmem::SPARES_ROOM`] heaps of 64 MiB
 /// would be 4 GiB a pool, more than such a card has.
@@ -238,6 +255,18 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
     Policy { small, block, release, tight_spares, room_spares, compact, adaptive: false }
 }
 
+/// [`policy_for`], with an [`amd_eight_gb`] card's heaps cut, kept, given back
+/// and compacted as a small card's (the launch's word still standing), its
+/// other choices a card with room's.
+pub(crate) fn policy_for_card(dedicated: u64, amd: bool, asked: Asked<'_>) -> Policy {
+    let mut p = policy_for(dedicated, asked);
+    if amd_eight_gb(dedicated, amd) {
+        let tight = policy_for(SMALL_CARD, asked);
+        (p.block, p.release, p.room_spares, p.compact) = (tight.block, tight.release, tight.room_spares, tight.compact);
+    }
+    p
+}
+
 /// The policy chosen at the allocator's making.
 static POLICY: OnceLock<Policy> = OnceLock::new();
 
@@ -295,7 +324,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                             spares: spares.as_deref(),
                             compact_mb: compact_mb.as_deref(),
                         };
-                        let mut p = policy_for(dedicated, asked);
+                        let mut p = policy_for_card(dedicated, host.is_amd(), asked);
                         p.adaptive = adaptive_settings(p, asked) && cfg!(target_os = "windows")
                             && host.is_discrete_nvidia() && !crate::host::on_wine();
                         p
@@ -624,6 +653,28 @@ mod policy_tests {
         }
         assert_eq!(Policy::default().block, 64 * MIB);
         assert_eq!(Policy::default().room_spares, SPARES_ROOM);
+    }
+
+    #[test]
+    fn an_eight_gb_radeon_takes_the_small_cards_heaps_and_nothing_else_of_its_policy() {
+        const RX_6650_XT: u64 = 8147 * MIB;
+        let p = policy_for_card(RX_6650_XT, true, Asked::default());
+        assert!(!p.small);
+        assert_eq!((p.block, p.release, p.compact), (SMALL_CARD_BLOCK, true, SMALL_CARD_COMPACT_MB << 20));
+        assert_eq!(p.room_spares, (SMALL_CARD_ROOM_BYTES / SMALL_CARD_BLOCK) as usize);
+        assert!(!adaptive_settings(p, Asked::default()));
+        // The launch's word still stands.
+        let p = policy_for_card(RX_6650_XT, true, ask(Some("64"), Some("off"), None));
+        assert_eq!((p.block, p.release), (64 * MIB, false));
+        // NVIDIA's 8 GB cards, larger Radeons and unknown cards: as before.
+        assert_eq!(policy_for_card(RX_6650_XT, false, Asked::default()), Policy::default());
+        assert_eq!(policy_for_card(12 * 1024 * MIB, true, Asked::default()), Policy::default());
+        assert_eq!(policy_for_card(0, true, Asked::default()), Policy::default());
+        // A small card is a small card, either vendor.
+        assert_eq!(policy_for_card(RTX_4050_LAPTOP, true, Asked::default()), policy_for(RTX_4050_LAPTOP, Asked::default()));
+        assert!(!amd_eight_gb(SMALL_CARD, true));
+        assert!(amd_eight_gb(AMD_EIGHT_GB_CARD, true));
+        assert!(!amd_eight_gb(AMD_EIGHT_GB_CARD + 1, true));
     }
 
     #[test]
