@@ -1,0 +1,990 @@
+//! Samples the title's submitting thread when no submission arrives for over
+//! 100 ms (`LARP_CARD_TIMES` only; zero cost otherwise).
+//!
+//! When the card sees "a submission not yet sent" gaps of 100-400 ms, the GPU
+//! is waiting on the title's graphics submitting thread to call
+//! `ExecuteCommandLists`. This module watches the time since the last graphics
+//! submission from a dedicated thread (`larp-submit-gap`, spawned lazily only
+//! when `LARP_CARD_TIMES` is active and after the first submission) and, while
+//! a gap exceeds [`GAP_THRESHOLD_MS`], samples that thread every
+//! [`SAMPLE_INTERVAL`] (capped at [`MAX_SAMPLES_PER_GAP`] samples per gap).
+//!
+//! Stack walking strategy (why not `RtlCaptureStackBackTrace` or live
+//! `RtlVirtualUnwind`):
+//! - `RtlCaptureStackBackTrace` only walks the calling thread, never another
+//!   thread.
+//! - Calling `RtlLookupFunctionEntry` / `RtlVirtualUnwind` while the target
+//!   thread is suspended can deadlock on Windows' loader / dynamic function
+//!   table locks if the target thread holds them; calling them after resume
+//!   against the live stack can fault as the thread mutates or uncommits pages.
+//! - Instead, as in `larp-loader`'s `stacks.rs` + `crash::unwind_copy`, while
+//!   the target thread is suspended we execute ONLY raw kernel syscalls with
+//!   zero heap allocations and zero user-mode locks: `SuspendThread`,
+//!   `GetThreadContext`, `VirtualQuery` (for the committed stack span from
+//!   `Rsp`), `ReadProcessMemory` into a pre-allocated buffer, and
+//!   `ResumeThread`. All unwinding (`RtlLookupFunctionEntry` +
+//!   `RtlVirtualUnwind` over the private copy, bounded to [`MAX_FRAMES`] with
+//!   strict bounds and forward-progress checks), module lookup
+//!   (`GetModuleHandleExW`), and stats locking happen strictly after
+//!   `ResumeThread`.
+//! - The title image (`larp-image-*.dll`) is mapped by `larp-loader` via
+//!   `LoadLibraryExW` as a real PE32+ DLL, so its `.pdata`/`.xdata` unwind
+//!   tables are registered with Windows and visible to `RtlLookupFunctionEntry`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory, RtlLookupFunctionEntry,
+    RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+
+/// Gap without a graphics submission before sampling starts.
+const GAP_THRESHOLD_MS: u64 = 100;
+const GAP_THRESHOLD_NS: u64 = GAP_THRESHOLD_MS * 1_000_000;
+
+/// Cadence while sampling an active gap (5-10 ms target).
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(8);
+/// Cadence while waiting for a gap to develop.
+const WATCH_POLL: Duration = Duration::from_millis(10);
+/// Maximum samples taken during a single gap (prevents interfering with long
+/// pauses or loading screens).
+const MAX_SAMPLES_PER_GAP: u32 = 50;
+
+/// Pre-allocated stack snapshot geometry (zero heap allocations during suspend).
+const HEAD_SLACK: usize = 4 << 10;
+const COPY_BYTES: usize = 64 << 10;
+const TAIL_SLACK: usize = 16 << 10;
+/// RIP plus up to 11 return addresses (enough to unwind through ntdll /
+/// kernelbase / our layer into the title image).
+const MAX_FRAMES: usize = 12;
+/// Maximum entries shown per list in the per-window log line.
+const TOP_PLACES: usize = 8;
+
+/// OS thread ID of the title's submitting thread (0: none seen yet).
+static SUBMIT_TID: AtomicU32 = AtomicU32::new(0);
+/// Timestamp (`now_ns`, >= 1) of the most recent submission activity (0: none).
+static LAST_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic sequence bumped on each new submission (resets per-gap cap).
+static SUBMIT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Ensures at most one watcher thread is ever spawned (only with CARD_TIMES).
+static WATCHER: Once = Once::new();
+/// Aggregated samples for the current reporting window.
+/// Lock discipline: the watcher thread NEVER acquires this while any thread is
+/// suspended (only after `ResumeThread`), so no deadlock with the submitting
+/// thread is possible.
+static STATS: Mutex<Option<WindowStats>> = Mutex::new(None);
+
+/// Monotonic nanoseconds since the first timestamp read here (>= 1).
+fn now_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_nanos() as u64).max(1)
+}
+
+/// Guard returned by [`on_execute`]; refreshes `LAST_SUBMIT_NS` on exit when
+/// `LARP_CARD_TIMES` is active.
+pub(crate) struct SubmitGuard(bool);
+
+/// Marks the start of a title `ExecuteCommandLists` call.
+///
+/// Without `LARP_CARD_TIMES`, this does a single cached boolean check and
+/// returns immediately (no atomics, no thread spawn, zero overhead).
+#[inline]
+pub(crate) fn on_execute(graphics: bool) -> SubmitGuard {
+    if !crate::cardzones::times() {
+        return SubmitGuard(false);
+    }
+    let tracked = record_submit(graphics);
+    SubmitGuard(tracked)
+}
+
+impl Drop for SubmitGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let now = now_ns();
+        let prev = LAST_SUBMIT_NS.swap(now, Ordering::Relaxed);
+        // If `ExecuteCommandLists` itself stalled past the threshold, start a
+        // fresh gap sequence so any subsequent wait between submissions gets
+        // its own sample budget.
+        if prev != 0 && now.saturating_sub(prev) >= GAP_THRESHOLD_NS {
+            SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn record_submit(graphics: bool) -> bool {
+    // SAFETY: plain OS query.
+    let tid = unsafe { GetCurrentThreadId() };
+    let tracked = if graphics {
+        SUBMIT_TID.store(tid, Ordering::Relaxed);
+        true
+    } else {
+        match SUBMIT_TID.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => true,
+            Err(existing) => existing == tid,
+        }
+    };
+    if !tracked {
+        return false;
+    }
+    LAST_SUBMIT_NS.store(now_ns(), Ordering::Relaxed);
+    SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    WATCHER.call_once(spawn_watcher);
+    true
+}
+
+fn spawn_watcher() {
+    let _ = std::thread::Builder::new()
+        .name("larp-submit-gap".into())
+        .spawn(watcher_loop);
+}
+
+/// Coarse owner bucket for a sampled instruction pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ModuleKind {
+    Title,
+    Ntdll,
+    Driver,
+    Ours,
+    Other,
+}
+
+/// Resolved code address (module + RVA, or raw address when outside any module).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FrameLoc {
+    kind: ModuleKind,
+    /// Basename of the module (empty for `Title` or unknown).
+    module: String,
+    /// Offset from module base (or raw address when `module` is empty and `kind != Title`).
+    offset: usize,
+}
+
+impl FrameLoc {
+    fn format_place(&self) -> String {
+        match self.kind {
+            ModuleKind::Title => format!("+{:#x} en la imagen del título", self.offset),
+            _ if !self.module.is_empty() => format!("{}+{:#x}", self.module, self.offset),
+            _ => format!("{:#x}", self.offset),
+        }
+    }
+
+    fn format_short(&self) -> String {
+        match self.kind {
+            ModuleKind::Title => format!("+{:#x}", self.offset),
+            _ if !self.module.is_empty() => format!("{}+{:#x}", self.module, self.offset),
+            _ => format!("{:#x}", self.offset),
+        }
+    }
+}
+
+/// A compact caller key when RIP itself landed outside the title image
+/// (e.g., `ntdll.dll` wait called from `+0xA <- +0xB` in the title).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CallerKey {
+    first: FrameLoc,
+    second: Option<FrameLoc>,
+}
+
+impl CallerKey {
+    fn format(&self) -> String {
+        match &self.second {
+            Some(next) => format!("{} <- {}", self.first.format_place(), next.format_short()),
+            None => self.first.format_place(),
+        }
+    }
+}
+
+/// Aggregated statistics for one `LARP_CARD_TIMES` reporting window.
+#[derive(Default)]
+struct WindowStats {
+    gaps: u64,
+    samples: u64,
+    longest_gap_ms: u64,
+    title: u64,
+    ntdll: u64,
+    driver: u64,
+    ours: u64,
+    other: u64,
+    rips: HashMap<FrameLoc, u64>,
+    callers: HashMap<CallerKey, u64>,
+}
+
+impl WindowStats {
+    fn record_sample(&mut self, first_in_gap: bool, gap_ms: u64, frames: &[FrameLoc]) {
+        let Some(rip) = frames.first() else {
+            return;
+        };
+        if first_in_gap {
+            self.gaps += 1;
+        }
+        self.samples += 1;
+        self.longest_gap_ms = self.longest_gap_ms.max(gap_ms);
+        match rip.kind {
+            ModuleKind::Title => self.title += 1,
+            ModuleKind::Ntdll => self.ntdll += 1,
+            ModuleKind::Driver => self.driver += 1,
+            ModuleKind::Ours => self.ours += 1,
+            ModuleKind::Other => self.other += 1,
+        }
+        *self.rips.entry(rip.clone()).or_insert(0) += 1;
+        if rip.kind != ModuleKind::Title
+            && let Some(caller) = pick_caller(&frames[1..])
+        {
+            *self.callers.entry(caller).or_insert(0) += 1;
+        }
+    }
+}
+
+/// Picks the most informative caller chain from unwound return addresses when
+/// RIP landed outside the title image (e.g. inside `ntdll` or the driver):
+/// prefers the first title-image frame (plus its next title caller if any),
+/// falling back to the first `Ours` or `Driver` caller.
+fn pick_caller(returns: &[FrameLoc]) -> Option<CallerKey> {
+    if let Some(pos) = returns.iter().position(|f| f.kind == ModuleKind::Title) {
+        let first = returns[pos].clone();
+        let second = returns[pos + 1..]
+            .iter()
+            .find(|f| f.kind == ModuleKind::Title)
+            .cloned();
+        return Some(CallerKey { first, second });
+    }
+    returns
+        .iter()
+        .find(|f| matches!(f.kind, ModuleKind::Ours | ModuleKind::Driver))
+        .map(|f| CallerKey {
+            first: f.clone(),
+            second: None,
+        })
+}
+
+/// Pure gap-sampler state machine (unit-tested independently of wall-clock OS
+/// threads).
+#[derive(Default)]
+struct GapBudget {
+    active_seq: u64,
+    samples_in_gap: u32,
+}
+
+impl GapBudget {
+    /// Returns `Some(first_in_gap)` if another sample should be taken now.
+    fn should_sample(&mut self, seq: u64, gap_ns: u64) -> Option<bool> {
+        if seq != self.active_seq {
+            self.active_seq = seq;
+            self.samples_in_gap = 0;
+        }
+        if gap_ns < GAP_THRESHOLD_NS || self.samples_in_gap >= MAX_SAMPLES_PER_GAP {
+            return None;
+        }
+        let first = self.samples_in_gap == 0;
+        self.samples_in_gap += 1;
+        Some(first)
+    }
+}
+
+/// Formats the per-window log line; returns `None` when no gap was sampled.
+fn format_report(frames: f64, stats: &WindowStats) -> Option<String> {
+    if stats.samples == 0 {
+        return None;
+    }
+    let mut top_rips: Vec<(String, u64)> = stats
+        .rips
+        .iter()
+        .map(|(loc, &n)| (loc.format_place(), n))
+        .collect();
+    top_rips.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let rips_text: Vec<String> = top_rips
+        .into_iter()
+        .take(TOP_PLACES)
+        .map(|(place, n)| format!("{place} ({n})"))
+        .collect();
+
+    let mut line = format!(
+        "submit-gap samples >{GAP_THRESHOLD_MS} ms (LARP_CARD_TIMES), over {frames:.0} frames: \
+         {} gaps, {} samples, longest gap {} ms; \
+         RIP buckets: title {}, ntdll {}, driver {}, ours {}, other {}; \
+         top RIPs: {}",
+        stats.gaps,
+        stats.samples,
+        stats.longest_gap_ms,
+        stats.title,
+        stats.ntdll,
+        stats.driver,
+        stats.ours,
+        stats.other,
+        rips_text.join(", "),
+    );
+
+    if !stats.callers.is_empty() {
+        let mut top_callers: Vec<(String, u64)> = stats
+            .callers
+            .iter()
+            .map(|(c, &n)| (c.format(), n))
+            .collect();
+        top_callers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let callers_text: Vec<String> = top_callers
+            .into_iter()
+            .take(TOP_PLACES)
+            .map(|(place, n)| format!("{place} ({n})"))
+            .collect();
+        line.push_str("; callers from non-title RIPs: ");
+        line.push_str(&callers_text.join(", "));
+    }
+    Some(line)
+}
+
+/// Emits the per-window summary line behind `cardzones::report` (only when
+/// `LARP_CARD_TIMES` is active and at least one >100 ms gap was sampled).
+pub(crate) fn report(frames: f64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let taken = {
+        let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(stats) = taken
+        && let Some(line) = format_report(frames, &stats)
+    {
+        tracing::info!("{line}");
+    }
+}
+
+/// Base address of the module containing this crate's code (`larp.exe` or the
+/// test binary), cached once outside any suspend window.
+fn own_module_base() -> usize {
+    static OWN: OnceLock<usize> = OnceLock::new();
+    *OWN.get_or_init(|| {
+        let mut module: HMODULE = null_mut();
+        // SAFETY: queries the loaded module containing our own function pointer;
+        // UNCHANGED_REFCOUNT takes no extra reference.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                own_module_base as *const () as *const u16,
+                &mut module,
+            )
+        };
+        if ok != 0 { module as usize } else { 0 }
+    })
+}
+
+/// Classifies a module basename + base address into its owner bucket.
+fn classify_module(module_base: usize, name: &str, own_base: usize) -> ModuleKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("larp-image-") {
+        return ModuleKind::Title;
+    }
+    if (own_base != 0 && module_base == own_base) || lower.starts_with("larp") {
+        return ModuleKind::Ours;
+    }
+    if lower == "ntdll.dll" {
+        return ModuleKind::Ntdll;
+    }
+    if lower.starts_with("nvwgf")
+        || lower.starts_with("nvldumd")
+        || lower.starts_with("nvgpucomp")
+        || lower.starts_with("nvapi")
+        || lower.starts_with("nvngx")
+        || lower.starts_with("nvppex")
+        || lower.starts_with("nvspcap")
+        || lower.starts_with("nvcuda")
+        || lower.starts_with("amdxc")
+        || lower.starts_with("amdihk")
+        || lower.starts_with("amd_fidelityfx")
+        || lower.starts_with("aticfx")
+        || lower.starts_with("atidxx")
+        || lower.starts_with("igd12")
+        || lower.starts_with("igc")
+        || lower.starts_with("igdgmm")
+        || lower.starts_with("d3d12")
+        || lower == "dxgi.dll"
+        || lower.starts_with("sl.")
+    {
+        return ModuleKind::Driver;
+    }
+    ModuleKind::Other
+}
+
+/// Resolves an instruction address to a [`FrameLoc`]. Must ONLY be called after
+/// `ResumeThread`.
+fn resolve_address(address: usize) -> FrameLoc {
+    let mut module: HMODULE = null_mut();
+    // SAFETY: queries the loaded module containing `address`; no ref taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return FrameLoc {
+            kind: ModuleKind::Other,
+            module: String::new(),
+            offset: address,
+        };
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: `module` is a live loaded module handle and `path` is sized.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    let full = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let name = full.rsplit('\\').next().unwrap_or(&full).to_owned();
+    let base = module as usize;
+    let kind = classify_module(base, &name, own_module_base());
+    let offset = address.saturating_sub(base);
+    FrameLoc {
+        kind,
+        module: if kind == ModuleKind::Title {
+            String::new()
+        } else {
+            name
+        },
+        offset,
+    }
+}
+
+/// 16-byte aligned `CONTEXT` required by `GetThreadContext` and
+/// `RtlVirtualUnwind` on x86-64.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
+/// RAII guard that unconditionally calls `ResumeThread` on drop.
+struct ResumeGuard(HANDLE);
+
+impl Drop for ResumeGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was successfully suspended by `SuspendThread`.
+        unsafe { ResumeThread(self.0) };
+    }
+}
+
+/// Pre-allocated per-watcher scratch space so nothing allocates between
+/// `SuspendThread` and `ResumeThread`.
+struct SampleScratch {
+    buf: Vec<u8>,
+    frames: Vec<usize>,
+}
+
+impl SampleScratch {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; HEAD_SLACK + COPY_BYTES + TAIL_SLACK],
+            frames: Vec::with_capacity(MAX_FRAMES),
+        }
+    }
+}
+
+/// Suspends `thread`, captures its `CONTEXT` and a bounded slice of committed
+/// stack bytes into `scratch.buf`, resumes `thread`, and only then unwinds up
+/// to [`MAX_FRAMES`] addresses into `scratch.frames`.
+///
+/// Between `SuspendThread` and `ResumeThread`: zero heap allocations, zero
+/// user-mode locks, only raw kernel syscalls (`SuspendThread`,
+/// `GetThreadContext`, `VirtualQuery`, `ReadProcessMemory`, `ResumeThread`).
+fn sample_thread_into(thread: HANDLE, scratch: &mut SampleScratch) -> bool {
+    scratch.frames.clear();
+    // SAFETY: zeroed is a valid x86-64 CONTEXT.
+    let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+    ctx.0.ContextFlags = CONTEXT_FULL_AMD64;
+    let mut copied = 0usize;
+    let mut got_ctx = false;
+    let dst = scratch.buf[HEAD_SLACK..HEAD_SLACK + COPY_BYTES].as_mut_ptr();
+
+    // SAFETY: `thread` is a valid handle to another thread in this process with
+    // `THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION`.
+    // Nothing inside this block allocates or acquires any user-mode lock.
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return false;
+        }
+        let _resume = ResumeGuard(thread);
+        if GetThreadContext(thread, &mut ctx.0) != 0 {
+            got_ctx = true;
+            let rsp = ctx.0.Rsp as usize;
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if rsp != 0
+                && VirtualQuery(rsp as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+                    != 0
+                && mbi.State == MEM_COMMIT
+                && (mbi.Protect & PAGE_GUARD) == 0
+            {
+                let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+                let want = region_end.saturating_sub(rsp).min(COPY_BYTES);
+                if want > 0 {
+                    let mut read = 0usize;
+                    let ok = ReadProcessMemory(
+                        GetCurrentProcess(),
+                        rsp as *const c_void,
+                        dst.cast(),
+                        want,
+                        &mut read,
+                    );
+                    copied = if ok != 0 { want } else { read }.min(COPY_BYTES);
+                }
+            }
+        }
+        // `_resume` drops here and calls `ResumeThread(thread)`.
+    }
+
+    if !got_ctx || ctx.0.Rip == 0 {
+        return false;
+    }
+
+    // Target thread is running again; zero head/tail slack and unwind safely
+    // over our private stack copy.
+    scratch.buf[..HEAD_SLACK].fill(0);
+    scratch.buf[HEAD_SLACK + copied..].fill(0);
+    unwind_copy(ctx.0, &scratch.buf, HEAD_SLACK, copied, &mut scratch.frames);
+    !scratch.frames.is_empty()
+}
+
+/// Unwinds up to [`MAX_FRAMES`] addresses from `context` using a private copy
+/// of the stack (`buf[head..head + len]` holds the bytes copied from
+/// `context.Rsp`, surrounded by zeroed head/tail slack).
+fn unwind_copy(
+    context: CONTEXT,
+    buf: &[u8],
+    head: usize,
+    len: usize,
+    frames: &mut Vec<usize>,
+) {
+    let mut aligned = AlignedContext(context);
+    let ctx = &mut aligned.0;
+    if ctx.Rip == 0 {
+        return;
+    }
+    frames.push(ctx.Rip as usize);
+    if len < 8 {
+        return;
+    }
+
+    let real_lo = ctx.Rsp as usize;
+    let real_hi = real_lo.saturating_add(len);
+    let buf_lo = buf.as_ptr() as usize + head;
+    let buf_hi = buf_lo + len;
+    let moved = |x: u64| -> u64 {
+        let addr = x as usize;
+        if addr >= real_lo && addr < real_hi {
+            (addr - real_lo + buf_lo) as u64
+        } else {
+            x
+        }
+    };
+    let move_nonvolatile = |c: &mut CONTEXT| {
+        for r in [
+            &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14,
+            &mut c.R15,
+        ] {
+            *r = moved(*r);
+        }
+    };
+    ctx.Rsp = buf_lo as u64;
+    move_nonvolatile(ctx);
+
+    while frames.len() < MAX_FRAMES {
+        let old_rsp = ctx.Rsp as usize;
+        let old_rip = ctx.Rip;
+        if old_rsp < buf_lo || old_rsp + 8 > buf_hi {
+            break;
+        }
+        let mut image = 0u64;
+        // SAFETY: reads PE32+ `.pdata` tables for `ctx.Rip` (target thread is
+        // already resumed).
+        let entry = unsafe { RtlLookupFunctionEntry(ctx.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // Leaf function or detour stub without unwind info: pop return
+            // address from our private stack copy.
+            // SAFETY: `old_rsp..old_rsp + 8` lies within `buf[head..head + len]`.
+            ctx.Rip = unsafe { (old_rsp as *const u64).read_unaligned() };
+            ctx.Rsp = (old_rsp + 8) as u64;
+        } else {
+            // Validate frame register + frame offset stay inside our copied
+            // slice before invoking `RtlVirtualUnwind`. Chase PE32+ indirect
+            // (`RUNTIME_FUNCTION_INDIRECT`, bit 0 set) entries if present.
+            // SAFETY: `entry` is a valid `IMAGE_RUNTIME_FUNCTION_ENTRY` inside
+            // loaded image `image`.
+            let (frame_reg, frame_off) = unsafe {
+                let mut cur = entry;
+                let mut rva = (*cur).Anonymous.UnwindInfoAddress;
+                for _ in 0..4 {
+                    if rva & 1 == 0 {
+                        break;
+                    }
+                    cur = ((image as usize) + (rva & !1) as usize) as *mut _;
+                    rva = (*cur).Anonymous.UnwindInfoAddress;
+                }
+                if rva & 1 != 0 {
+                    break;
+                }
+                let info = (image as usize) + rva as usize;
+                let byte3 = (info as *const u8).add(3).read();
+                (byte3 & 0x0f, ((byte3 >> 4) as usize) * 16)
+            };
+            if frame_reg != 0 {
+                let reg = match frame_reg {
+                    1 => &mut ctx.Rcx,
+                    2 => &mut ctx.Rdx,
+                    3 => &mut ctx.Rbx,
+                    5 => &mut ctx.Rbp,
+                    6 => &mut ctx.Rsi,
+                    7 => &mut ctx.Rdi,
+                    8 => &mut ctx.R8,
+                    9 => &mut ctx.R9,
+                    10 => &mut ctx.R10,
+                    11 => &mut ctx.R11,
+                    12 => &mut ctx.R12,
+                    13 => &mut ctx.R13,
+                    14 => &mut ctx.R14,
+                    15 => &mut ctx.R15,
+                    _ => break,
+                };
+                *reg = moved(*reg);
+                let at = *reg as usize;
+                if at < buf_lo.saturating_add(frame_off) || at >= buf_hi {
+                    break;
+                }
+            }
+            let (mut data, mut frame) = (null_mut(), 0u64);
+            // SAFETY: `entry` belongs to `image`; `ctx` is 16-byte aligned and
+            // its stack/frame pointers point into our private copy flanked by
+            // zeroed head/tail slack.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    ctx.Rip,
+                    entry,
+                    ctx,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                );
+            }
+            move_nonvolatile(ctx);
+        }
+        if ctx.Rip == 0 {
+            break;
+        }
+        let new_rsp = ctx.Rsp as usize;
+        if new_rsp < old_rsp || (new_rsp == old_rsp && ctx.Rip == old_rip) {
+            break;
+        }
+        frames.push(ctx.Rip as usize);
+    }
+}
+
+/// Owned Windows thread handle closed on drop or replacement.
+struct ThreadHandle {
+    tid: u32,
+    handle: HANDLE,
+}
+
+impl ThreadHandle {
+    fn empty() -> Self {
+        Self {
+            tid: 0,
+            handle: null_mut(),
+        }
+    }
+
+    fn get_or_open(&mut self, tid: u32) -> Option<HANDLE> {
+        if tid == 0 {
+            return None;
+        }
+        if self.tid == tid && !self.handle.is_null() {
+            return Some(self.handle);
+        }
+        self.close();
+        // SAFETY: opens a thread of our own process for sampling.
+        let h = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        if h.is_null() {
+            return None;
+        }
+        self.tid = tid;
+        self.handle = h;
+        Some(h)
+    }
+
+    fn close(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: we opened `self.handle` via `OpenThread`.
+            unsafe { CloseHandle(self.handle) };
+            self.handle = null_mut();
+            self.tid = 0;
+        }
+    }
+}
+
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn watcher_loop() {
+    // SAFETY: plain OS query.
+    let my_tid = unsafe { GetCurrentThreadId() };
+    let mut scratch = SampleScratch::new();
+    let mut target = ThreadHandle::empty();
+    let mut budget = GapBudget::default();
+    let mut resolved = Vec::with_capacity(MAX_FRAMES);
+
+    loop {
+        let tid = SUBMIT_TID.load(Ordering::Relaxed);
+        let seq = SUBMIT_SEQ.load(Ordering::Relaxed);
+        let last_ns = LAST_SUBMIT_NS.load(Ordering::Relaxed);
+        if tid == 0 || tid == my_tid || last_ns == 0 {
+            std::thread::sleep(WATCH_POLL);
+            continue;
+        }
+        let gap_ns = now_ns().saturating_sub(last_ns);
+        let Some(first_in_gap) = budget.should_sample(seq, gap_ns) else {
+            std::thread::sleep(WATCH_POLL);
+            continue;
+        };
+        let Some(handle) = target.get_or_open(tid) else {
+            std::thread::sleep(WATCH_POLL);
+            continue;
+        };
+        if sample_thread_into(handle, &mut scratch) {
+            resolved.clear();
+            for &pc in &scratch.frames {
+                resolved.push(resolve_address(pc));
+            }
+            let gap_ms = gap_ns / 1_000_000;
+            // Lock acquired strictly after `ResumeThread`.
+            let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_or_insert_with(WindowStats::default)
+                .record_sample(first_in_gap, gap_ms, &resolved);
+        }
+        std::thread::sleep(SAMPLE_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn loc(kind: ModuleKind, module: &str, offset: usize) -> FrameLoc {
+        FrameLoc {
+            kind,
+            module: module.to_owned(),
+            offset,
+        }
+    }
+
+    #[test]
+    fn classify_module_separates_title_ntdll_driver_ours_and_other() {
+        let own = 0x7ff7_0000_0000usize;
+        assert_eq!(
+            classify_module(0x1_4000_0000, "larp-image-a1b2c3d4e5f60708.dll", own),
+            ModuleKind::Title
+        );
+        assert_eq!(
+            classify_module(0x7ff8_1000_0000, "NTDLL.DLL", own),
+            ModuleKind::Ntdll
+        );
+        assert_eq!(
+            classify_module(0x7ff8_2000_0000, "nvwgf2umx.dll", own),
+            ModuleKind::Driver
+        );
+        assert_eq!(
+            classify_module(0x7ff8_3000_0000, "amdxc64.dll", own),
+            ModuleKind::Driver
+        );
+        assert_eq!(
+            classify_module(0x7ff8_4000_0000, "D3D12Core.dll", own),
+            ModuleKind::Driver
+        );
+        assert_eq!(
+            classify_module(own, "some_test_runner.exe", own),
+            ModuleKind::Ours
+        );
+        assert_eq!(
+            classify_module(0x7ff8_5000_0000, "larp.exe", own),
+            ModuleKind::Ours
+        );
+        assert_eq!(
+            classify_module(0x7ff8_6000_0000, "KERNELBASE.dll", own),
+            ModuleKind::Other
+        );
+    }
+
+    #[test]
+    fn grouping_and_report_format_order_places_and_show_title_rvas_and_buckets() {
+        let mut stats = WindowStats::default();
+        let ntdll_wait = loc(ModuleKind::Ntdll, "ntdll.dll", 0x9f234);
+        let kernel_sleep = loc(ModuleKind::Other, "KERNELBASE.dll", 0x31a20);
+        let title_waiter = loc(ModuleKind::Title, "", 0x2a4180);
+        let title_outer = loc(ModuleKind::Title, "", 0x2a3d10);
+        let title_busy = loc(ModuleKind::Title, "", 0x110040);
+        let driver_fn = loc(ModuleKind::Driver, "nvwgf2umx.dll", 0x18c40);
+        let ours_fn = loc(ModuleKind::Ours, "larp.exe", 0x41200);
+
+        // Gap 1: 3 samples in ntdll called from title +0x2a4180 <- +0x2a3d10.
+        for i in 0..3 {
+            stats.record_sample(
+                i == 0,
+                140 + i * 10,
+                &[
+                    ntdll_wait.clone(),
+                    kernel_sleep.clone(),
+                    title_waiter.clone(),
+                    title_outer.clone(),
+                ],
+            );
+        }
+        // Gap 2: 2 samples directly in title, 1 in driver, 1 in ours.
+        stats.record_sample(true, 220, &[title_busy.clone()]);
+        stats.record_sample(false, 228, &[title_busy.clone()]);
+        stats.record_sample(false, 236, &[driver_fn.clone(), title_outer.clone()]);
+        stats.record_sample(false, 244, &[ours_fn.clone()]);
+
+        let line = format_report(120.0, &stats).expect("non-empty report");
+        assert!(line.contains("over 120 frames: 2 gaps, 7 samples, longest gap 244 ms"));
+        assert!(line.contains("RIP buckets: title 2, ntdll 3, driver 1, ours 1, other 0"));
+        assert!(line.contains(
+            "top RIPs: ntdll.dll+0x9f234 (3), +0x110040 en la imagen del título (2), larp.exe+0x41200 (1), nvwgf2umx.dll+0x18c40 (1)"
+        ));
+        assert!(line.contains(
+            "callers from non-title RIPs: +0x2a4180 en la imagen del título <- +0x2a3d10 (3), +0x2a3d10 en la imagen del título (1)"
+        ));
+    }
+
+    #[test]
+    fn empty_window_emits_nothing() {
+        assert!(format_report(60.0, &WindowStats::default()).is_none());
+    }
+
+    #[test]
+    fn gap_budget_enforces_100ms_threshold_50_sample_cap_and_resets_on_new_submit() {
+        let mut b = GapBudget::default();
+        assert_eq!(b.should_sample(1, 99_999_999), None);
+        assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS), Some(true));
+        for _ in 1..MAX_SAMPLES_PER_GAP {
+            assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS + 10_000_000), Some(false));
+        }
+        // Cap reached for sequence 1.
+        assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS + 500_000_000), None);
+        // New submission resets the budget.
+        assert_eq!(b.should_sample(2, 10_000_000), None);
+        assert_eq!(b.should_sample(2, GAP_THRESHOLD_NS), Some(true));
+    }
+
+    #[test]
+    fn inactive_without_card_times_touches_nothing() {
+        if crate::cardzones::times() {
+            return;
+        }
+        let seq_before = SUBMIT_SEQ.load(Ordering::Relaxed);
+        let guard = on_execute(true);
+        assert!(!guard.0);
+        drop(guard);
+        assert_eq!(SUBMIT_SEQ.load(Ordering::Relaxed), seq_before);
+        report(60.0);
+    }
+
+    #[inline(never)]
+    fn sleeping_probe_target(ready: &AtomicBool, stop: &AtomicBool) {
+        ready.store(true, Ordering::Release);
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Prevent tail-call optimization so `sleeping_probe_target` stays on
+        // the call stack while sleeping.
+        std::hint::black_box(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn suspends_and_samples_a_sleeping_thread_back_to_known_function() {
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_tid = std::sync::Arc::new(AtomicU32::new(0));
+
+        let r2 = ready.clone();
+        let s2 = stop.clone();
+        let t2 = worker_tid.clone();
+        let handle = std::thread::spawn(move || {
+            // SAFETY: plain OS query.
+            let tid = unsafe { GetCurrentThreadId() };
+            t2.store(tid, Ordering::Release);
+            sleeping_probe_target(&r2, &s2);
+        });
+
+        while !ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Give the worker a moment to enter `Sleep`.
+        std::thread::sleep(Duration::from_millis(15));
+
+        let tid = worker_tid.load(Ordering::Acquire);
+        assert_ne!(tid, 0);
+
+        let mut th = ThreadHandle::empty();
+        let os_handle = th.get_or_open(tid).expect("OpenThread on test worker");
+        let mut scratch = SampleScratch::new();
+
+        let target_start = sleeping_probe_target as *const () as usize;
+        let mut saw_known_caller = false;
+        let mut saw_sleep_rip = false;
+
+        for _ in 0..10 {
+            if sample_thread_into(os_handle, &mut scratch) {
+                let locs: Vec<FrameLoc> = scratch.frames.iter().map(|&pc| resolve_address(pc)).collect();
+                if matches!(locs[0].kind, ModuleKind::Ntdll | ModuleKind::Other) {
+                    saw_sleep_rip = true;
+                }
+                if scratch
+                    .frames
+                    .iter()
+                    .any(|&pc| pc >= target_start && pc < target_start + 0x400)
+                {
+                    saw_known_caller = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.store(true, Ordering::Release);
+        handle.join().expect("worker joined cleanly after resume");
+
+        assert!(
+            saw_known_caller,
+            "expected unwound stack to include sleeping_probe_target ({target_start:#x}), got {:?}",
+            scratch
+                .frames
+                .iter()
+                .map(|&pc| format!("{pc:#x} ({})", resolve_address(pc).format_place()))
+                .collect::<Vec<_>>()
+        );
+        assert!(saw_sleep_rip, "expected leaf RIP inside ntdll/kernel sleep");
+    }
+}
