@@ -1102,19 +1102,6 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
-/// Installs the asymmetric hysteresis patches in the title's stream-fit
-/// adjusters (owners and category 1, `larp_game::margin`), wired to the live
-/// atomic margins written by `larp_gpu::pager`. Call before the title runs.
-pub fn fit_margin(blake3_hex: &str, base: usize) {
-    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fit_margin.as_ref()) else {
-        return;
-    };
-    let state_ptr = (larp_hle::pager::margin_state() as *const larp_hle::pager::MarginState) as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
-    // no title thread is running yet, and `margin_state()` is `'static`.
-    let _ = unsafe { larp_game::margin::install(base, spec, state_ptr) };
-}
-
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
