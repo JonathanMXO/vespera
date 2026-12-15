@@ -385,9 +385,13 @@ mod gpu {
                 if let Some(made) = &device
                     && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                     && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                 {
-                    return Err("the default device is the software adapter".to_owned());
+                    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..end]);
+                    eprintln!("hardware adapter: {name} (vendor={:#06x})", desc.VendorId);
+                    if desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
                 }
             }
             let device = device.ok_or("no device")?;
@@ -1784,6 +1788,7 @@ mod gpu {
         let make = |use_quad_op: bool| -> HostShader {
             let mut s = Shader::new(false);
             s.threads = Some([4, 1, 1]);
+            s.user_data = 1;
             s.flags |= flags::WAVE_OPS;
             let b = s.entry;
             let i32t = s.t.i32;
@@ -1922,6 +1927,7 @@ mod gpu {
         let make = |vectorized: bool, reps: u32| -> HostShader {
             let mut s = Shader::new(false);
             s.threads = Some([64, 1, 1]);
+            s.user_data = 1;
             let b = s.entry;
             let i32t = s.t.i32;
             let (k0, k4) = (s.m.i32(0), s.m.i32(4));
@@ -2032,6 +2038,7 @@ mod gpu {
         let make = |w: u32| -> HostShader {
             let mut s = Shader::new(false);
             s.threads = Some([64, 1, 1]);
+            s.user_data = 2;
             let b = s.entry;
             let i32t = s.t.i32;
             let (k0, k4) = (s.m.i32(0), s.m.i32(4));
