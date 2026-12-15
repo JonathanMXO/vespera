@@ -1223,9 +1223,10 @@ pub(super) fn branches_around_of(
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
-/// What [`Lower::half_sum`] says where not every lane of the wave runs the sum: on a host of
-/// 64-lane waves `super::half_sums_on_wide_host` tries the exact forms that make it every lane's.
-pub(super) const HALF_SUM_WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
+/// What [`Lower::half_sum`] says where not every lane of the wave runs the sum on two
+/// host waves of 32 lanes (which must exchange across the halves; a 64-lane host lowers
+/// partial-wave 16-bit sums directly via `waveActiveBallot`).
+const HALF_SUM_WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
 
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
@@ -4059,9 +4060,14 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    ///
+    /// On a host wave of 64 lanes where not every lane runs (adapted from `larpcity/larp`
+    /// PR #5857 and #5459, and `vodka` 0.7.3 `lower.rs:4700-4792`), inactive lanes count as
+    /// +0 as on the console: a partner's partial sum is read from the first active lane of
+    /// the partner's `2^step` run via `waveActiveBallot` + `unaryBits.i32` (`firstbitlow`),
+    /// or +0 if none is active. Two host waves of 32 can only exchange where every lane runs:
+    /// refused elsewhere, in a thread group that does not fill its waves, and for each
+    /// half-wave on its own (half a sum is no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
@@ -4081,36 +4087,73 @@ impl<'a> Lower<'a> {
         } else {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
-        if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+        if !every && halves {
+            need(self.cur_ir);
             return Err(HALF_SUM_WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        if every {
+            let mut sum = x;
+            for step in 0..if halves { 5 } else { 6 } {
+                let bit = self.s.m.i32(1 << step);
+                let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+                let theirs = self.read_lane(sum, partner);
+                sum = self.add_halves(sum, theirs);
+            }
+            let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
+            let first = self.read_lane(x, zero);
+            let first = self.s.m.bin(c, Bin::And, first, high);
+            let sum = self.s.m.bin(c, Bin::And, sum, low);
+            let mine = self.s.m.bin(c, Bin::Or, first, sum);
+            if !halves {
+                return Ok(mine);
+            }
+            let (lo, hi) = self.exchange_halves(c, mine);
+            let c = self.cur;
+            let total = self.add_halves(lo, hi);
+            let total = self.s.m.bin(c, Bin::And, total, low);
+            let first = self.s.m.bin(c, Bin::And, lo, high);
+            return Ok(self.s.m.bin(c, Bin::Or, first, total));
+        }
+        // Partial-wave 64-lane host (`!every && !halves`): active lane mask from waveActiveBallot.
+        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
+        self.s.flags |= flags::WAVE_OPS;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo_mask, hi_mask) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        // `v` of the first active lane in the `n` (power-of-two) lanes from `base`, or +0 if none.
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, lo_mask, hi_mask);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth = l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // No active lane in the run: read this lane (active); select discards the read.
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
         let mut sum = x;
-        for step in 0..if halves { 5 } else { 6 } {
+        for step in 0..6 {
             let bit = self.s.m.i32(1 << step);
             let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let theirs = self.read_lane(sum, partner);
+            let run = self.s.m.i32(!((1 << step) - 1));
+            let partner = self.s.m.bin(c, Bin::And, partner, run);
+            let theirs = first_of(self, sum, partner, 1 << step);
             sum = self.add_halves(sum, theirs);
         }
-        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
-        let first = self.read_lane(x, zero);
+        let first = first_of(self, x, zero, 1);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
-        let mine = self.s.m.bin(c, Bin::Or, first, sum);
-        if !halves {
-            return Ok(mine);
-        }
-        let (lo, hi) = self.exchange_halves(c, mine);
-        let c = self.cur;
-        let total = self.add_halves(lo, hi);
-        let total = self.s.m.bin(c, Bin::And, total, low);
-        let first = self.s.m.bin(c, Bin::And, lo, high);
-        Ok(self.s.m.bin(c, Bin::Or, first, total))
+        Ok(self.s.m.bin(c, Bin::Or, first, sum))
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -16117,7 +16160,7 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(super) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -16364,7 +16407,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(crate) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
