@@ -13482,6 +13482,7 @@ impl HostList {
             &host.device,
             crate::heaps::Kind::Card,
             Pool::Bind,
+            crate::heaps::Use::IndirectArgs,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -14584,6 +14585,7 @@ impl Host {
             &self.device,
             crate::heaps::Kind::ReadBack,
             pool,
+            crate::heaps::Use::ReadBack,
             size,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_FLAG_NONE,
@@ -14646,6 +14648,7 @@ impl Host {
             &self.device,
             crate::heaps::Kind::Upload,
             pool,
+            crate::heaps::Use::Upload,
             size,
             D3D12_RESOURCE_STATE_GENERIC_READ,
             D3D12_RESOURCE_FLAG_NONE,
@@ -16810,11 +16813,12 @@ impl Host {
     /// reads: a piece of a heap of ours (`crate::heaps`), not zeroed; a
     /// committed one where none can be placed.
     #[track_caller]
-    pub(crate) fn shared_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn shared_scratch(&self, pool: Pool, use_kind: crate::heaps::Use, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
             crate::heaps::Kind::Shared,
             pool,
+            use_kind,
             size,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,

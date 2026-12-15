@@ -103,6 +103,14 @@ impl Class {
         }
     }
 
+    fn heap_use(self) -> crate::heaps::Use {
+        match self {
+            Class::Positions => crate::heaps::Use::TilesPositions,
+            Class::Structures => crate::heaps::Use::TilesStructures,
+            Class::Geometry => crate::heaps::Use::TilesGeometry,
+        }
+    }
+
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
     /// the pieces' buffers), the second.
@@ -362,7 +370,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.class.heap_use(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

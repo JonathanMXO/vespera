@@ -510,4 +510,5 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    crate::heaps::log_heaps(crate::cardzones::times());
 }

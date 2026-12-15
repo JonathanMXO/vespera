@@ -165,21 +165,144 @@ impl Kind {
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+/// What a placed-buffer or tile piece is used for (stored as a `u8` with the
+/// piece; zero cost on the draw path).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Use {
+    Upload = 0,
+    ReadBack = 1,
+    RtStructure = 2,
+    RtScratch = 3,
+    RtCompactedSizes = 4,
+    RtInstances = 5,
+    RtDecodedInputs = 6,
+    IndirectArgs = 7,
+    TilesGeometry = 8,
+    TilesPositions = 9,
+    TilesStructures = 10,
+}
+
+const USES: usize = 11;
+
+impl Use {
+    const fn name(self) -> &'static str {
+        match self {
+            Use::Upload => "upload",
+            Use::ReadBack => "readback",
+            Use::RtStructure => "rt_structure",
+            Use::RtScratch => "rt_scratch",
+            Use::RtCompactedSizes => "rt_compacted_sizes",
+            Use::RtInstances => "rt_instances",
+            Use::RtDecodedInputs => "rt_decoded_inputs",
+            Use::IndirectArgs => "indirect_args",
+            Use::TilesGeometry => "tiles_geometry",
+            Use::TilesPositions => "tiles_positions",
+            Use::TilesStructures => "tiles_structures",
+        }
+    }
+
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Use::Upload),
+            1 => Some(Use::ReadBack),
+            2 => Some(Use::RtStructure),
+            3 => Some(Use::RtScratch),
+            4 => Some(Use::RtCompactedSizes),
+            5 => Some(Use::RtInstances),
+            6 => Some(Use::RtDecodedInputs),
+            7 => Some(Use::IndirectArgs),
+            8 => Some(Use::TilesGeometry),
+            9 => Some(Use::TilesPositions),
+            10 => Some(Use::TilesStructures),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LivePiece {
+    len: u64,
+    use_kind: u8,
+    frame: u64,
+    taken_at: std::time::Instant,
+}
+
+struct HeapState {
     /// Its bytes ([`heap_size`]).
     size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Taken pieces: offset to use, frame and timestamp (touched only on
+    /// `take` and `put_back`, never on the draw path).
+    live: BTreeMap<u64, LivePiece>,
     /// Since when it is empty, kept as its kind's spare.
     empty_since: Option<std::time::Instant>,
 }
 
-impl Heap {
+impl HeapState {
+    fn new_with_first(size: u64, len: u64, use_kind: Use, frame: u64, now: std::time::Instant) -> Self {
+        let mut free = BTreeMap::new();
+        if size > len {
+            free.insert(len, size - len);
+        }
+        let mut live = BTreeMap::new();
+        live.insert(0, LivePiece { len, use_kind: use_kind as u8, frame, taken_at: now });
+        Self { size, free, free_bytes: size - len, live, empty_since: None }
+    }
+
+    fn take_at(&mut self, at: u64, hole_len: u64, len: u64, use_kind: Use, frame: u64, now: std::time::Instant) {
+        self.free.remove(&at);
+        if hole_len > len {
+            self.free.insert(at + len, hole_len - len);
+        }
+        self.free_bytes -= len;
+        self.live.insert(at, LivePiece { len, use_kind: use_kind as u8, frame, taken_at: now });
+        self.empty_since = None;
+    }
+
+    fn put_back(&mut self, mut at: u64, mut len: u64) -> Option<LivePiece> {
+        let removed = self.live.remove(&at);
+        self.free_bytes += len;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(&n) = self.free.get(&(at + len)) {
+            self.free.remove(&(at + len));
+            len += n;
+        }
+        self.free.insert(at, len);
+        removed
+    }
+
     fn empty(&self) -> bool {
         self.free_bytes == self.size
+    }
+
+    fn used_bytes(&self) -> u64 {
+        self.size - self.free_bytes
+    }
+
+    /// True when non-empty and at most 25 % occupied (`used * 4 <= size`).
+    fn low_occupancy(&self) -> bool {
+        !self.empty() && self.used_bytes().saturating_mul(4) <= self.size
+    }
+}
+
+struct Heap {
+    heap: ID3D12Heap,
+    state: HeapState,
+}
+
+impl Heap {
+    fn empty(&self) -> bool {
+        self.state.empty()
     }
 }
 
@@ -209,6 +332,17 @@ fn slot(kind: Kind, tiles: bool) -> usize {
 /// Whether the pool `slot` is of the card's memory.
 fn of_card(slot: usize) -> bool {
     slot == Kind::Card as usize || slot == CARD_TILES
+}
+
+fn slot_name(slot: usize) -> &'static str {
+    match slot {
+        0 => "card",
+        1 => "upload",
+        2 => "readback",
+        3 => "shared",
+        CARD_TILES => "card_tiles",
+        _ => "other",
+    }
 }
 
 static POOLS: Mutex<[Pool; SLOTS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; SLOTS]);
@@ -271,25 +405,21 @@ fn buffer_packing_preserves_a_wide_run_and_ignores_fragmented_totals() {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64, use_kind: Use, frame: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let now = std::time::Instant::now();
     {
         let mut pools = pools();
         let pool = &mut pools[slot];
         let pack = slot == Kind::Card as usize
-            && pool.heaps.iter().flatten().next().is_some_and(|h| h.size == SMALL_CARD_HEAP);
+            && pool.heaps.iter().flatten().next().is_some_and(|h| h.state.size == SMALL_CARD_HEAP);
         let offers = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             let h = h.as_ref()?;
-            Some((i, h.free_bytes, &h.free))
+            Some((i, h.state.free_bytes, &h.state.free))
         });
         if let Some((i, at, n)) = choose_piece(offers, len, pack)
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            h.empty_since = None;
+            h.state.take_at(at, n, len, use_kind, frame, now);
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -337,11 +467,10 @@ fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if size > len {
-        free.insert(len, size - len);
-    }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
+    let made = Heap {
+        heap: heap.clone(),
+        state: HeapState::new_with_first(size, len, use_kind, frame, std::time::Instant::now()),
+    };
     let mut pools = pools();
     let pool = &mut pools[slot];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -358,38 +487,30 @@ fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
-    put_back(kind, heap, at, len);
+fn give(kind: usize, heap: usize, at: u64, len: u64, use_kind: u8, frame: u64) {
+    put_back(kind, heap, at, len, use_kind, frame);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A piece of the pool `slot` ([`slot`]) free again: joined with the free
 /// pieces beside it. A heap it leaves empty is released unless it is its
 /// pool's spare (module comment, "Heaps go back").
-fn put_back(slot: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(slot: usize, heap: usize, at: u64, len: u64, use_kind: u8, frame: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[slot];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        let removed = h.state.put_back(at, len);
+        debug_assert!(
+            removed.is_none_or(|p| p.use_kind == use_kind && p.frame == frame && p.len == len),
+            "piece metadata mismatch on put_back"
+        );
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
             if let Some(h) = pool.heaps[heap].as_mut().filter(|h| h.empty()) {
-                h.empty_since.get_or_insert_with(std::time::Instant::now);
+                h.state.empty_since.get_or_insert_with(std::time::Instant::now);
             }
             None
         }
@@ -397,7 +518,7 @@ fn put_back(slot: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if of_card(slot) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        crate::hostmem::heap_of_pieces_gone(place, h.state.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -428,7 +549,7 @@ pub(crate) fn trim_card_spare(over: bool) -> bool {
                 let at = pool
                     .heaps
                     .iter()
-                    .position(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(h.empty_since, over, now)));
+                    .position(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(h.state.empty_since, over, now)));
                 at.and_then(|i| pool.heaps[i].take())
             })
             .collect()
@@ -436,7 +557,7 @@ pub(crate) fn trim_card_spare(over: bool) -> bool {
     // Dropped outside the lock: the host's release of the heaps.
     let went = !released.is_empty();
     for h in released {
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.state.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -448,7 +569,130 @@ pub(crate) fn trim_card_spare(over: bool) -> bool {
 pub(crate) fn card_heaps() -> [u64; 3] {
     let pools = pools();
     let heaps = [Kind::Card as usize, CARD_TILES].into_iter().flat_map(|slot| pools[slot].heaps.iter().flatten());
-    heaps.fold([0, 0, 0], |[n, empty, free], h| [n + 1, empty + u64::from(h.empty()), free + h.free_bytes])
+    heaps.fold([0, 0, 0], |[n, empty, free], h| [n + 1, empty + u64::from(h.empty()), free + h.state.free_bytes])
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsePin {
+    bytes: u64,
+    pieces: usize,
+    oldest_at: Option<std::time::Instant>,
+    oldest_frame: u64,
+}
+
+struct PoolSummary {
+    name: &'static str,
+    is_card: bool,
+    heaps: usize,
+    empty: usize,
+    free_bytes: u64,
+}
+
+struct HeapReport {
+    pools: Vec<PoolSummary>,
+    low_card_heaps: usize,
+    low_card_free_bytes: u64,
+    pinned: [UsePin; USES],
+}
+
+fn summarize_pools<'a>(iter: impl IntoIterator<Item = (&'static str, bool, Vec<&'a HeapState>)>) -> HeapReport {
+    let mut pools = Vec::new();
+    let mut low_card_heaps = 0usize;
+    let mut low_card_free_bytes = 0u64;
+    let mut pinned = [UsePin::default(); USES];
+    for (name, is_card, heaps) in iter {
+        let mut count = 0usize;
+        let mut empty = 0usize;
+        let mut free_bytes = 0u64;
+        for h in heaps {
+            count += 1;
+            if h.empty() {
+                empty += 1;
+            }
+            free_bytes += h.free_bytes;
+            if is_card && h.low_occupancy() {
+                low_card_heaps += 1;
+                low_card_free_bytes += h.free_bytes;
+                for piece in h.live.values() {
+                    if let Some(u) = Use::from_u8(piece.use_kind) {
+                        let slot = &mut pinned[u as usize];
+                        slot.bytes += piece.len;
+                        slot.pieces += 1;
+                        if slot.oldest_at.is_none_or(|t| piece.taken_at < t) {
+                            slot.oldest_at = Some(piece.taken_at);
+                            slot.oldest_frame = piece.frame;
+                        }
+                    }
+                }
+            }
+        }
+        pools.push(PoolSummary { name, is_card, heaps: count, empty, free_bytes });
+    }
+    HeapReport { pools, low_card_heaps, low_card_free_bytes, pinned }
+}
+
+fn format_report(report: &HeapReport, now: std::time::Instant) -> String {
+    let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let pool_list: Vec<String> = report
+        .pools
+        .iter()
+        .filter(|p| p.is_card || p.heaps > 0)
+        .map(|p| format!("{}={} ({} empty, {:.1} MB free)", p.name, p.heaps, p.empty, mb(p.free_bytes)))
+        .collect();
+    let mut pins: Vec<(Use, UsePin)> = report
+        .pinned
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (p.pieces > 0).then(|| (Use::from_u8(i as u8).unwrap(), p)))
+        .collect();
+    pins.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| b.1.pieces.cmp(&a.1.pieces)));
+    let pin_str = if pins.is_empty() {
+        "none".to_owned()
+    } else {
+        pins.into_iter()
+            .map(|(u, p)| {
+                let age = p.oldest_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+                format!("{} {:.2} MB ({} pcs, oldest {:.1}s f{})", u.name(), mb(p.bytes), p.pieces, age, p.oldest_frame)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "placed buffer heaps: {}; card heaps <=25% used: {} ({:.1} MB free); pinned by: {}",
+        pool_list.join(", "),
+        report.low_card_heaps,
+        mb(report.low_card_free_bytes),
+        pin_str
+    )
+}
+
+/// Formats the per-pool and low-occupancy card-heap pinning line when
+/// `card_times` (`LARP_CARD_TIMES`) is active; returns `None` without locking
+/// `POOLS` when disabled.
+fn format_if_enabled(card_times: bool) -> Option<String> {
+    if !card_times {
+        return None;
+    }
+    let report = {
+        let pools = pools();
+        let rows: Vec<_> = (0..SLOTS)
+            .map(|s| {
+                let hs: Vec<&HeapState> = pools[s].heaps.iter().flatten().map(|h| &h.state).collect();
+                (slot_name(s), of_card(s), hs)
+            })
+            .collect();
+        summarize_pools(rows)
+    };
+    Some(format_report(&report, std::time::Instant::now()))
+}
+
+/// Logs one summary line per `hostmem` window when `LARP_CARD_TIMES` is active:
+/// heap counts and free MB per pool, plus the uses pinning card heaps at <=25 %
+/// occupancy (MB, piece count and age of the oldest piece in seconds).
+pub(crate) fn log_heaps(card_times: bool) {
+    if let Some(line) = format_if_enabled(card_times) {
+        tracing::info!("{line}");
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -461,6 +705,8 @@ struct Piece {
     refs: AtomicU32,
     pool: crate::hostmem::Pool,
     kind: Kind,
+    use_kind: u8,
+    frame: u64,
     heap: usize,
     at: u64,
     len: u64,
@@ -507,7 +753,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind as usize, piece.heap, piece.at, piece.len, piece.use_kind, piece.frame);
         }
         left
     }
@@ -522,6 +768,7 @@ pub(crate) fn buffer(
     device: &ID3D12Device,
     kind: Kind,
     pool: crate::hostmem::Pool,
+    use_kind: Use,
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
@@ -530,7 +777,8 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, kind as usize, len)?;
+    let frame = crate::frame::current();
+    let (heap, number, at) = take(device, kind, kind as usize, len, use_kind, frame)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -546,7 +794,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind as usize, number, at, len, use_kind as u8, frame);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -563,6 +811,8 @@ pub(crate) fn buffer(
         refs: AtomicU32::new(1),
         pool,
         kind,
+        use_kind: use_kind as u8,
+        frame,
         heap: number,
         at,
         len,
@@ -599,6 +849,8 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    use_kind: u8,
+    frame: u64,
     /// Its pool ([`slot`]).
     slot: usize,
     pool: crate::hostmem::Pool,
@@ -624,21 +876,28 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.slot, self.number, self.at, self.len);
+        put_back(self.slot, self.number, self.at, self.len, self.use_kind, self.frame);
     }
 }
 
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
-pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+pub(crate) fn tiles(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    use_kind: Use,
+    len: u64,
+) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
     let slot = slot(kind, true);
-    let (heap, number, at) = take(device, kind, slot, len)?;
+    let frame = crate::frame::current();
+    let (heap, number, at) = take(device, kind, slot, len, use_kind, frame)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, slot, pool })
+    Some(Tiles { heap, number, at, len, kind, use_kind: use_kind as u8, frame, slot, pool })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -703,5 +962,82 @@ mod tests {
         assert!(spare_goes_back(Some(t0), true, after(SPARE_IDLE)));
         // A heap with a piece taken is not empty: never.
         assert!(!spare_goes_back(None, true, after(Duration::from_secs(600))));
+    }
+
+    #[test]
+    fn use_and_age_survive_take_and_put_back() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(12);
+        let t2 = t0 + Duration::from_secs(30);
+        let mut h = super::HeapState::new_with_first(32 * MIB, 4 * MIB, super::Use::RtStructure, 100, t0);
+        h.take_at(4 * MIB, 28 * MIB, 8 * MIB, super::Use::RtScratch, 150, t1);
+        h.take_at(12 * MIB, 20 * MIB, 64 << 10, super::Use::IndirectArgs, 200, t2);
+        assert_eq!(h.live.len(), 3);
+        assert!(!h.low_occupancy()); // 12.06 MiB / 32 MiB = 37.7 %
+
+        // Releasing the transient 8 MiB scratch keeps the older pieces and their metadata intact.
+        let removed = h.put_back(4 * MIB, 8 * MIB).expect("scratch piece was live");
+        assert_eq!((removed.use_kind, removed.frame, removed.taken_at), (super::Use::RtScratch as u8, 150, t1));
+        assert_eq!(h.live.len(), 2);
+        assert!(h.low_occupancy()); // 4.06 MiB / 32 MiB <= 25 %
+        let rt = h.live.get(&0).expect("rt_structure survives");
+        assert_eq!((rt.use_kind, rt.frame, rt.taken_at), (super::Use::RtStructure as u8, 100, t0));
+        let ind = h.live.get(&(12 * MIB)).expect("indirect_args survives");
+        assert_eq!((ind.use_kind, ind.frame, ind.taken_at), (super::Use::IndirectArgs as u8, 200, t2));
+
+        // Returning the remaining pieces empties the heap and coalesces the whole 32 MiB hole.
+        assert!(h.put_back(0, 4 * MIB).is_some());
+        assert!(h.put_back(12 * MIB, 64 << 10).is_some());
+        assert!(h.empty());
+        assert!(h.live.is_empty());
+        assert_eq!(h.free.get(&0), Some(&(32 * MIB)));
+    }
+
+    #[test]
+    fn heap_report_groups_low_occupancy_card_heaps_and_skips_full_empty_and_pc() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(100);
+
+        // Card heap #0 (low occupancy: 5 MiB / 32 MiB = 15.6%): 4 MiB RtStructure (age 100s) + 1 MiB IndirectArgs (age 40s).
+        let mut c0 = super::HeapState::new_with_first(32 * MIB, 4 * MIB, super::Use::RtStructure, 10, t0);
+        c0.take_at(4 * MIB, 28 * MIB, 1 * MIB, super::Use::IndirectArgs, 50, t0 + Duration::from_secs(60));
+        // Card heap #1 (high occupancy: 16 MiB / 32 MiB = 50%): must NOT appear in low-occupancy pins.
+        let c1 = super::HeapState::new_with_first(32 * MIB, 16 * MIB, super::Use::RtScratch, 90, t0 + Duration::from_secs(95));
+        // Card heap #2 (empty spare): must NOT appear in low-occupancy pins, counts as 1 empty.
+        let mut c2 = super::HeapState::new_with_first(32 * MIB, 1 * MIB, super::Use::RtScratch, 90, t0);
+        c2.put_back(0, 1 * MIB);
+
+        // Card tiles heap #0 (low occupancy: 5 MiB / 32 MiB): 4 MiB TilesGeometry (age 20s) + 1 MiB TilesStructures (age 80s).
+        let mut t_heap = super::HeapState::new_with_first(32 * MIB, 4 * MIB, super::Use::TilesGeometry, 80, t0 + Duration::from_secs(80));
+        t_heap.take_at(4 * MIB, 28 * MIB, 1 * MIB, super::Use::TilesStructures, 20, t0 + Duration::from_secs(20));
+
+        // PC upload heap (low occupancy: 2 MiB / 128 MiB): must appear in pool list, NOT in card <=25% pins.
+        let u0 = super::HeapState::new_with_first(128 * MIB, 2 * MIB, super::Use::Upload, 1, t0);
+
+        let report = super::summarize_pools([
+            ("card", true, vec![&c0, &c1, &c2]),
+            ("card_tiles", true, vec![&t_heap]),
+            ("upload", false, vec![&u0]),
+        ]);
+        assert_eq!(report.low_card_heaps, 2);
+        assert_eq!(report.low_card_free_bytes, (27 + 27) * MIB);
+        let line = super::format_report(&report, now);
+        assert!(line.contains("card=3 (1 empty, 75.0 MB free)"), "got: {line}");
+        assert!(line.contains("card_tiles=1 (0 empty, 27.0 MB free)"), "got: {line}");
+        assert!(line.contains("upload=1 (0 empty, 126.0 MB free)"), "got: {line}");
+        assert!(line.contains("card heaps <=25% used: 2 (54.0 MB free)"), "got: {line}");
+        assert!(line.contains("rt_structure 4.00 MB (1 pcs, oldest 100.0s f10)"), "got: {line}");
+        assert!(line.contains("tiles_geometry 4.00 MB (1 pcs, oldest 20.0s f80)"), "got: {line}");
+        assert!(line.contains("indirect_args 1.00 MB (1 pcs, oldest 40.0s f50)"), "got: {line}");
+        assert!(line.contains("tiles_structures 1.00 MB (1 pcs, oldest 80.0s f20)"), "got: {line}");
+        assert!(!line.contains("rt_scratch"), "50%-used heap must not be in <=25% pins: {line}");
+        assert!(!line.contains("upload 2.00 MB"), "PC upload heap must not be in card <=25% pins: {line}");
+    }
+
+    #[test]
+    fn heap_report_is_silent_without_card_times() {
+        assert_eq!(super::format_if_enabled(false), None);
     }
 }
