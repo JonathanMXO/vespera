@@ -12,6 +12,24 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// A hardware device on the machine's high-performance adapter
+/// (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`), the one the layer's own device takes
+/// (`larp_gpu::host`); the default adapter where there is no such preference. On a laptop
+/// with two GPUs the default adapter is the integrated one: on the RTX 4050 laptop it is
+/// its AMD Radeon (adapter 0), whose f32-to-f16 conversion rounds toward zero where the
+/// RTX's rounds to nearest even, so a test there measured the wrong card.
+///
+/// # Safety
+/// Plain D3D12/DXGI calls; `device` is an out pointer.
+pub(crate) unsafe fn create_hardware_device(device: &mut Option<ID3D12Device>) -> windows::core::Result<()> {
+    let preferred = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .and_then(|f| unsafe { f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) });
+    match preferred {
+        Ok(adapter) => unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, device) },
+        Err(_) => unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, device) },
+    }
+}
+
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -115,7 +133,7 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                create_hardware_device(&mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.

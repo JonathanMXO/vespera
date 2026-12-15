@@ -405,7 +405,7 @@ mod tests {
                     let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                    crate::emit::host::create_hardware_device(&mut device).map_err(err)?;
                     if let Some(made) = &device
                         && let Ok(adapter) =
                             factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
