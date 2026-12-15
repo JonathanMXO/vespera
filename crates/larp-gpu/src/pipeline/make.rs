@@ -1953,8 +1953,10 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
-        // When the wait screen first showed (its painter's clock), if it has.
+        // When the wait screen first showed (its painter's clock), if it has,
+        // and what its last picture said, with when.
         let mut wait_from: Option<Instant> = None;
+        let mut wait_said: Option<(WaitSays, Instant)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -2032,6 +2034,7 @@ fn progress() {
                         preload_done(made);
                     }
                     shown = None;
+                    wait_said = None;
                     if wait_from.take().is_some() {
                         crate::overlay::hide_wait();
                     }
@@ -2057,8 +2060,9 @@ fn progress() {
                 }
             }
             // Held at its first screen, the title shows nothing: the wait
-            // screen takes the output, painted anew at each look (its slow
-            // motion), until the hold ends.
+            // screen takes the output until the hold ends, painted anew only
+            // when what it says changes ([`wait_due`]): each picture is a
+            // whole output's upload.
             if hold {
                 let first_run = !loading_cache;
                 let minutes_left = first_run
@@ -2069,7 +2073,12 @@ fn progress() {
                     .flatten();
                 let ms = wait_from.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
                 let wait = crate::overlay::Wait { made, of, loading_cache, first_run, minutes_left, ms };
-                if crate::overlay::show_wait(wait) {
+                let says = WaitSays::of(&wait);
+                let due = wait_due(wait_said.as_ref().map(|(said, at)| (said, at.elapsed())), &says);
+                if !due || crate::overlay::show_wait(wait) {
+                    if due {
+                        wait_said = Some((says, Instant::now()));
+                    }
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2077,6 +2086,7 @@ fn progress() {
                 }
                 wait_from = None;
             } else if wait_from.take().is_some() {
+                wait_said = None;
                 crate::overlay::hide_wait();
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
@@ -2123,6 +2133,55 @@ fn ready_text(made: u64, at: std::time::SystemTime) -> String {
 
 /// How often the progress keeps a (when, made) sample for the rate.
 const RATE_STEP: Duration = Duration::from_secs(10);
+/// The steps of a fade of the wait screen's scenes told apart: more than its
+/// looks while it fades, so that each paints a step of it.
+const WAIT_FADE_STEPS: f32 = 16.0;
+/// How often at most the wait screen is painted anew for its count alone.
+const WAIT_COUNT_STEP: Duration = Duration::from_millis(500);
+
+/// What the wait screen says: the whole percent done, the count, whether
+/// from the cache, the minutes left and the tip; and its scene, with the
+/// step of its fade into the next (0 while it does not fade).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitSays {
+    percent: u64,
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    minutes_left: Option<u64>,
+    tip: u64,
+    scene: (u64, u64),
+}
+
+impl WaitSays {
+    fn of(w: &crate::overlay::Wait) -> WaitSays {
+        WaitSays {
+            percent: w.made.min(w.of).saturating_mul(100).checked_div(w.of).unwrap_or(0),
+            made: w.made,
+            of: w.of,
+            loading_cache: w.loading_cache,
+            minutes_left: w.minutes_left,
+            tip: w.ms / crate::overlay::WAIT_TIP_MS,
+            scene: match crate::overlay::wait_scene_at(w.ms) {
+                (turns, None) => (turns, 0),
+                (turns, Some(into)) => (turns, (into * WAIT_FADE_STEPS) as u64 + 1),
+            },
+        }
+    }
+}
+
+/// Whether the wait screen is painted anew, after `said` painted `ago`, to say
+/// `says`: at once for a new percent, total, source, time left, tip or step
+/// of its scenes' fade; for the
+/// count alone once [`WAIT_COUNT_STEP`] has passed; not when nothing changed.
+fn wait_due(said: Option<(&WaitSays, Duration)>, says: &WaitSays) -> bool {
+    let Some((said, ago)) = said else { return true };
+    if said == says {
+        return false;
+    }
+    let count_only = WaitSays { made: says.made, ..*said } == *says;
+    !count_only || ago >= WAIT_COUNT_STEP
+}
 /// How far back the rate of the time left looks.
 const RATE_WINDOW: Duration = Duration::from_secs(300);
 
@@ -3405,6 +3464,46 @@ mod tests {
         assert_eq!(minutes_left(60, 61, Duration::from_secs(60)), Some(2));
         assert_eq!(minutes_left(60, 0, Duration::from_secs(60)), Some(1));
         assert!(minutes_left(u64::MAX, u64::MAX, Duration::from_secs(u64::MAX)).is_some());
+    }
+
+    /// The wait screen (a whole output's upload) is painted anew for what it
+    /// says, the count alone twice a second at most, never for nothing.
+    #[test]
+    fn the_wait_screen_is_painted_anew_only_when_what_it_says_changes() {
+        use crate::overlay::{WAIT_TIP_MS, Wait};
+        let at = |made, minutes_left, ms| WaitSays::of(&Wait { made, of: 7300, loading_cache: false, first_run: true, minutes_left, ms });
+        let said = at(730, Some(9), 0);
+        assert_eq!(said.percent, 10);
+        let soon = Duration::from_millis(250);
+        // The first picture, and nothing new.
+        assert!(wait_due(None, &said));
+        assert!(!wait_due(Some((&said, soon)), &said));
+        assert!(!wait_due(Some((&said, Duration::from_secs(60))), &said));
+        // The count alone: after half a second.
+        assert!(!wait_due(Some((&said, soon)), &at(740, Some(9), 0)));
+        assert!(wait_due(Some((&said, WAIT_COUNT_STEP)), &at(740, Some(9), 0)));
+        // The percent, the time left and the tip: at once.
+        assert!(wait_due(Some((&said, soon)), &at(803, Some(9), 0)));
+        assert!(wait_due(Some((&said, soon)), &at(730, Some(8), 0)));
+        assert!(wait_due(Some((&said, soon)), &at(730, Some(9), WAIT_TIP_MS)));
+        assert!(!wait_due(Some((&said, soon)), &at(730, Some(9), WAIT_TIP_MS - 1)));
+        // A scene shown still: not for it; while it fades into the next: at each look.
+        use crate::overlay::{WAIT_FADE_MS, WAIT_SCENE_MS};
+        // From the start of the scene's last tip to its last moment: the same tip and scene.
+        let held = at(730, Some(9), (WAIT_SCENE_MS - 1) / WAIT_TIP_MS * WAIT_TIP_MS);
+        assert!(!wait_due(Some((&held, soon)), &at(730, Some(9), WAIT_SCENE_MS - 1)));
+        let fading = at(730, Some(9), WAIT_SCENE_MS);
+        assert!(wait_due(Some((&held, soon)), &fading));
+        assert!(wait_due(Some((&fading, soon)), &at(730, Some(9), WAIT_SCENE_MS + 250)));
+        assert!(wait_due(Some((&at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS - 1), soon)), &at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS)));
+        assert_eq!(at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS).scene, (1, 0));
+        // From the cache, and the total.
+        let cache = WaitSays { loading_cache: true, ..said };
+        assert!(wait_due(Some((&said, soon)), &cache));
+        assert!(wait_due(Some((&said, soon)), &WaitSays { of: 7400, ..said }));
+        // No total, or more made than it: no division by nothing, at most 100.
+        assert_eq!(WaitSays::of(&Wait { made: 5, of: 0, ..Wait::default() }).percent, 0);
+        assert_eq!(WaitSays::of(&Wait { made: 9000, of: 7300, ..Wait::default() }).percent, 100);
     }
 
     #[test]

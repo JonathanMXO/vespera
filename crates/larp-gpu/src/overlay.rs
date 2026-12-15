@@ -234,19 +234,45 @@ pub struct Wait {
     pub first_run: bool,
     pub minutes_left: Option<u64>,
     /// Milliseconds since the screen first showed: the painter's clock for
-    /// its slow motion.
+    /// its tips, which turn every [`WAIT_TIP_MS`], and its scenes
+    /// ([`wait_scene_at`]).
     pub ms: u64,
+}
+
+/// How long each of the wait screen's tips shows: the screen is painted
+/// anew when the tip turns, and otherwise only when what it says changes.
+pub const WAIT_TIP_MS: u64 = 6000;
+/// How long the wait screen shows each of its scenes before it fades into
+/// the next, and how long the fade takes: the screen is painted anew at each
+/// look while it fades, and not for its scene while it does not.
+pub const WAIT_SCENE_MS: u64 = 15_000;
+pub const WAIT_FADE_MS: u64 = 3_000;
+
+/// The wait screen's scene at `ms`: how many it has turned through (the
+/// painter takes it modulo its number of scenes) and, while it fades into the
+/// next, how far (0 to 1).
+pub fn wait_scene_at(ms: u64) -> (u64, Option<f32>) {
+    let period = WAIT_SCENE_MS + WAIT_FADE_MS;
+    let (turns, into) = (ms / period, ms % period);
+    (turns, (into >= WAIT_SCENE_MS).then(|| (into - WAIT_SCENE_MS) as f32 / WAIT_FADE_MS as f32))
 }
 
 /// Paints the wait screen for an output `width` x `height` (as a [`Painter`]).
 pub type WaitPainter = fn(&Wait, u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)>;
 
 static WAIT_PAINTER: std::sync::OnceLock<WaitPainter> = std::sync::OnceLock::new();
+static WAIT_RELEASE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// The painter of the wait screen (the settings' look, `larp_hle`); without
 /// one, the progress shows as the panel at the top.
 pub fn set_wait_painter(painter: WaitPainter) {
     let _ = WAIT_PAINTER.set(painter);
+}
+
+/// What lets go of what the wait screen's painter keeps between its
+/// pictures (the scene it paints once), called when the wait ends.
+pub fn set_wait_release(release: fn()) {
+    let _ = WAIT_RELEASE.set(release);
 }
 
 /// Shows the wait screen over the whole output, under every panel, from the
@@ -257,9 +283,21 @@ pub(crate) fn show_wait(wait: Wait) -> bool {
     true
 }
 
-/// Shows no wait screen from the next present on.
+/// Whether the wait screen shows: its painter keeps what it paints once only
+/// while it does, so that a picture painted as it hides is not kept.
+pub fn wait_shown() -> bool {
+    SLOTS[Place::Backdrop as usize].shown.load(Ordering::Acquire)
+}
+
+/// Shows no wait screen from the next present on, and lets go of what its
+/// painter keeps: the screen is not painted again, and its picture is
+/// dropped with the slot's.
 pub(crate) fn hide_wait() {
     take_away(Place::Backdrop);
+    *SLOTS[Place::Backdrop as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(release) = WAIT_RELEASE.get() {
+        release();
+    }
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.

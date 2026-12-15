@@ -597,9 +597,10 @@ const THEMES: [(&str, &str, Palette); 3] = [
 
 mod wait;
 
-/// Gives the overlay the wait screen's painter, in the menu's theme as the file keeps it.
-pub(super) fn register_wait(s: &State) {
-    wait::register(menu::value(s, "theme").as_deref());
+/// Gives the overlay the wait screen's painter (its scenes turn by themselves, whatever the
+/// menu's theme).
+pub(super) fn register_wait() {
+    wait::register();
 }
 
 fn theme_choice(s: &State) -> (&'static str, &'static str, Palette) {

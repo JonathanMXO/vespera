@@ -1273,6 +1273,18 @@ namespace Larp
             "F8 · Autocentrado de cámara al conducir", "Sal desde F10 para guardar la caché de pipelines"
         };
 
+        // The game's wait screen's evening (larp-hle settings/look/wait.rs): a dark slate card, amber to
+        // coral, warm light. High contrast keeps the system's colours.
+        static readonly bool Plain = SystemInformation.HighContrast;
+        static readonly Color CardFill = Plain ? Theme.Surface : Color.FromArgb(27, 28, 36);
+        static readonly Color Amber = Plain ? Theme.Accent : Color.FromArgb(230, 169, 107);
+        static readonly Color Coral = Plain ? Theme.AccentPurple : Color.FromArgb(200, 109, 99);
+        static readonly Color Glow = Plain ? Theme.AccentPurple : Color.FromArgb(224, 161, 106);
+        static readonly Color Ink = Plain ? Theme.Text : Color.FromArgb(250, 243, 234);
+        static readonly Color InkDim = Plain ? Theme.Dim : Color.FromArgb(199, 184, 196);
+        static readonly Color Track = Plain ? Theme.Border : Color.FromArgb(58, 52, 70);
+        static readonly Color DotOff = Plain ? Theme.Border : Color.FromArgb(74, 67, 88);
+
         [DllImport("user32.dll")]
         static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
         bool animate;
@@ -1380,17 +1392,17 @@ namespace Larp
             int w = card.Width;
             double t = animate ? clock.Elapsed.TotalSeconds : 0;
 
-            // The card: dark glass, an edge from purple to pink, a line of light along its top.
+            // The card: dark glass, an edge from amber to coral, a line of light along its top.
             int radius = Theme.S(16);
-            Theme.FillRound(g, card, radius, Color.FromArgb(238, Theme.Surface), Color.Empty);
+            Theme.FillRound(g, card, radius, Color.FromArgb(238, CardFill), Color.Empty);
             using (GraphicsPath edge = Theme.Round(card, radius))
-            using (LinearGradientBrush b = new LinearGradientBrush(card, Theme.AccentPurple, Theme.Accent, 0f))
+            using (LinearGradientBrush b = new LinearGradientBrush(card, Amber, Coral, 0f))
             using (Pen p = new Pen(b, Math.Max(1, Theme.S(1))))
                 g.DrawPath(p, edge);
-            using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(card.X, card.Y, w, 2), Color.FromArgb(0, Theme.Accent), Theme.Accent, 0f))
+            using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(card.X, card.Y, w, 2), Color.FromArgb(0, Amber), Amber, 0f))
             {
                 ColorBlend blend = new ColorBlend(3);
-                blend.Colors = new Color[] { Color.FromArgb(0, Theme.AccentPurple), Theme.Accent, Color.FromArgb(0, Theme.AccentPurple) };
+                blend.Colors = new Color[] { Color.FromArgb(0, Coral), Amber, Color.FromArgb(0, Coral) };
                 blend.Positions = new float[] { 0f, 0.5f, 1f };
                 b.InterpolationColors = blend;
                 g.FillRectangle(b, card.X + radius, card.Y, w - 2 * radius, Math.Max(1, Theme.S(2)));
@@ -1406,38 +1418,38 @@ namespace Larp
                 halo.AddEllipse(cx - hr, cy - hr, 2 * hr, 2 * hr);
                 using (PathGradientBrush b = new PathGradientBrush(halo))
                 {
-                    b.CenterColor = Color.FromArgb((int)(52 + 22 * Math.Sin(t * 2.4)), Theme.AccentPurple);
-                    b.SurroundColors = new Color[] { Color.FromArgb(0, Theme.AccentPurple) };
+                    b.CenterColor = Color.FromArgb((int)(52 + 22 * Math.Sin(t * 2.4)), Glow);
+                    b.SurroundColors = new Color[] { Color.FromArgb(0, Glow) };
                     g.FillPath(b, halo);
                 }
             }
-            using (Pen track = new Pen(Color.FromArgb(60, Theme.AccentPurple), Math.Max(1, Theme.S(2))))
+            using (Pen track = new Pen(Color.FromArgb(60, Coral), Math.Max(1, Theme.S(2))))
                 g.DrawEllipse(track, ring);
             float spin = (float)(t * 210 % 360);
-            Arc(g, ring, spin - 90, 78, Theme.Accent);
-            Arc(g, ring, 90 - (float)(t * 140 % 360), 46, Theme.AccentPurple);
+            Arc(g, ring, spin - 90, 78, Amber);
+            Arc(g, ring, 90 - (float)(t * 140 % 360), 46, Coral);
             int logo = Theme.S(56);
             Theme.Logo(g, new Rectangle((int)(cx - logo / 2f), (int)(cy - logo / 2f), logo, logo));
 
             TextRenderer.DrawText(g, AccessibleName, Theme.Head,
-                new Rectangle(card.X, card.Y + Theme.S(136), w, Theme.S(40)), Theme.Text, TextFormatFlags.HorizontalCenter);
+                new Rectangle(card.X, card.Y + Theme.S(136), w, Theme.S(40)), Ink, TextFormatFlags.HorizontalCenter);
             TextRenderer.DrawText(g, Waiting(elapsed), Theme.Help,
-                new Rectangle(card.X, card.Y + Theme.S(178), w, Theme.S(24)), Theme.Dim, TextFormatFlags.HorizontalCenter);
+                new Rectangle(card.X, card.Y + Theme.S(178), w, Theme.S(24)), InkDim, TextFormatFlags.HorizontalCenter);
 
             // A light that runs along the line, eased at its ends (still in the middle without motion).
             int inset = Theme.S(64);
             float x0 = card.Left + inset, x1 = card.Right - inset, ly = card.Top + Theme.S(222);
-            using (Pen line = new Pen(Theme.Border, Math.Max(1, Theme.S(2))))
+            using (Pen line = new Pen(Track, Math.Max(1, Theme.S(2))))
                 g.DrawLine(line, x0, ly, x1, ly);
             float tail = Theme.S(110);
             float head = x0 + Ease(animate ? t / 1.7 % 1.0 : 0.5) * (x1 - x0 + tail);
             float from = Math.Max(x0, head - tail), to = Math.Min(x1, head);
             if (to - from > 1)
                 using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(head - tail - 1, ly - 3, tail + 2, 6),
-                    Color.FromArgb(0, Theme.AccentPurple), Theme.Accent, 0f))
+                    Color.FromArgb(0, Coral), Amber, 0f))
                     g.FillRectangle(b, from, ly - Math.Max(1, Theme.S(1)), to - from, Math.Max(2, Theme.S(3)));
             if (head > x0 && head < x1)
-                using (SolidBrush dot = new SolidBrush(Theme.Text))
+                using (SolidBrush dot = new SolidBrush(Ink))
                     g.FillEllipse(dot, head - Theme.S(3), ly - Theme.S(3), Theme.S(6), Theme.S(6));
 
             // The keys of the layer in turn, with a dot for each.
@@ -1447,14 +1459,14 @@ namespace Larp
             Size ls = TextRenderer.MeasureText(g, label, Theme.Tag, Size.Empty, TextFormatFlags.NoPadding);
             Size ts = TextRenderer.MeasureText(g, tip, Theme.Help, Size.Empty, TextFormatFlags.NoPadding);
             int gap = Theme.S(10), tx = card.X + (w - ls.Width - gap - ts.Width) / 2, ty = card.Y + Theme.S(250);
-            TextRenderer.DrawText(g, label, Theme.Tag, new Rectangle(tx, ty + (ts.Height - ls.Height) / 2, ls.Width + 2, ls.Height), Theme.Accent, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, tip, Theme.Help, new Rectangle(tx + ls.Width + gap, ty, Math.Min(ts.Width + 2, w - Theme.S(24)), ts.Height), Theme.Text,
+            TextRenderer.DrawText(g, label, Theme.Tag, new Rectangle(tx, ty + (ts.Height - ls.Height) / 2, ls.Width + 2, ls.Height), Amber, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, tip, Theme.Help, new Rectangle(tx + ls.Width + gap, ty, Math.Min(ts.Width + 2, w - Theme.S(24)), ts.Height), Ink,
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
             float dy = card.Y + Theme.S(284), step = Theme.S(12);
             for (int n = 0; n < Tips.Length; n++)
             {
                 float dx = cx + (n - (Tips.Length - 1) / 2f) * step, d = Theme.S(n == at ? 6 : 4);
-                using (SolidBrush b = new SolidBrush(n == at ? Theme.Accent : Theme.Border))
+                using (SolidBrush b = new SolidBrush(n == at ? Amber : DotOff))
                     g.FillEllipse(b, dx - d / 2, dy - d / 2, d, d);
             }
         }
