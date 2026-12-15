@@ -231,10 +231,6 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
-    /// 16-bit values (`LowPrecisionPresent`) and as native 16-bit operations
-    /// (`UseNativeLowPrecision`, `SFI0` 0x40000): together or not at all here.
-    pub const LOW_PRECISION: u64 = 1 << 5;
-    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -867,7 +863,6 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-                (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1187,7 +1182,6 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
-        self.m.set_native16(self.flags & flags::NATIVE_LOW_PRECISION != 0);
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1234,9 +1228,6 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
-        }
-        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
-            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
