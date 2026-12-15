@@ -83,7 +83,7 @@ namespace Larp
                 tab.Cursor = Cursors.Hand;
             }
             // The footer's buttons as the navigation draws its own, each in its colour.
-            Color[] dock = { Color.FromArgb(255,138,200), Color.FromArgb(184,153,255), Color.FromArgb(113,226,226) };
+            Color[] dock = { Color.FromArgb(240,180,118), Color.FromArgb(234,140,124), Color.FromArgb(110,196,208) };
             Button[] footer = { captures, logs, report };
             for (int i = 0; i < footer.Length; i++)
             {

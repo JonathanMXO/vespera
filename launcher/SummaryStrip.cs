@@ -38,7 +38,7 @@ namespace Larp
         }
 
         static int S(int n) { return Theme.S(n); }
-        static Color Sky { get { return SystemInformation.HighContrast ? Theme.Text : Color.FromArgb(118,222,224); } }
+        static Color Sky { get { return SystemInformation.HighContrast ? Theme.Text : Color.FromArgb(120,200,212); } }
         void LabelAt(Graphics g, string value, Font font, Color ink, int x, int y, int w, int h)
         {
             TextRenderer.DrawText(g, value ?? "", font, new Rectangle(x, S(y), Math.Max(1,w), S(h)), ink,

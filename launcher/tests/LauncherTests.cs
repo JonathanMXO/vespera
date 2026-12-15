@@ -701,12 +701,15 @@ namespace Larp
             SaveNotice();
             CancelPaths();
             FrameGeneration();
-            foreach (var endpoint in new[] { FlatButton.PlayFrom, FlatButton.PlayTo })
+            // The dark ink on Play and on the primary buttons (amber to coral) reads at 4.5:1 or more,
+            // lightened under the mouse and darkened while pressed (FlatButton's own mixes).
             {
                 Func<byte, double> linear = c => Math.Pow((c / 255.0 + 0.055) / 1.055, 2.4);
-                var hover = Theme.Mix(endpoint, System.Drawing.Color.White, 0.035);
-                double lum = 0.2126 * linear(hover.R) + 0.7152 * linear(hover.G) + 0.0722 * linear(hover.B);
-                Same("white on Play, including hover", (1.05 / (0.05 + lum) >= 4.5).ToString(), "True");
+                Func<System.Drawing.Color, double> lum = c => 0.2126 * linear(c.R) + 0.7152 * linear(c.G) + 0.0722 * linear(c.B);
+                double ink = lum(Theme.OnAccent);
+                foreach (var endpoint in new[] { FlatButton.PlayFrom, FlatButton.PlayTo, Theme.Accent, Theme.AccentPurple })
+                    foreach (var state in new[] { Theme.Mix(endpoint, System.Drawing.Color.White, 0.14), Theme.Mix(endpoint, System.Drawing.Color.Black, 0.16) })
+                        Same("dark ink on Play and the primary buttons, hovered or pressed", ((lum(state) + 0.05) / (ink + 0.05) >= 4.5).ToString(), "True");
             }
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");

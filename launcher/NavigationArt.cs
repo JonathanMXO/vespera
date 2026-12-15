@@ -9,8 +9,9 @@ namespace Larp
     static class NavigationArt
     {
         static int S(int n) { return Theme.S(n); }
-        static readonly Color[] ink = { Color.FromArgb(255,138,200),Color.FromArgb(184,153,255),
-            Color.FromArgb(113,226,226),Color.FromArgb(152,185,255),Color.FromArgb(230,168,255) };
+        // The tabs' marks: amber, coral, petrol blue, a pale sea and rose, from the evening of the theme.
+        static readonly Color[] ink = { Color.FromArgb(240,180,118),Color.FromArgb(234,140,124),
+            Color.FromArgb(110,196,208),Color.FromArgb(150,186,204),Color.FromArgb(236,170,150) };
 
         public static Bitmap Channel(bool chat)
         {

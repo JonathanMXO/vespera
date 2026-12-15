@@ -379,23 +379,25 @@ namespace Larp
 
     enum ButtonKind { Primary, Secondary, Ghost }
 
-    // Vespera Vice Noir palette: pure obsidian black with Vice magenta-pink and electric purple accents.
+    // Vespera's coastal evening (the game's wait screen, larp-hle settings/look/wait.rs): a dark slate night,
+    // amber to coral for what is chosen or to press, warm white text.
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(12, 11, 20);            // deep obsidian black
-        public static readonly Color BackGlow = Color.FromArgb(17, 11, 24);      // subtle midnight-violet sheen
-        public static readonly Color Surface = Color.FromArgb(18, 15, 25);       // dark carbon-violet cards
-        public static readonly Color Panel = Color.FromArgb(25, 22, 39);         // fields and lists
-        public static readonly Color Raised = Color.FromArgb(36, 28, 52);        // secondary buttons
-        public static readonly Color Border = Color.FromArgb(52, 38, 76);        // muted purple hairline
-        public static readonly Color BorderHot = Color.FromArgb(255, 59, 154);   // neon pink hover edge
-        public static readonly Color Text = Color.FromArgb(245, 241, 250);
-        public static readonly Color Dim = Color.FromArgb(174, 156, 196);
-        public static readonly Color Faint = Color.FromArgb(118, 102, 142);
-        public static readonly Color Accent = Color.FromArgb(255, 46, 147);      // Vice neon pink
-        public static readonly Color AccentPurple = Color.FromArgb(157, 78, 221);// Vice electric purple
-        public static readonly Color AccentSoft = Color.FromArgb(240, 146, 206); // soft pink headings
-        public static readonly Color OnAccent = Color.FromArgb(255, 255, 255);   // crisp white on neon gradient
+        public static readonly Color Back = Color.FromArgb(18, 18, 26);            // night slate
+        public static readonly Color BackGlow = Color.FromArgb(36, 26, 36);      // a warm veil from the top
+        public static readonly Color Surface = Color.FromArgb(27, 28, 36);       // dark glass cards
+        public static readonly Color Panel = Color.FromArgb(35, 34, 46);         // fields and lists
+        public static readonly Color Raised = Color.FromArgb(45, 42, 58);        // secondary buttons
+        public static readonly Color Border = Color.FromArgb(56, 50, 70);        // a fine hairline
+        public static readonly Color BorderHot = Color.FromArgb(230, 169, 107);  // amber hover edge
+        public static readonly Color Text = Color.FromArgb(250, 243, 234);       // warm white
+        public static readonly Color Dim = Color.FromArgb(199, 184, 196);
+        public static readonly Color Faint = Color.FromArgb(138, 126, 148);
+        public static readonly Color Accent = Color.FromArgb(230, 169, 107);     // amber
+        public static readonly Color AccentPurple = Color.FromArgb(220, 130, 108);// coral (the accent's second colour)
+        public static readonly Color AccentSoft = Color.FromArgb(238, 186, 140); // soft amber headings
+        public static readonly Color Sea = Color.FromArgb(92, 164, 181);         // petrol blue, for facts beside the warm
+        public static readonly Color OnAccent = Color.FromArgb(22, 20, 29);      // dark ink on amber and coral
         public static readonly Color Good = Color.FromArgb(84, 222, 160);        // done, recommended
         public static readonly Color Caution = Color.FromArgb(255, 183, 77);     // a problem, experimental
 
@@ -404,7 +406,7 @@ namespace Larp
             if (!SystemInformation.HighContrast) return;
             Back = BackGlow = Surface = Panel = Raised = SystemColors.Window;
             Border = BorderHot = Text = Dim = Faint = AccentSoft = Good = Caution = SystemColors.WindowText;
-            Accent = AccentPurple = SystemColors.Highlight;
+            Accent = AccentPurple = Sea = SystemColors.Highlight;
             OnAccent = SystemColors.HighlightText;
         }
 
@@ -426,6 +428,10 @@ namespace Larp
         public static readonly string BrandBold = Face("Bahnschrift SemiBold", "Segoe UI Semibold", "Segoe UI");
         public static readonly string BrandLight = Face("Bahnschrift SemiLight", "Segoe UI Semilight", "Segoe UI");
         public static Font Body { get { return Scaling.Font("Segoe UI", 9.5f); } }
+        // A setting's name, and what is picked in it (and the secondary buttons): Bahnschrift, like the titles,
+        // so names and values read apart from the longer help texts left in Segoe UI.
+        public static Font FieldLabel { get { return Scaling.Font(BrandLight, BrandLight == "Bahnschrift SemiLight" ? 10.5f : 9.5f); } }
+        public static Font Value { get { return Scaling.Font(BrandFace, BrandFace == "Bahnschrift" ? 10f : 9.5f); } }
         public static Font Small { get { return Scaling.Font("Segoe UI", 8.5f); } }
         public static Font Help { get { return Scaling.Font("Segoe UI", 9f); } }
         public static Font Strong { get { return Scaling.Font(BrandBold, BrandBold == "Bahnschrift SemiBold" ? 11.5f : 10.5f); } }
@@ -576,8 +582,8 @@ namespace Larp
                 band.Offset(-at.X, -at.Y);
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (GraphicsPath round = Round(band, S(6)))
-                using (LinearGradientBrush fill = new LinearGradientBrush(band, Color.FromArgb(46, Accent), Color.FromArgb(8, AccentPurple), 0f))
+                using (GraphicsPath round = Round(band, S(8)))
+                using (LinearGradientBrush fill = new LinearGradientBrush(band, Color.FromArgb(40, Accent), Color.FromArgb(14, Raised), 0f))
                     g.FillPath(fill, round);
                 g.SmoothingMode = was;
                 using (SolidBrush bar = new SolidBrush(Accent))
@@ -716,7 +722,7 @@ namespace Larp
         {
             FlatButton b = new FlatButton(kind);
             b.Text = text;
-            b.Font = kind == ButtonKind.Primary ? Strong : Body;
+            b.Font = kind == ButtonKind.Primary ? Strong : Value;
             b.Height = kind == ButtonKind.Primary ? 34 : 32;
             return b;
         }
@@ -989,8 +995,8 @@ namespace Larp
         readonly ButtonKind kind;
         bool hover, down;
         float heat { get { return hover && Enabled ? 1f : 0f; } }
-        internal static readonly Color PlayFrom = Color.FromArgb(195, 32, 112);
-        internal static readonly Color PlayTo = Color.FromArgb(120, 52, 197);
+        internal static readonly Color PlayFrom = Color.FromArgb(236, 176, 112);
+        internal static readonly Color PlayTo = Color.FromArgb(220, 130, 108);
         public bool PlayMark;   // a play triangle before the text
         public Color Brand = Color.Empty;   // a primary button in this colour instead of the accent (a channel's link)
         public Action<Graphics, Rectangle, Color> Mark;   // drawn before the text, in the text's colour
@@ -1187,7 +1193,7 @@ namespace Larp
                 using (var t=new Matrix(k,0,0,k,x-r.X*k,y-r.Y*k)) path.Transform(t);
                 using (var pen=new Pen(Theme.Border,Math.Max(1,s)))
                     g.DrawLine(pen,left,cy-9*s,left,cy+9*s);
-                Color tint=SystemInformation.HighContrast ? Theme.Text : Color.FromArgb(255,174,219);
+                Color tint=SystemInformation.HighContrast ? Theme.Text : Color.FromArgb(240,190,150);
                 using (var brush=new LinearGradientBrush(new RectangleF(x,y,w,22*s),Theme.Text,tint,6f))
                     g.FillPath(brush,path);
                 float ay=cy+11*s;
@@ -1640,7 +1646,7 @@ namespace Larp
             DrawMode = DrawMode.OwnerDrawVariable;
             FlatStyle = FlatStyle.Flat;
             IntegralHeight = false;
-            BackColor = Theme.Panel; ForeColor = Theme.Text; Font = Theme.Body;
+            BackColor = Theme.Panel; ForeColor = Theme.Text; Font = Theme.Value;
             // (An owner-drawn list's height is its row's and 6 pixels: the scaling of the form leaves it alone.)
             ItemHeight = Theme.S(28) - 6;
             Items.AddRange(row.Names);
@@ -1819,7 +1825,7 @@ namespace Larp
             Row = row;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             TabStop = true;
-            Font = Theme.Body;
+            Font = Theme.Value;
         }
 
         public int Picked
@@ -2289,7 +2295,7 @@ namespace Larp
         readonly Dictionary<string, IPick> picks = new Dictionary<string, IPick>();
         bool filling;
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
-        public const int LabelWidth = 224, RowPitch = 32;
+        public const int LabelWidth = 224, RowPitch = 38;
         readonly Action changed;
         readonly List<Control[]> rowControls = new List<Control[]>();
         readonly List<int> captions = new List<int>();
@@ -2309,7 +2315,7 @@ namespace Larp
         // The band of the row under the mouse, in this panel's pixels (empty: none).
         public Rectangle Band
         {
-            get { return hot < 0 ? Rectangle.Empty : new Rectangle(0, rowControls[hot][1].Top - Theme.S(2), Width, rowControls[hot][1].Height + Theme.S(4)); }
+            get { return hot < 0 ? Rectangle.Empty : new Rectangle(0, rowControls[hot][1].Top - Theme.S(4), Width, rowControls[hot][1].Height + Theme.S(8)); }
         }
 
         void Hover(int row)
@@ -2351,10 +2357,11 @@ namespace Larp
                     captions.Add(idx);
                     y += 32;
                 }
-                Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
+                Label l = Theme.Label(o.Label, Theme.FieldLabel, Theme.Text);
                 l.AutoSize = false;
                 l.AutoEllipsis = true;
-                l.SetBounds(10, y + 4, labelWidth - 18, 22);
+                l.TextAlign = ContentAlignment.MiddleLeft;
+                l.SetBounds(12, y, labelWidth - 20, 28);
                 Controls.Add(l);
                 Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
                 c.AccessibleName = o.Label;
