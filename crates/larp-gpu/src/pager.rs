@@ -326,6 +326,26 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// A category budget at or under this stays the title's when the pool's is
+/// lowered ([`lowered_category`]).
+const SMALL_CATEGORY: u64 = 16 << 20;
+
+/// The budget of a category of the title's `budget` with the pool's lowered
+/// from `own` to `asked`: in the pool's ratio (a multiple of 64 KiB), but a
+/// small one ([`SMALL_CATEGORY`]) stays the title's. In Test #43 the title's
+/// categories 5, 6, 7 and 8 (16, 8, 16 and 1 MB) were 26.6 MB lowered: 5,
+/// one owner of fixed level, stood over its 10.4 MB 99.9 % of the time and
+/// 7, the source layers of the title's composed textures, rose to 179 % as
+/// scenes began. Over its budget a category keeps the title's fit lowering
+/// and raising its owners' levels again and again (+0x3E4_3EA0, no
+/// hysteresis). Kept, they cost 14.4 MB within the same pool's budget.
+fn lowered_category(budget: u64, asked: u64, own: u64) -> u64 {
+    if budget <= SMALL_CATEGORY || own == 0 {
+        return budget;
+    }
+    ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
@@ -356,7 +376,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = lowered_category(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -2919,6 +2939,26 @@ mod tests {
         t.settle();
         assert_eq!(t.budget(), 2600 * MIB);
         end_loan_test();
+    }
+
+    /// Lowering the pool lowers the large categories in its ratio and keeps
+    /// the small ones the title set (Test #43).
+    #[test]
+    fn small_categories_keep_the_titles_budget() {
+        const M: u64 = 1 << 20;
+        let (own, asked) = (3977 * M, 2600 * M);
+        let console = [1029 * M, 96 * M, 100 * M, 80 * M, 100 * M, 16 * M, 8 * M, 16 * M, M, 0];
+        let lowered = console.map(|b| super::lowered_category(b, asked, own));
+        // The large ones in the pool's ratio, on 64 KiB (Test #43's line).
+        assert_eq!(lowered[0], 672 * M + 704 * 1024);
+        assert_eq!(lowered[1] & 0xFFFF, 0);
+        assert!(lowered[1] < 63 * M && lowered[1] > 62 * M);
+        // The small ones as the title set them.
+        assert_eq!(&lowered[5..], &console[5..]);
+        let kept: u64 = (5..9).map(|i| lowered[i]).sum::<u64>();
+        assert_eq!(kept, 41 * M);
+        // No title budget known: nothing changes.
+        assert_eq!(super::lowered_category(100 * M, asked, 0), 100 * M);
     }
 
     /// Test 42 had no loan line: the probe counts every loan decision by
