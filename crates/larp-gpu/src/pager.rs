@@ -1443,6 +1443,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let budget = t.budget();
     // The pause byte as the budget was decided (diagnostics only, `pausewatch`).
     let pause = t.pause_byte();
+    if crate::cardzones::times() {
+        // Category 7's room as the title reckons it before it asks (diagnostics
+        // only, `pausewatch::gate7_room`).
+        let [used7, budget7] = category_at(7);
+        let (room, bonus) = pausewatch::gate7_room(t.used(), budget, used7, budget7);
+        pausewatch::sample_gate7(room, bonus);
+    }
     let mut g = if over {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
@@ -1922,6 +1929,16 @@ fn category_use() -> ([u64; CATEGORIES], [u64; CATEGORIES]) {
     (read(t.category_used), read(t.categories))
 }
 
+/// The title's use and budget of category `i` (zero without its arrays).
+fn category_at(i: usize) -> [u64; 2] {
+    let t = title();
+    if t.category_used == 0 || t.categories == 0 || i >= CATEGORIES {
+        return [0; 2];
+    }
+    // SAFETY: as in `category_use`.
+    [t.category_used, t.categories].map(|at| unsafe { ((at + i * 8) as *const u64).read_volatile() })
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1946,20 +1963,25 @@ pub(crate) fn line(frames: f64) {
         let w = pausewatch::window();
         let open = pausewatch::open(&RETRIES, crate::frame::current() as u32);
         let (used, budgets) = category_use();
-        let at_budget = pausewatch::over_mask(&used, &budgets);
-        if !w.is_empty() || open != pausewatch::Open::default() || at_budget != 0 {
+        let over_budget = pausewatch::over_mask(&used, &budgets);
+        let (gate7_least, [gate7_handouts, gate7_under_1mb, gate7_bonus]) = pausewatch::gate7_window();
+        let gate7_least_kib = gate7_least.map_or_else(|| "-".to_owned(), |k| k.to_string());
+        if !w.is_empty() || open != pausewatch::Open::default() || over_budget != 0 || gate7_under_1mb != 0 {
             let [refused_no_pause, refused_streaming_pause, refused_other_pause] = w.refused;
             let [lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling] = w.lends;
             tracing::info!(frame = crate::frame::current(),
                 pause_now = %format_args!("{:#04x}", w.now), pause_changes = w.changes,
                 refused_no_pause, refused_streaming_pause, refused_other_pause,
                 lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling,
-                categories_at_budget = %format_args!("{at_budget:#05x}"),
+                categories_over_budget = %format_args!("{over_budget:#05x}"),
                 category_fill_pct = %pausewatch::fill(&used, &budgets),
+                cat7_room_least_kib = %gate7_least_kib, cat7_handouts = gate7_handouts,
+                cat7_room_under_1mb = gate7_under_1mb, cat7_bonus_16mb = gate7_bonus,
                 sampled_shapes_open_long = open.long, sampled_shapes_open_oldest = open.oldest,
                 sampled_shapes_given_up = open.given_up, sampled_shapes_given_up_long = open.given_up_long,
                 "stream map pause per window: budget refusals by the title's pause reasons, loan decisions, \
-                 categories at their budget, sampled call-site shapes still refused after 30 frames or more and \
+                 categories over their budget, category 7's room as the title reckons it before asking (at each \
+                 hand-out), sampled call-site shapes still refused after 30 frames or more and \
                  those with no refusal in 60 frames, never admitted");
         }
     }

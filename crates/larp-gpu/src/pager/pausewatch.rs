@@ -99,7 +99,7 @@ pub(super) fn seen(byte: u8, frame: u64) -> Option<Change> {
 /// [`seen`], with the change said (at most [`SAY_AT_MOST`] of them).
 pub(super) fn look(byte: u8, frame: u64) {
     let Some(c) = seen(byte, frame) else { return };
-    if CHANGES_ALL.fetch_add(1, Relaxed) < SAY_AT_MOST {
+    if crate::cardzones::times() && CHANGES_ALL.fetch_add(1, Relaxed) < SAY_AT_MOST {
         tracing::info!(
             frame = c.frame,
             from = %format_args!("{:#04x}", c.from),
@@ -135,16 +135,16 @@ impl Window {
     }
 }
 
-/// The categories whose use stands at or over a budget not zero (bit `i` for
-/// category `i`): those the title's fit thins (it marks one under its budget
-/// with `used < budget`). Its own count adds loads not yet in and takes
-/// releases not yet out, which the log cannot see.
+/// The categories whose use stands over a budget not zero (bit `i` for
+/// category `i`): those the title's fit thins (`+0x3E4_3C5A`, `budget <
+/// used`). Its own count adds loads not yet in and takes releases not yet
+/// out, which the log cannot see.
 pub(super) fn over_mask(used: &[u64], budget: &[u64]) -> u16 {
     used.iter()
         .zip(budget)
         .take(16)
         .enumerate()
-        .filter(|&(_, (&u, &b))| b != 0 && u >= b)
+        .filter(|&(_, (&u, &b))| b != 0 && u > b)
         .fold(0, |m, (i, _)| m | 1 << i)
 }
 
@@ -206,6 +206,14 @@ pub(super) struct Open {
     pub given_up_long: u64,
 }
 
+/// Frames from `then` to `now`, none when `then` is later: the window line
+/// reads the slots without the pager's lock, so a refusal of a frame begun
+/// since `now` was taken can be seen (Antigravity's review of the probe).
+fn since(now: u32, then: u32) -> Option<u32> {
+    let d = now.wrapping_sub(then);
+    (d < 1 << 31).then_some(d)
+}
+
 /// `stamps`: the sampled shapes' slots (`super::RETRIES`: the tag above, the
 /// first refusal's frame below; 0 when none waits).
 pub(super) fn open(stamps: &[AtomicU64], now: u32) -> Open {
@@ -219,12 +227,16 @@ pub(super) fn open(stamps: &[AtomicU64], now: u32) -> Open {
         if last == 0 {
             continue;
         }
-        let age = now.wrapping_sub(stamp as u32);
-        if now.wrapping_sub(last) > GIVEN_UP_FRAMES {
+        // A wait begun or refused after `now`: fresh, neither long nor
+        // given up.
+        let (Some(age), Some(silent)) = (since(now, stamp as u32), since(now, last)) else { continue };
+        if silent > GIVEN_UP_FRAMES {
             // A refusal in between keeps its fresh frame.
             if LAST_REFUSED[slot].compare_exchange(last, 0, Relaxed, Relaxed).is_ok() {
                 o.given_up += 1;
-                if last.wrapping_sub(stamp as u32) >= LONG_FRAMES {
+                // A last refusal before the stamp is one of an earlier wait
+                // of the slot, admitted since: not a long one.
+                if since(last, stamp as u32).is_some_and(|waited| waited >= LONG_FRAMES) {
                     o.given_up_long += 1;
                 }
             }
@@ -234,6 +246,44 @@ pub(super) fn open(stamps: &[AtomicU64], now: u32) -> Open {
         }
     }
     o
+}
+
+/// Category 7's room as the title reckons it before it asks the pager
+/// (`+0x67E_4C0`): the pool's room (budget less use, wrapping as the
+/// title's unsigned compare takes it) or the category's (its budget, 16 MiB
+/// more while the pool is under 90 % full, `+0x67E_530`, less its use, not
+/// below zero), the smaller. A request whose size (`+0x107_8090`) is not
+/// under it is not asked for (`+0x231_3CB`, `cmp r12, rax; ja`): no pager
+/// refusal says it. With whether the 16 MiB were given.
+pub(super) fn gate7_room(pool_used: u64, pool_budget: u64, used7: u64, budget7: u64) -> (u64, bool) {
+    let bonus = (pool_used as f32) / (pool_budget as f32) < 0.9;
+    let budget7 = budget7.wrapping_add(if bonus { 16 << 20 } else { 0 });
+    let category = (budget7.wrapping_sub(used7) as i64).max(0) as u64;
+    (category.min(pool_budget.wrapping_sub(pool_used)), bonus)
+}
+
+/// Category 7's room at each hand-out decided since the window line: the
+/// least (KiB), the hand-outs, those with under 1 MiB, those with the 16 MiB.
+static GATE7_LEAST_KIB: AtomicU64 = AtomicU64::new(u64::MAX);
+static GATE7: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn sample_gate7(room: u64, bonus: bool) {
+    GATE7_LEAST_KIB.fetch_min(room >> 10, Relaxed);
+    GATE7[0].fetch_add(1, Relaxed);
+    if room < 1 << 20 {
+        GATE7[1].fetch_add(1, Relaxed);
+    }
+    if bonus {
+        GATE7[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// The least room (KiB, none without a hand-out), hand-outs, those under
+/// 1 MiB, those with the 16 MiB; taken back to zero.
+pub(super) fn gate7_window() -> (Option<u64>, [u64; 3]) {
+    let least = GATE7_LEAST_KIB.swap(u64::MAX, Relaxed);
+    let n = GATE7.each_ref().map(|c| c.swap(0, Relaxed));
+    ((n[0] != 0).then_some(least), n)
 }
 
 #[cfg(test)]
@@ -269,7 +319,8 @@ mod tests {
         // B L62's lowered budgets (rounded) with uses around them.
         let budget = [672 * M, 62 * M, 65 * M, 52 * M, 65 * M, 10 * M, 5 * M, 10 * M, M / 2, 0];
         let used = [700 * M, 31 * M, 65 * M, 0, 64 * M, 10 * M, 6 * M, 0, M / 2, 3 * M];
-        assert_eq!(over_mask(&used, &budget), 0b1_0110_0101);
+        // Strictly over, as the title's fit: categories 0 and 6.
+        assert_eq!(over_mask(&used, &budget), 0b100_0001);
         assert_eq!(fill(&used, &budget), "104,50,100,0,98,100,120,0,100,-");
         assert_eq!(over_mask(&[0; 10], &[0; 10]), 0);
     }
@@ -325,5 +376,45 @@ mod tests {
         // past 60 frames, slot 0 after a long wait, slot 2 after one refusal.
         assert_eq!(open(&stamps, 301), Open { long: 1, oldest: 201, given_up: 2, given_up_long: 1 });
         reset();
+    }
+
+    #[test]
+    fn a_refusal_after_the_line_took_its_frame_is_fresh() {
+        let _serial = crate::pager::tests::serial();
+        reset();
+        let stamps: Vec<AtomicU64> = (0..3).map(|_| AtomicU64::new(0)).collect();
+        // Slot 0: a wait begun at 501, seen by a line that took 500.
+        stamps[0].store((1 << 32) | 501, Relaxed);
+        sample_refused(0, 501, 2, true);
+        // Slot 1: waiting since 100, refused again at 501.
+        stamps[1].store((2 << 32) | 100, Relaxed);
+        sample_refused(1, 501, 0, false);
+        // Slot 2: a wait begun at 450 whose slot still holds the last
+        // refusal (420) of an earlier wait, admitted since.
+        stamps[2].store((3 << 32) | 450, Relaxed);
+        sample_refused(2, 420, 0, true);
+        let o = open(&stamps, 500);
+        assert_eq!(o, Open { long: 0, oldest: 0, given_up: 1, given_up_long: 0 });
+        reset();
+    }
+
+    #[test]
+    fn category_7_room_is_the_titles() {
+        const M: u64 = 1 << 20;
+        // Pool full (2600 MiB) and category 7 at its lowered 10.4 MB: none.
+        assert_eq!(gate7_room(2600 * M, 2600 * M, 11 * M, 10 * M), (0, false));
+        // Pool at 95 %: the category's own room, no 16 MiB.
+        assert_eq!(gate7_room(2470 * M, 2600 * M, 4 * M, 10 * M), (6 * M, false));
+        // Pool at 50 %: 16 MiB more for the category.
+        assert_eq!(gate7_room(1300 * M, 2600 * M, 4 * M, 10 * M), (22 * M, true));
+        // Pool over its budget: the pool's room wraps, the category's stands.
+        assert_eq!(gate7_room(2700 * M, 2600 * M, 4 * M, 10 * M), (6 * M, false));
+        // The pool's room smaller than the category's.
+        assert_eq!(gate7_room(2598 * M, 2600 * M, 0, 10 * M), (2 * M, false));
+        let _ = gate7_window();
+        sample_gate7(6 * M, false);
+        sample_gate7(M / 2, true);
+        assert_eq!(gate7_window(), (Some(512), [2, 1, 1]));
+        assert_eq!(gate7_window(), (None, [0; 3]));
     }
 }
