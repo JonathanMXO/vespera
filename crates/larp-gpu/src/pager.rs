@@ -72,7 +72,8 @@
 //! at its 2,600 MB). So in that pause a hand-out the lowered budget refuses
 //! raises the budget instead ([`Locked::lend`]): by what it needs and
 //! [`LOAN_STEP`] more, up to a ceiling of the pool's use and the card's
-//! room under its target, at most the title's own budget ([`loan_ceiling`]),
+//! room under its target (at least [`LOAN_FLOOR`]: a 6 GB card stood over
+//! its target nearly all of Test 41), at most the title's own budget ([`loan_ceiling`]),
 //! which every new look at the card in the pause may lower. In the pause
 //! the budget stands at most at that ceiling ([`Locked::settle`]), so all
 //! the pool's growth is held to the card's room. A map refused after its
@@ -155,6 +156,15 @@ pub const STREAMING_PAUSE: u8 = 1 << 1;
 /// for the next hand-outs of the same wait, and for the title's own
 /// reservations from the pool, without a loan each.
 const LOAN_STEP: u64 = 64 << 20;
+
+/// The least room a look gives the loan ([`loan_ceiling`]) where the card has
+/// figures but stands at or over its target. In Test 41 a 6 GB card (RTX 4050
+/// Laptop) stood over its target in 118 of 120 lines, by 0.5-1.7 GB: with the
+/// card's room alone the loan lent nothing there, and the title's wait held
+/// for 371 frames for a 1.4 MB chunk. One step past the use, once per pause
+/// (later looks only lower the ceiling, [`Locked::pause_ceiling`]) and repaid
+/// after it, is a small part of what the card is over by already.
+const LOAN_FLOOR: u64 = LOAN_STEP;
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -639,12 +649,13 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
 
 /// The most the pool may hold in a streaming pause, at a look at the card:
 /// what it holds and as much more as the card has `room` for under its
-/// target, at most the title's `own` budget, never under `used`. The room
-/// is added to the use, never to the budget: the part of the budget over
-/// the use holds nothing. With no figures (`None`) nothing past `used`.
+/// target, and at least [`LOAN_FLOOR`], at most the title's `own` budget,
+/// never under `used`. The room is added to the use, never to the budget:
+/// the part of the budget over the use holds nothing. With no figures
+/// (`None`) nothing past `used`.
 fn loan_ceiling(used: u64, own: u64, room: Option<u64>) -> u64 {
     let Some(room) = room else { return used };
-    (own.min(used.saturating_add(room)) & !0xFFFF).max(used)
+    (own.min(used.saturating_add(room.max(LOAN_FLOOR))) & !0xFFFF).max(used)
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
@@ -2640,8 +2651,11 @@ mod tests {
         // At most the title's own budget; a use past it is kept.
         assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, Some(2000 * MIB)), 3977 * MIB);
         assert_eq!(loan_ceiling(4000 * MIB, 3977 * MIB, Some(0)), 4000 * MIB);
-        // No room, or no figures: nothing past what is held.
-        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, Some(0)), 1500 * MIB);
+        // A card at or over its target: the floor, one step past what is held
+        // (never past the own budget); no figures: nothing past it.
+        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, Some(0)), 1500 * MIB + LOAN_FLOOR);
+        assert_eq!(loan_ceiling(2600 * MIB, 3977 * MIB, Some(40 * MIB)), 2600 * MIB + LOAN_FLOOR);
+        assert_eq!(loan_ceiling(3950 * MIB, 3977 * MIB, Some(0)), 3977 * MIB);
         assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, None), 1500 * MIB);
     }
 
@@ -2732,23 +2746,30 @@ mod tests {
     /// no figures, nothing lent nor held.
     #[test]
     fn the_cards_room_bounds_the_loan() {
+        // A card over its target (Test 41's 6 GB laptop, 1.4 MB chunk): the
+        // floor lends the chunk, and the pause's growth stops a step past the use.
         let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(0));
         pause.store(STREAMING_PAUSE, Relaxed);
-        assert!(!t.lend(4 * MIB));
-        assert_eq!(t.budget(), 2600 * MIB);
+        assert!(t.lend(1408 * 1024));
+        assert_eq!(t.budget(), 2600 * MIB + LOAN_FLOOR);
+        assert!(!t.lend(LOAN_FLOOR + 0x10000));
         drop((t, _serial));
+        // No figures: nothing lent.
         let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, None);
         pause.store(STREAMING_PAUSE, Relaxed);
         assert!(!t.lend(4 * MIB));
         assert_eq!(t.budget(), 2600 * MIB);
-        // Room for 40 MB: a 64 MB hand-out is refused, a 4 MB one lent up to
-        // the ceiling and no further.
+        // Room for 200 MB: a 256 MB hand-out is refused, a 4 MB one lent up
+        // to the ceiling and no further.
         drop((t, _serial));
-        let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(40 * MIB));
+        let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(200 * MIB));
         pause.store(STREAMING_PAUSE, Relaxed);
-        assert!(!t.lend(64 * MIB));
+        assert!(!t.lend(256 * MIB));
         assert!(t.lend(4 * MIB));
-        assert_eq!(t.budget(), 2640 * MIB);
+        assert_eq!(t.budget(), 2600 * MIB + 4 * MIB + LOAN_STEP);
+        assert!(t.lend(150 * MIB));
+        assert_eq!(t.budget(), 2800 * MIB);
+        assert!(!t.lend(201 * MIB));
         // A budget not lowered never lends.
         drop((t, _serial));
         let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(1024 * MIB));
