@@ -1082,6 +1082,8 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             categories: base + p.categories,
             category_used: base + p.category_used,
             pause: base + p.pause,
+            scenes: base + p.scenes,
+            clock_ms: base + p.clock_ms,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,

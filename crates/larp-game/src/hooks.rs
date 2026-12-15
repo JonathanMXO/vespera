@@ -706,6 +706,11 @@ pub struct StreamPager {
     /// request of kind 2 is the wait for the streaming around a point
     /// (`larp_gpu::pager` `STREAMING_PAUSE`).
     pub pause: usize,
+    /// The title's list of running scenes (a pointer to a count at +0x1C
+    /// and an array of scene pointers at +0x20) and its clock in
+    /// milliseconds, read for the log only (`larp_gpu::pager` `scenewatch`).
+    pub scenes: usize,
+    pub clock_ms: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1500,6 +1505,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232
         // (larpcity/larp #2203; jaxe v2026.12.14.1 has the same).
         pause: 0x744_6278,
+        // Walked each frame at +0x315607D (`mov rax, [0xA9ECAC8]; mov esi,
+        // [rax+1Ch]; mov rdi, [rax+20h]`); the clock, a count of
+        // milliseconds the scenes' waits are timed by (+0x23D5EC, `mov eax,
+        // [0xA943768]; sub eax, [rsi+0AE0h]`).
+        scenes: 0xA9E_CAC8,
+        clock_ms: 0xA94_3768,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,

@@ -147,6 +147,11 @@ pub struct Title {
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
     pub pause: usize,
+    /// The title's list of running scenes (a pointer) and its clock in
+    /// milliseconds (four bytes), read each frame for the log only
+    /// (`scenewatch`); 0: none known.
+    pub scenes: usize,
+    pub clock_ms: usize,
 }
 
 /// The bit of `g_sys_pause_q` held while the title holds the game until
@@ -1367,6 +1372,20 @@ fn retry_stamp(previous: u64, tag: u32, frame: u32, accepted: bool) -> (u64, Opt
 
 pub(crate) mod late;
 mod pausewatch;
+mod scenewatch;
+
+/// Each frame begun, with `LARP_CARD_TIMES`: the title's cutscenes' steps
+/// (`scenewatch`), for the log only.
+pub(crate) fn scenes_frame() {
+    let Some(t) = TITLE.get() else { return };
+    scenewatch::sample(t.scenes, t.clock_ms, || {
+        // SAFETY: the pool's counts and its starved byte, in the title's
+        // image; read without its lock, for the log.
+        unsafe {
+            ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile(), (t.starved as *const u8).read_volatile())
+        }
+    });
+}
 
 /// Successful address-based storage reads only. A read may cover just
 /// part of the sampled chunk; this is not a whole-resource ready signal.
@@ -2005,6 +2024,19 @@ pub(crate) fn line(frames: f64) {
                  those with no refusal in 60 frames, never admitted");
         }
     }
+    if crate::cardzones::times() {
+        let s = scenewatch::window();
+        if !s.is_empty() {
+            tracing::info!(frame = crate::frame::current(), starts = s.starts, forced_starts = s.forced_starts,
+                started_loading = s.started_loading, longest_ready_wait_ms = s.longest_ready_wait_ms,
+                holds = s.holds, holds_let_go = s.holds_let_go, longest_hold_ms = s.longest_hold_ms,
+                section_steps = s.section_steps, section_steps_late = s.section_steps_late,
+                ends = s.ends, ends_unresolved = s.ends_unresolved,
+                "cutscenes per window: starts out of the wait for what a scene needs (forced past the title's 10 s, \
+                 with an event still loading), holds of a playing scene for late data (let go past 5 s), steps to \
+                 another section (past 5 s), ends (before the scene resolved)");
+        }
+    }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
         let blocks = n[OVER_BLOCK..=OVER_LARGE].iter().sum::<u64>();
         tracing::info!(frame = crate::frame::current(), blocks, policy = n[OVER_POLICY],
@@ -2223,7 +2255,7 @@ mod tests {
         let limit = SIX_GB_STREAM_BUDGET;
         TITLE.set(Title {
             lock: 0, lock_fn: noop as *const () as usize, unlock_fn: noop as *const () as usize,
-            used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0, category_used: 0, pause: 0,
+            used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0, category_used: 0, pause: 0, scenes: 0, clock_ms: 0,
         }).unwrap();
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // SAFETY: a test-owned reservation, released after all real blocks.
@@ -2811,6 +2843,8 @@ mod tests {
             categories: 0,
             category_used: 0,
             pause: pause.as_ptr() as usize,
+            scenes: 0,
+            clock_ms: 0,
         }));
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(lowered, Relaxed);
