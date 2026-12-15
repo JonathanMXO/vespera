@@ -190,7 +190,6 @@ static LOANS: AtomicU64 = AtomicU64::new(0);
 /// cleared as it ends.
 static PAUSE_SAID: AtomicU8 = AtomicU8::new(0);
 const SAID_LENT: u8 = 1;
-const SAID_HELD: u8 = 2;
 const SAID_BLIND: u8 = 4;
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
@@ -506,6 +505,7 @@ impl Locked {
                 return false;
             }
             Pause::Held { ceiling, room } => (ceiling, room),
+            Pause::Ready { look, room } => (self.pause_ceiling(look, room), room),
         };
         let Some(to) = loan(self.used(), asked, self.budget(), ceiling) else {
             return false;
@@ -563,12 +563,13 @@ impl Locked {
 
     /// The budget the title sees, kept to its streaming pause, at every
     /// hand-out and release. In the pause, with a lowered budget and
-    /// figures of the card, the budget stands at most at the pause's
-    /// ceiling and never under the use: the card's room bounds all the
-    /// pool's growth in the pause. With no figures it is left as it stands.
-    /// Once the pause is over the budget goes back to the lowered one: at
-    /// once where the pause held it under, with the use where it lent past
-    /// ([`repaid`]).
+    /// figures of the card, an active loan past `lowered` is kept at most
+    /// at the pause's ceiling and never under `lowered` or the use; the
+    /// configured lowered budget (`--stream-budget`) is never slashed
+    /// below itself (a save load or scene transition can enter the pause
+    /// with a low pool use while VRAM is over target). With no figures it
+    /// is left as it stands. Once the pause is over a lent budget steps
+    /// back to the lowered one with the use ([`repaid`]).
     fn settle(&self) -> Pause {
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 {
@@ -602,25 +603,20 @@ impl Locked {
         let Some(room) = room else {
             return Pause::Blind;
         };
-        let ceiling = self.pause_ceiling(look, room);
-        let used = self.used();
-        // In 64 KiB, as every budget: the ceiling down to one, the use up.
-        let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
-        if budget > held {
-            self.set_budget(held);
-            if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
-                tracing::info!(
-                    card_room_mb = mb(room),
-                    "streamed memory: the title holds the game for the streaming around a point with {} MB of its \
-                     pool in use: its budget stands at {} MB in this pause, under the {} MB asked for, so that the \
-                     pool does not grow past the card's room",
-                    mb(used),
-                    mb(held),
-                    mb(lowered)
-                );
+        if budget > lowered {
+            let ceiling = self.pause_ceiling(look, room);
+            let used = self.used();
+            // In 64 KiB, as every budget: the ceiling down to one, the use up,
+            // never below the lowered budget floor.
+            let held = (ceiling & !0xFFFF)
+                .max(lowered)
+                .max(used.saturating_add(0xFFFF) & !0xFFFF);
+            if budget > held {
+                self.set_budget(held);
             }
+            return Pause::Held { ceiling, room };
         }
-        Pause::Held { ceiling, room }
+        Pause::Ready { look, room }
     }
 }
 
@@ -631,8 +627,11 @@ enum Pause {
     Off,
     /// The pause held, with no figures of the card: nothing is lent or held.
     Blind,
-    /// The pause held, with the pool's `ceiling` the budget was held to and
-    /// the card's `room` at its look.
+    /// The pause held, with no active loan past `lowered` yet: `lend()` computes
+    /// the ceiling from `used` only if a hand-out actually exceeds `lowered`.
+    Ready { look: u64, room: u64 },
+    /// The pause held with an active loan past `lowered`, bounded by `ceiling`
+    /// and the card's `room` at its look.
     Held { ceiling: u64, room: u64 },
 }
 
@@ -2790,6 +2789,33 @@ mod tests {
         t.unlend(before);
         assert_eq!(t.budget(), 2600 * MIB);
         assert_eq!(LOANS.load(Relaxed), 0);
+        end_loan_test();
+    }
+
+    /// Test 42 CAL save-load crash: entering `STREAMING_PAUSE` with a freshly
+    /// emptied pool (672 MB used of 2,600 MB) while the card is over target
+    /// (`room = Some(0)`) must never slash the budget below `lowered` (2,600 MB),
+    /// and must still lend `LOAN_FLOOR` if the same pause later reaches 2,600 MB.
+    #[test]
+    fn streaming_pause_never_lowers_budget_below_configured_floor() {
+        let (t, pause, _serial) = loan_title(672 * MIB, 2600 * MIB, Some(0));
+        pause.store(STREAMING_PAUSE, Relaxed);
+        t.settle();
+        assert_eq!(t.budget(), 2600 * MIB, "budget must not be slashed to used + LOAN_FLOOR (736 MB)");
+        assert_eq!(CEILING.load(Relaxed), 0, "ceiling must not latch prematurely while below lowered");
+
+        // As the save loads up to the lowered floor in the same pause, lending past
+        // 2,600 MB still grants LOAN_FLOOR when needed.
+        t.set_used(2600 * MIB);
+        assert!(t.lend(1408 * 1024));
+        assert_eq!(t.budget(), 2600 * MIB + LOAN_FLOOR);
+
+        // If a later look sees less room while an active loan is held, settle clamps
+        // down no further than `lowered` (or `used`).
+        t.set_used(2500 * MIB);
+        crate::cardmem::set_room(Some(0));
+        t.settle();
+        assert_eq!(t.budget(), 2600 * MIB);
         end_loan_test();
     }
 
