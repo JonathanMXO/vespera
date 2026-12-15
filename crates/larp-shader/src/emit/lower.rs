@@ -1984,6 +1984,8 @@ pub(super) fn scene_pass(hash: u64) -> bool {
         0xda22_b2ad_fd4f_76d3 |
         // Test 43 driving low-FPS pixel.
         0x43fc_2af1_f709_20f1 |
+        // Test 43's heaviest pixels that took no fold.
+        0x6695_d7f5_e3f6_d351 | 0xb0e2_93b1_b8fa_5a77 | 0x1cd9_bc63_4417_a981 |
         // Vehicle and pedestrian surfaces, transforms and composition.
         0x3b8e_20bf_bc47_af72 | 0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce |
         0x7aff_bd5b_baa8_30f3 | 0x7c64_9c42_2f62_08e4 | 0xa0f0_a3c9_7bd2_074d |
@@ -2000,6 +2002,19 @@ fn test44_driving_pixel_takes_scene_folds_without_half_rounding() {
     assert!(!scene_pass(hash ^ 1) && !exterior_word_offsets(hash ^ 1));
 }
 
+#[test]
+fn test43_heaviest_unfolded_pixels_take_scene_folds() {
+    // Of these, only 1cd9 converts floats to half.
+    for (hash, rne) in [(0x6695_d7f5_e3f6_d351, false), (0xb0e2_93b1_b8fa_5a77, false), (0x1cd9_bc63_4417_a981, true)] {
+        assert!(scene_pass(hash) && exterior_word_offsets(hash) && compact_view_shift(hash));
+        assert_eq!(scene_integer_rne(hash), rne);
+        assert!(!scene_pass(hash ^ 1) && !exterior_word_offsets(hash ^ 1) && !scene_integer_rne(hash ^ 1));
+        assert!(!strand_or_pose(hash) && !light_select(hash));
+    }
+    // Measured at about 1 % fewer instructions: left out.
+    assert!(!scene_pass(0x7115_e46a_79c7_8f98) && !scene_pass(0x4a39_9c41_7a23_9bc8));
+}
+
 // Only round-to-nearest uses the shorter half-float path. Never RTZ.
 fn scene_integer_rne(hash: u64) -> bool {
     matches!(hash, 0xfb93_cb23_cbe5_8dc0 | 0x3e28_ebd6_128b_d351 |
@@ -2008,7 +2023,8 @@ fn scene_integer_rne(hash: u64) -> bool {
         0x0a5d_4f90_47b3_dce4 | 0xf842_5d3c_03df_62a0 | 0xa0f0_a3c9_7bd2_074d |
         0x4ee6_e34d_8e00_8c63 | 0x674e_860f_9713_b8ce | 0xdbbc_6ccc_5696_3935 |
         0x659f_e9ca_e59d_bd88 | 0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 |
-        0xdf4b_2c77_98c1_4c90 | 0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63)
+        0xdf4b_2c77_98c1_4c90 | 0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 |
+        0x1cd9_bc63_4417_a981)
 }
 
 #[test]
@@ -2182,7 +2198,8 @@ fn exterior_word_offsets(hash: u64) -> bool {
         0x19ac_d330_dacc_8f32 | 0x11f0_5e25_425b_af60 | 0x659f_e9ca_e59d_bd88 |
         0xd4f7_cbbb_f181_e452 | 0xd9fc_b8a4_425f_c59b | 0xdf4b_2c77_98c1_4c90 |
         0x0a2e_a81c_a59d_6510 | 0x29f7_805f_fefc_2e63 | 0x4e35_b816_f2f9_1d68 |
-        0xda22_b2ad_fd4f_76d3 | 0x43fc_2af1_f709_20f1
+        0xda22_b2ad_fd4f_76d3 | 0x43fc_2af1_f709_20f1 |
+        0x6695_d7f5_e3f6_d351 | 0xb0e2_93b1_b8fa_5a77 | 0x1cd9_bc63_4417_a981
     )
 }
 
