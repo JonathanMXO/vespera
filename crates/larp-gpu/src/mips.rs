@@ -300,6 +300,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+mod ghosts;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -776,9 +778,19 @@ pub(crate) fn take() -> (Vec<Op>, Option<u64>) {
         view = queued.retire_stamps(ready.len(), ready.iter().position(|op| matches!(op, Op::Shows { .. })));
         BACKLOG.fetch_max(waiting, Relaxed);
         PLANNED.fetch_add(spent, Relaxed);
+        // Frames whose drains left copies for later (the frame's limit).
+        if waiting != 0 && LIMITED_AT.swap(frame, Relaxed) != frame {
+            LIMITED_FRAMES.fetch_add(1, Relaxed);
+        }
     }
     (ready, view)
 }
+
+/// The frame last counted in [`LIMITED_FRAMES`], and the frames since the
+/// last line whose drains left copies waiting ([`COPIES_A_FRAME`] or a
+/// quarter of a backlog): how long the limit, not the card, held copies.
+static LIMITED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static LIMITED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 static HEAD_AGE: AtomicU64 = AtomicU64::new(0);
 static VIEW_AGE: AtomicU64 = AtomicU64::new(0);
@@ -2056,6 +2068,8 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            // Diagnostics only: whether it was a kept one dropped (`ghosts`).
+            let _ = ghosts::missed(ghosts::hash(name.path, name.index, name.first), crate::frame::current());
             return None;
         };
         if s.key != *key {
@@ -2307,6 +2321,7 @@ impl Store {
         }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        ghosts::dropped(ghosts::hash(name.path, name.index, name.first), frame, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -4505,9 +4520,19 @@ pub(crate) fn line(frames: f64) {
         let planned = PLANNED.swap(0, Relaxed);
         let sent = SENT.swap(0, Relaxed);
         let views = VIEW_CHANGES.swap(0, Relaxed);
-        if planned | sent | views | max_waiting | head_frames | refresh_frames != 0 {
-            tracing::info!(head_frames, refresh_frames, max_waiting, planned, sent, views,
+        let limited_frames = LIMITED_FRAMES.swap(0, Relaxed);
+        if planned | sent | views | max_waiting | head_frames | refresh_frames | limited_frames != 0 {
+            tracing::info!(head_frames, refresh_frames, max_waiting, planned, sent, views, limited_frames,
                 "mip queue: peak ages, peak copies left, copies planned/sent and view changes this interval");
+        }
+        let g = ghosts::window();
+        if g != ghosts::Window::default() {
+            let [within_1s, within_10s, within_60s, later] = g.again;
+            tracing::info!(not_found = g.missed, kept_dropped = g.dropped, kept_dropped_mb = g.dropped_kib >> 10,
+                asked_again_1s = within_1s, asked_again_10s = within_10s, asked_again_60s = within_60s,
+                asked_again_later = later, asked_again_mb = g.again_kib >> 10,
+                "mip kept textures: names not found this interval, kept ones dropped for the card's memory, and \
+                 dropped ones asked for again (read, detiled and copied again) by how long after");
         }
     }
     #[cfg(feature = "diagnostics")]
