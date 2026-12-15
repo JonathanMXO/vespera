@@ -1316,6 +1316,11 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too, as
+    // [`our_write`]'s do (larpcity/larp #6653): a file or storage read
+    // ([`kernel_wrote`]) or a title copy carried out in memory ([`writing`])
+    // into the fed graphics heap otherwise left the card's copy stale.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -2074,6 +2079,32 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod tests {
+    /// File and storage reads ([`kernel_wrote`]) and title copies carried out
+    /// in memory ([`writing`]) into the fed graphics heap reach it, as our own
+    /// writes do; a write outside it does not (larpcity/larp #6653). With the
+    /// heap's range known and no heap made yet, an announcement that reaches
+    /// the feed is counted dropped.
+    #[test]
+    fn title_writes_of_ours_reach_the_fed_heap() {
+        let heap = vec![0u8; 64 << 10].leak();
+        let decoy = vec![0u8; 4 << 10].leak();
+        let start = heap.as_ptr() as usize;
+        let _range = crate::heapfeed::test_range(start, start + heap.len());
+        let dropped = crate::heapfeed::test_dropped;
+
+        let before = dropped();
+        kernel_write_begins(decoy.as_ptr() as usize, decoy.len());
+        kernel_wrote(decoy.as_ptr() as usize, decoy.len());
+        assert_eq!(dropped(), before, "a write outside the fed heap reached it");
+
+        kernel_write_begins(start + 0x100, 0x80);
+        kernel_wrote(start + 0x100, 0x80);
+        assert_eq!(dropped(), before + 1, "a file read into the fed heap did not reach it");
+
+        drop(writing(start + 0x400, 0x40));
+        assert_eq!(dropped(), before + 2, "a title copy into the fed heap did not reach it");
+    }
+
     use super::*;
 
     fn empty_guards() -> Guards {

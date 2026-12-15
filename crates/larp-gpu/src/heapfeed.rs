@@ -139,6 +139,30 @@ pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
 
+/// The heap's range set to `[start, end)` and the hooks in, with no heap made,
+/// until what this returns is dropped (no test of the library else sets them).
+#[cfg(test)]
+pub(crate) fn test_range(start: usize, end: usize) -> impl Drop {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RANGE[0].store(0, Ordering::Release);
+            RANGE[1].store(0, Ordering::Release);
+            HOOKED.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let reset = Reset(HOOKED.swap(true, Ordering::Relaxed));
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    reset
+}
+
+/// Announcements dropped as no heap was made ([`written`]).
+#[cfg(test)]
+pub(crate) fn test_dropped() -> u64 {
+    COUNTS[DROPPED].load(Ordering::Relaxed)
+}
+
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
@@ -1043,8 +1067,9 @@ fn write_unlocked(lock: &Mutex<Feed>, done: &Condvar, start: usize, from: usize,
 
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
 /// a title list writes when it has run, what a card wrote put back, a title
-/// copy carried out in memory: `crate::watch::our_write`,
-/// `crate::queue::Written`): what of it lies in the fed heap goes up to the
+/// copy carried out in memory, a file or storage read into it:
+/// `crate::watch::our_write`, `crate::watch::writing`,
+/// `crate::watch::kernel_wrote`, `crate::queue::Written`): what of it lies in the fed heap goes up to the
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
