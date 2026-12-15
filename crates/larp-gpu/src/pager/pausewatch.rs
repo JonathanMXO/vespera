@@ -135,20 +135,50 @@ impl Window {
     }
 }
 
-/// The frame of the latest refusal of each sampled map (`super::RETRIES`'
+/// The categories whose use stands at or over a budget not zero (bit `i` for
+/// category `i`): those the title's fit thins (it marks one under its budget
+/// with `used < budget`). Its own count adds loads not yet in and takes
+/// releases not yet out, which the log cannot see.
+pub(super) fn over_mask(used: &[u64], budget: &[u64]) -> u16 {
+    used.iter()
+        .zip(budget)
+        .take(16)
+        .enumerate()
+        .filter(|&(_, (&u, &b))| b != 0 && u >= b)
+        .fold(0, |m, (i, _)| m | 1 << i)
+}
+
+/// Each category's use as a percentage of its budget, `-` for a budget of
+/// zero, comma separated.
+pub(super) fn fill(used: &[u64], budget: &[u64]) -> String {
+    used.iter()
+        .zip(budget)
+        .map(|(&u, &b)| if b == 0 { "-".to_owned() } else { (u128::from(u) * 100 / u128::from(b)).to_string() })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The frame of the latest refusal of each sampled shape (`super::RETRIES`'
 /// slots), 0 once it was counted as given up.
+///
+/// A slot is no single request: the title hands its pager a resource map
+/// that lives on the stack of the caller (`+0x501_4330`, `[rsp+0x20]`), the
+/// same address for every request a thread makes from there. So a slot
+/// follows requests of one call site and one shape (size, slots, chunks),
+/// one after another: an open wait is the time since one of them was first
+/// refused, and given up means none of that shape was refused again.
 static LAST_REFUSED: [AtomicU32; 4096] = [const { AtomicU32::new(0) }; 4096];
-/// The pause bytes seen at a sampled map's refusals, or'ed from its first.
+/// The pause bytes seen at a sampled shape's refusals, or'ed from its first.
 static SEEN_REFUSED: [AtomicU8; 4096] = [const { AtomicU8::new(0) }; 4096];
 
-/// Silence after which a sampled map refused and never admitted is counted
-/// as given up by the title.
+/// Silence after which a sampled shape refused and never admitted since is
+/// counted as given up.
 pub(super) const GIVEN_UP_FRAMES: u32 = 60;
 /// The age from which a sampled map still refused counts as a long wait,
 /// as the admissions line's (30 frames).
 pub(super) const LONG_FRAMES: u32 = 30;
 
-/// A sampled map in `slot` refused at `frame` with the pause byte `byte`;
+/// A sampled shape in `slot` refused at `frame` with the pause byte `byte`;
 /// `first`: its first refusal (a new wait in the slot).
 pub(super) fn sample_refused(slot: usize, frame: u32, byte: u8, first: bool) {
     LAST_REFUSED[slot].store(frame.max(1), Relaxed);
@@ -159,12 +189,12 @@ pub(super) fn sample_refused(slot: usize, frame: u32, byte: u8, first: bool) {
     }
 }
 
-/// The pause bytes seen at the refusals of the sampled map in `slot`.
+/// The pause bytes seen at the refusals of the sampled shape in `slot`.
 pub(super) fn sample_seen(slot: usize) -> u8 {
     SEEN_REFUSED[slot].load(Relaxed)
 }
 
-/// Sampled maps whose wait is still open at `now`: refused within
+/// Sampled shapes whose wait is still open at `now`: refused within
 /// [`GIVEN_UP_FRAMES`] and waiting [`LONG_FRAMES`] or more (`long`, with the
 /// oldest's age `oldest`), and those silent longer and never admitted
 /// (`given_up`, each counted once).
@@ -176,7 +206,7 @@ pub(super) struct Open {
     pub given_up_long: u64,
 }
 
-/// `stamps`: the sampled maps' slots (`super::RETRIES`: the tag above, the
+/// `stamps`: the sampled shapes' slots (`super::RETRIES`: the tag above, the
 /// first refusal's frame below; 0 when none waits).
 pub(super) fn open(stamps: &[AtomicU64], now: u32) -> Open {
     let mut o = Open::default();
@@ -231,6 +261,17 @@ mod tests {
         assert_eq!(class(0x80), OTHER);
         assert_eq!(class(super::super::STREAMING_PAUSE), STREAMING);
         assert_eq!(class(super::super::STREAMING_PAUSE | 1), STREAMING);
+    }
+
+    #[test]
+    fn categories_at_their_budget_are_marked_and_filled() {
+        const M: u64 = 1 << 20;
+        // B L62's lowered budgets (rounded) with uses around them.
+        let budget = [672 * M, 62 * M, 65 * M, 52 * M, 65 * M, 10 * M, 5 * M, 10 * M, M / 2, 0];
+        let used = [700 * M, 31 * M, 65 * M, 0, 64 * M, 10 * M, 6 * M, 0, M / 2, 3 * M];
+        assert_eq!(over_mask(&used, &budget), 0b1_0110_0101);
+        assert_eq!(fill(&used, &budget), "104,50,100,0,98,100,120,0,100,-");
+        assert_eq!(over_mask(&[0; 10], &[0; 10]), 0);
     }
 
     #[test]

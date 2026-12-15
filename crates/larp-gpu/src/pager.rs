@@ -139,6 +139,10 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// The use of each of those categories ([`CATEGORIES`] counts of eight
+    /// bytes, the pair the title's fit compares with the budgets), read for
+    /// the log only (`pausewatch`); 0: none known.
+    pub category_used: usize,
     /// `g_sys_pause_q`, the title's pause reasons (a byte), of which
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
@@ -1904,6 +1908,20 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// The title's categories' use and budgets, in bytes, for the log (all zero
+/// where their use is not known).
+fn category_use() -> ([u64; CATEGORIES], [u64; CATEGORIES]) {
+    let t = title();
+    if t.category_used == 0 || t.categories == 0 {
+        return ([0; CATEGORIES], [0; CATEGORIES]);
+    }
+    // SAFETY: the title's two arrays of ten counts, eight bytes each in its
+    // image; read without its lock, for the log (an aligned word is read
+    // whole).
+    let read = |at: usize| std::array::from_fn(|i| unsafe { ((at + i * 8) as *const u64).read_volatile() });
+    (read(t.category_used), read(t.categories))
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1927,17 +1945,22 @@ pub(crate) fn line(frames: f64) {
         }
         let w = pausewatch::window();
         let open = pausewatch::open(&RETRIES, crate::frame::current() as u32);
-        if !w.is_empty() || open != pausewatch::Open::default() {
+        let (used, budgets) = category_use();
+        let at_budget = pausewatch::over_mask(&used, &budgets);
+        if !w.is_empty() || open != pausewatch::Open::default() || at_budget != 0 {
             let [refused_no_pause, refused_streaming_pause, refused_other_pause] = w.refused;
             let [lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling] = w.lends;
             tracing::info!(frame = crate::frame::current(),
                 pause_now = %format_args!("{:#04x}", w.now), pause_changes = w.changes,
                 refused_no_pause, refused_streaming_pause, refused_other_pause,
                 lend_off, lend_blind, lend_fits, lend_lent, lend_over_ceiling,
-                sampled_open_long = open.long, sampled_open_oldest = open.oldest,
-                sampled_given_up = open.given_up, sampled_given_up_long = open.given_up_long,
+                categories_at_budget = %format_args!("{at_budget:#05x}"),
+                category_fill_pct = %pausewatch::fill(&used, &budgets),
+                sampled_shapes_open_long = open.long, sampled_shapes_open_oldest = open.oldest,
+                sampled_shapes_given_up = open.given_up, sampled_shapes_given_up_long = open.given_up_long,
                 "stream map pause per window: budget refusals by the title's pause reasons, loan decisions, \
-                 sampled waits still open (30 frames or more) and given up (no refusal in 60 frames, never admitted)");
+                 categories at their budget, sampled call-site shapes still refused after 30 frames or more and \
+                 those with no refusal in 60 frames, never admitted");
         }
     }
     if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
@@ -2158,7 +2181,7 @@ mod tests {
         let limit = SIX_GB_STREAM_BUDGET;
         TITLE.set(Title {
             lock: 0, lock_fn: noop as *const () as usize, unlock_fn: noop as *const () as usize,
-            used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0, pause: 0,
+            used: word(limit), budget: word(limit), starved: word(0), peak: word(limit), categories: 0, category_used: 0, pause: 0,
         }).unwrap();
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // SAFETY: a test-owned reservation, released after all real blocks.
@@ -2744,6 +2767,7 @@ mod tests {
             starved: Box::leak(Box::new(AtomicU8::new(0))).as_ptr() as usize,
             peak: word(0),
             categories: 0,
+            category_used: 0,
             pause: pause.as_ptr() as usize,
         }));
         OWN.store(3977 * MIB, Relaxed);

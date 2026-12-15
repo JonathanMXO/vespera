@@ -697,6 +697,9 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// The use of each of those ten categories (eight bytes each), the pair
+    /// the title's fit compares with their budgets; read for the log only.
+    pub category_used: usize,
     /// `g_sys_pause_q`: the title's pause reasons, a byte. Under its own
     /// lock `sys_pause_update_q` holds bit 0 while a pause request of kind 1
     /// is held, bit 1 while one of kind 2 is; the one site that makes a
@@ -1489,6 +1492,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        // The getter at +0x4FD_51B0 (`lea rdx, [0x9C3E120]; mov rax, [rdx +
+        // rax*8]`), beside the budgets' at +0x509_7550; the fit at
+        // +0x3E4_39F0 compares one with the other for each of ten.
+        category_used: 0x9C3_E120,
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232
         // (larpcity/larp #2203; jaxe v2026.12.14.1 has the same).
