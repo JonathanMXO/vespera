@@ -25,7 +25,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The general registers as the thunk saved them, lowest address first;
@@ -96,10 +98,30 @@ fn after_code(after: usize) -> Vec<u8> {
 
 /// Our code on a fresh page near `near_to`, made executable.
 fn place(near_to: usize, code: &[u8]) -> Result<usize> {
-    if code.len() > 4096 {
-        bail!("hook thunk too large");
-    }
+    place_stub_with(near_to, |_| Ok(code.to_vec()))
+}
+
+/// Allocates a fresh page within `rel32` reach of `near_to`, builds the stub
+/// with its exact base address, copies it in, marks the page execute-read and
+/// flushes the instruction cache.
+pub fn place_stub_with(
+    near_to: usize,
+    build: impl FnOnce(usize) -> std::result::Result<Vec<u8>, String>,
+) -> Result<usize> {
     let page = crate::tls::near(near_to, 0)?;
+    let code = match build(page as usize) {
+        Ok(c) if c.len() <= 4096 => c,
+        Ok(_) => {
+            // SAFETY: fresh allocation from `tls::near` not yet made executable.
+            unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+            bail!("hook thunk too large");
+        }
+        Err(e) => {
+            // SAFETY: fresh allocation from `tls::near` not yet made executable.
+            unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+            bail!("{e}");
+        }
+    };
     // SAFETY: a fresh writable page of ours, 4096 bytes.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
     let mut old = 0;
@@ -112,6 +134,18 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
         FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
     }
     Ok(page as usize)
+}
+
+/// Encodes `jmp rel32` from `site` to `target`, padded with `0x90` NOPs to
+/// `pad_to` bytes (`pad_to >= 5`).
+pub fn encode_jmp_rel32(site: usize, target: usize, pad_to: usize) -> Result<Vec<u8>> {
+    if pad_to < 5 {
+        bail!("jump site of {pad_to} bytes has no room for jmp rel32");
+    }
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(site + 5, target)?);
+    jump.resize(pad_to, 0x90);
+    Ok(jump)
 }
 
 /// Writes `bytes` over the code at `at`.

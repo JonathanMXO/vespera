@@ -1297,6 +1297,10 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// Asymmetric hysteresis patches in the title's stream-fit adjusters
+    /// (owners `+0x3E44E5B`/`+0x3E44955` and category 1 `+0x1195BF8`/`+0x1195C4E`),
+    /// reading live margins written by `larp_gpu::pager`.
+    pub fit_margin: Option<FitMargin>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2037,7 +2041,73 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    fit_margin: Some(FitMargin {
+        // Verified against larp-image-b99f876b74d4a77f.dll:
+        // +0x3E44E5B: mov r12, rax; mov qword ptr [rsp+58h], 0 (before +0x3E44E67).
+        owner_up_rva: 0x3E4_4E5B,
+        owner_up_bytes: [0x49, 0x89, 0xC4, 0x48, 0xC7, 0x44, 0x24, 0x58, 0x00, 0x00, 0x00, 0x00],
+        owner_up_resume: 0x3E4_4E67,
+        // +0x3E44FB8: mov ebp, edi -- the title's own stop when a raise does not fit
+        // (`+0x3E44ED9: cmp edi, [rsp+28h]; jbe +0x3E44FB8`).
+        owner_up_exit: 0x3E4_4FB8,
+        // +0x3E44955: cmp ebp, ebx; jne +0x3E449A7; lea rbx, [rsp+2Ch].
+        owner_nocascade_rva: 0x3E4_4955,
+        owner_nocascade_bytes: [0x39, 0xDD, 0x75, 0x4E, 0x48, 0x8D, 0x5C, 0x24, 0x2C],
+        owner_nocascade_cascade: 0x3E4_495E,
+        owner_nocascade_exit: 0x3E4_49A7,
+        // +0x1195BF8: mov byte ptr [r13+25h], dl (NOP'd; restore moves to stub_cat1).
+        cat1_nop_rva: 0x119_5BF8,
+        cat1_nop_bytes: [0x41, 0x88, 0x55, 0x25],
+        // +0x1195C4E: cmp qword ptr [rsp+28h], rsi; jbe +0x1195D89.
+        cat1_cmp_rva: 0x119_5C4E,
+        cat1_cmp_bytes: [0x48, 0x39, 0x74, 0x24, 0x28, 0x0F, 0x86, 0x30, 0x01, 0x00, 0x00],
+        cat1_loop2: 0x119_5C59,
+        cat1_done: 0x119_5D89,
+        // Global pointer loaded at +0x1195BD2 (`mov rdi, [0x8570218]`).
+        cat1_table_ptr: 0x857_0218,
+    }),
 }];
+
+/// Asymmetric hysteresis patch sites in the title's stream-fit adjusters
+/// (`crate::margin`): owners (`0x3E44D50` + `0x3E44840`) and category 1
+/// (`0x1195B70`). Lowering thresholds stay unchanged (`available < 0` and
+/// `sum > budget`); raising / restoring requires clearing a live margin read
+/// from `larp_gpu::pager::margin_state()`.
+#[derive(Debug, Clone, Copy)]
+pub struct FitMargin {
+    /// `+0x3E44E5B` (12 B): `mov r12, rax; mov qword ptr [rsp+58h], 0` before
+    /// `+0x3E44E67` (`sub rdx, r14; jle +0x3E44E96`).
+    pub owner_up_rva: usize,
+    pub owner_up_bytes: [u8; 12],
+    /// `+0x3E44E67`: normal continuation when a raise is allowed (or `delta <= 0`).
+    pub owner_up_resume: usize,
+    /// `+0x3E44FB8` (`mov ebp, edi`): the title's own exit when a raise does not
+    /// fit. Held at `begin`, the epilogue then writes the bucket reached
+    /// (`+0x3E44FE9`), which the caller's cascade (`+0x3E44963`, next bucket from
+    /// `+0x3E44A00`) needs to move on; `+0x3E44FBA` skipped that write and the
+    /// cascade asked for the same bucket without end (Test 44's freezes).
+    pub owner_up_exit: usize,
+    /// `+0x3E44955` (9 B): `cmp ebp, ebx; jne +0x3E449A7; lea rbx, [rsp+2Ch]`.
+    pub owner_nocascade_rva: usize,
+    pub owner_nocascade_bytes: [u8; 9],
+    /// `+0x3E4495E`: original cascade into `0x3E44A00` on real deficit.
+    pub owner_nocascade_cascade: usize,
+    /// `+0x3E449A7`: function epilogue when no real deficit exists.
+    pub owner_nocascade_exit: usize,
+    /// `+0x1195BF8` (4 B): `mov byte ptr [r13+25h], dl` (replaced by 4x NOP).
+    pub cat1_nop_rva: usize,
+    pub cat1_nop_bytes: [u8; 4],
+    /// `+0x1195C4E` (11 B): `cmp qword ptr [rsp+28h], rsi; jbe +0x1195D89`.
+    pub cat1_cmp_rva: usize,
+    pub cat1_cmp_bytes: [u8; 11],
+    /// `+0x1195C59`: Loop 2 entry (`sum > budget`, after restoring caps).
+    pub cat1_loop2: usize,
+    /// `+0x1195D89`: Loop 3 entry (skip Loop 2; restored in Regime 1, held in Regime 2).
+    pub cat1_done: usize,
+    /// `+0x8570218`: global pointer to the category 1 entry table (`0x28`-byte entries;
+    /// `+0x25` = current cap, `+0x26` = max cap).
+    pub cat1_table_ptr: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
