@@ -43,18 +43,42 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// [`audio_output_mode`] saw it.
 static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What to say of a change of the title's mode without an audio output.
+#[derive(Debug, PartialEq, Eq)]
+enum AudioOutputSaid {
+    Nothing,
+    /// It gave its output up in play: a warning.
+    Lost,
+    /// It gave it up while being ended: its suspend lets the device go
+    /// (every quit from the F10 menu in Tests 44 and 45 warned of it).
+    LeftAtEnd,
+    Back,
+}
+
+fn audio_output_said(on: bool, was: bool, ending: bool) -> AudioOutputSaid {
+    match (on, was) {
+        (true, false) if ending => AudioOutputSaid::LeftAtEnd,
+        (true, false) => AudioOutputSaid::Lost,
+        (false, true) => AudioOutputSaid::Back,
+        _ => AudioOutputSaid::Nothing,
+    }
+}
+
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
-        tracing::warn!(
+    match audio_output_said(on, was, larp_hle::modules::lifecycle::ending()) {
+        AudioOutputSaid::Lost => tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
-    } else if !on && was {
-        tracing::info!("audio: the title has an output again");
+        ),
+        AudioOutputSaid::LeftAtEnd => {
+            tracing::info!("audio: the title let its output go as it ends")
+        }
+        AudioOutputSaid::Back => tracing::info!("audio: the title has an output again"),
+        AudioOutputSaid::Nothing => {}
     }
 }
 
@@ -2800,7 +2824,16 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{AudioOutputSaid, audio_output_said, map_upscaler_mode};
+
+    #[test]
+    fn losing_the_audio_output_warns_in_play_but_not_as_the_title_ends() {
+        assert_eq!(audio_output_said(true, false, false), AudioOutputSaid::Lost);
+        assert_eq!(audio_output_said(true, false, true), AudioOutputSaid::LeftAtEnd);
+        assert_eq!(audio_output_said(false, true, false), AudioOutputSaid::Back);
+        assert_eq!(audio_output_said(true, true, false), AudioOutputSaid::Nothing);
+        assert_eq!(audio_output_said(false, false, true), AudioOutputSaid::Nothing);
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
