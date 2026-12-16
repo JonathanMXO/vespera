@@ -17876,14 +17876,23 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 struct Borderless {
     /// `LARP_BORDERLESS_EXACT`: always cover the whole monitor.
     exact: bool,
-    /// A swap chain bigger than the monitor, or `LARP_NO_TEARING` /
-    /// `LARP_BORDERLESS_COMPOSED`.
+    /// A swap chain bigger than the monitor, or `LARP_BORDERLESS_COMPOSED`
+    /// ([`Borderless::composed`]).
     composed: bool,
     /// Running under Wine ([`on_wine`]).
     wine: bool,
 }
 
 impl Borderless {
+    /// Whether the window should stay in Composed Flip: a swap chain bigger
+    /// than the monitor, or `LARP_BORDERLESS_COMPOSED` (`on` says whether a
+    /// switch is set). Not `LARP_NO_TEARING`: without the tearing flag a
+    /// flip-model present waits for the refresh in either flip mode, and the
+    /// pixel left off showed the desktop as a line under the picture.
+    fn composed(oversized: bool, on: impl Fn(&str) -> bool) -> bool {
+        oversized || on("LARP_BORDERLESS_COMPOSED")
+    }
+
     /// Whether the window stays a pixel short of its monitor (and topmost)
     /// so that DWM keeps it in Composed Flip. Never under Wine: there is no
     /// DWM, and winex11 marks a window full-screen
@@ -17933,7 +17942,8 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
+        // dimensions (or opted in via LARP_BORDERLESS_COMPOSED=1; LARP_NO_TEARING
+        // alone covers the monitor, see [`Borderless::composed`]),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
@@ -17943,9 +17953,7 @@ fn switch_borderless(hwnd: HWND) {
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
+        let composed = Borderless::composed(OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), env_on);
         let short = Borderless {
             exact: env_on("LARP_BORDERLESS_EXACT"),
             composed,
@@ -18121,6 +18129,16 @@ mod borderless_tests {
         assert!(short(false, true, false));
         assert!(!short(false, false, false));
         assert!(!short(true, true, false));
+    }
+
+    #[test]
+    fn no_tearing_alone_covers_the_whole_monitor() {
+        // Test 46: with vertical sync on, the pixel left off showed the
+        // desktop as a line under the picture.
+        assert!(!Borderless::composed(false, |name| name == "LARP_NO_TEARING"));
+        assert!(Borderless::composed(false, |name| name == "LARP_BORDERLESS_COMPOSED"));
+        assert!(Borderless::composed(true, |_| false));
+        assert!(!Borderless::composed(false, |_| false));
     }
 
     #[test]
