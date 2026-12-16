@@ -384,6 +384,8 @@
         "menu.when.now": "teraz",
         "menu.when.reset": "teraz, z resetem",
         "menu.when.start": "nast. start",
+        "overlay.cache_done": "Pamięć potoków jest gotowa.",
+        "overlay.cache_done_restart": "Dla najlepszej wydajności wyjdź przez F10 i uruchom grę ponownie.",
         "overlay.compiling_pipelines": "Kompilacja shaderów",
         "overlay.fg_low_base": "Generowanie {0}x przy ~{1} prawdziwych FPS: możliwe smugi w ruchu",
         "overlay.fg_low_base_hint": "Czystszy obraz: 2x lub lżejszy tryb DLSS (F10)",

@@ -1871,6 +1871,34 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// The pipelines were made anew while the title waited (no cache to load them from: a first run,
+/// or a new driver or translator): when the last of them is made, [`first_run_done`] says once
+/// that a new start plays better.
+static FIRST_RUN: AtomicBool = AtomicBool::new(false);
+
+/// How long the word of [`first_run_done`] stays on screen.
+const FIRST_RUN_WORD_MS: u64 = 20_000;
+
+/// Every pipeline of a first run is made (at the end of the start's, or of the background ones
+/// after it): once, a word on screen that the cache is complete and that a new start (F10, quit,
+/// start again) plays better. The first run's process still carries what making them took: the
+/// translations' memory, the driver's compiler and its cache's views mapped (`crate::drivercache`),
+/// and the pieces of the pools freed under the title's load; a new start loads every pipeline
+/// from the cache and has none of it.
+fn first_run_done() {
+    if !FIRST_RUN.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!("pipelines: a first run's pipelines are all made; said on screen that a new start plays better");
+    crate::overlay::notice(
+        &[
+            larp_core::i18n::text("overlay.cache_done").to_owned(),
+            larp_core::i18n::text("overlay.cache_done_restart").to_owned(),
+        ],
+        FIRST_RUN_WORD_MS,
+    );
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1898,6 +1926,9 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
     let background = BACKGROUND_WAITING.load(Ordering::Relaxed);
+    if background == 0 {
+        first_run_done();
+    }
     if background != 0 {
         tracing::info!(
             background,
@@ -2065,6 +2096,9 @@ fn progress() {
             // whole output's upload.
             if hold {
                 let first_run = !loading_cache;
+                if first_run {
+                    FIRST_RUN.store(true, Ordering::Relaxed);
+                }
                 let minutes_left = first_run
                     .then(|| {
                         let (at, from) = rate_samples.front().copied().unwrap_or((Instant::now(), made));
@@ -2514,6 +2548,7 @@ fn background_finished() {
     AVAILABLE.notify_one();
     if making == 0 && BACKGROUND_WAITING.load(Ordering::Relaxed) == 0 {
         tracing::info!(made, "pipelines: the background ones are all made, their blobs are on disk for their first draws");
+        first_run_done();
     }
 }
 
@@ -3151,6 +3186,22 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_run_says_once_that_a_new_start_plays_better() {
+        // Not a first run: nothing said.
+        FIRST_RUN.store(false, Ordering::Relaxed);
+        first_run_done();
+        assert!(!crate::overlay::shown() || !FIRST_RUN.load(Ordering::Relaxed));
+        // A first run: said at the first end, and the word is not owed again.
+        FIRST_RUN.store(true, Ordering::Relaxed);
+        first_run_done();
+        assert!(!FIRST_RUN.load(Ordering::Relaxed));
+        // Every language has the two lines.
+        for key in ["overlay.cache_done", "overlay.cache_done_restart"] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

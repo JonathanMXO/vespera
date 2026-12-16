@@ -387,6 +387,8 @@
         "menu.when.now": "сразу",
         "menu.when.reset": "сразу, сброс",
         "menu.when.start": "перезапуск",
+        "overlay.cache_done": "Кэш конвейеров готов.",
+        "overlay.cache_done_restart": "Для лучшей производительности выйдите через F10 и запустите игру заново.",
         "overlay.compiling_pipelines": "Компиляция шейдеров",
         "overlay.fg_low_base": "Генерация {0}x при ~{1} реальных FPS: в движении возможны шлейфы",
         "overlay.fg_low_base_hint": "Чище картинка: 2x или более лёгкий режим DLSS (F10)",

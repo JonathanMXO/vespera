@@ -385,6 +385,8 @@
         "menu.when.now": "now",
         "menu.when.reset": "now, resets",
         "menu.when.start": "next start",
+        "overlay.cache_done": "The pipeline cache is complete.",
+        "overlay.cache_done_restart": "For the best performance, quit from F10 and start the game again.",
         "overlay.compiling_pipelines": "Compiling pipelines",
         "overlay.fg_low_base": "Frame generation {0}x from ~{1} real fps: moving edges may smear",
         "overlay.fg_low_base_hint": "Cleaner picture: 2x, or a lighter DLSS mode (F10)",

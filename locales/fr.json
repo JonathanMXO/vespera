@@ -388,6 +388,8 @@
         "menu.when.now": "immédiat",
         "menu.when.reset": "immédiat(reset)",
         "menu.when.start": "proch. lanc.",
+        "overlay.cache_done": "Le cache des pipelines est complet.",
+        "overlay.cache_done_restart": "Pour de meilleures performances, quitte depuis F10 et relance le jeu.",
         "overlay.compiling_pipelines": "Compilation des pipelines",
         "overlay.fg_low_base": "Génération {0}x à ~{1} FPS réels : traînées possibles en mouvement",
         "overlay.fg_low_base_hint": "Image plus nette : 2x ou un mode DLSS plus léger (F10)",

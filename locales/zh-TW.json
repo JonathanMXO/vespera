@@ -387,6 +387,8 @@
         "menu.when.now": "立即生效",
         "menu.when.reset": "立即生效(重置)",
         "menu.when.start": "下次啟動",
+        "overlay.cache_done": "管線快取已完成。",
+        "overlay.cache_done_restart": "為獲得最佳效能，請透過 F10 退出並重新啟動遊戲。",
         "overlay.compiling_pipelines": "正在編譯管線",
         "overlay.fg_low_base": "影格生成 {0}x，實際約 {1} FPS：移動時可能出現拖影",
         "overlay.fg_low_base_hint": "畫面更乾淨：改用 2x 或更輕的 DLSS 模式（F10）",

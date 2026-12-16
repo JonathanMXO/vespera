@@ -388,6 +388,8 @@
         "menu.when.now": "sofort",
         "menu.when.reset": "sofort(Reset)",
         "menu.when.start": "nächster Start",
+        "overlay.cache_done": "Der Pipeline-Cache ist vollständig.",
+        "overlay.cache_done_restart": "Für die beste Leistung über F10 beenden und das Spiel neu starten.",
         "overlay.compiling_pipelines": "Kompiliere Pipelines",
         "overlay.fg_low_base": "Bildgenerierung {0}x bei ~{1} echten FPS: Bewegung kann schlieren",
         "overlay.fg_low_base_hint": "Saubereres Bild: 2x oder ein leichterer DLSS-Modus (F10)",

@@ -388,6 +388,8 @@
         "menu.when.now": "立即生效",
         "menu.when.reset": "立即生效(重置)",
         "menu.when.start": "下次启动",
+        "overlay.cache_done": "管线缓存已完成。",
+        "overlay.cache_done_restart": "为获得最佳性能，请通过 F10 退出并重新启动游戏。",
         "overlay.compiling_pipelines": "正在编译管线",
         "overlay.fg_low_base": "帧生成 {0}x，实际约 {1} FPS：移动时可能出现拖影",
         "overlay.fg_low_base_hint": "画面更干净：改用 2x 或更轻的 DLSS 模式（F10）",

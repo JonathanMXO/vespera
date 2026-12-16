@@ -385,6 +385,8 @@
         "menu.when.now": "hemen",
         "menu.when.reset": "hemen(sıfırla)",
         "menu.when.start": "sonraki açılış",
+        "overlay.cache_done": "Ardışık düzen önbelleği tamamlandı.",
+        "overlay.cache_done_restart": "En iyi performans için F10 ile çık ve oyunu yeniden başlat.",
         "overlay.compiling_pipelines": "Ardışık düzenler derleniyor",
         "overlay.fg_low_base": "{0}x kare oluşturma, ~{1} gerçek FPS: harekette iz kalabilir",
         "overlay.fg_low_base_hint": "Daha temiz görüntü: 2x veya daha hafif bir DLSS modu (F10)",
