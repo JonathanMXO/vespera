@@ -619,6 +619,13 @@ struct Lower<'a> {
     batch_slots: Option<(u32, u32)>,
     /// Four adjacent LDS words for one wave's flags and values, if reserved.
     first_pair: Option<u32>,
+    /// With `first_pair`: the first of [`SITE_SLOTS`] runs of four LDS words, one for each
+    /// exchange between the halves in the order they are made (`Self::site`); the exchanges
+    /// made in them, whose meeting after the reads goes where the next write of their words
+    /// is behind another meeting (`Module::release_meetings`).
+    site_slots: Option<u32>,
+    sites_made: u32,
+    sites: Vec<super::bitcode::opt::Exchange>,
     lane_batch: HashMap<(usize, usize), V>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
@@ -2334,6 +2341,11 @@ fn shifted_offsets_never_wrap_into_an_earlier_record() {
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// Exchanges between the halves of CS_IrradianceCache_Shade's console wave that get four LDS
+/// words of their own (`Lower::site_slots`); those past it share the wave's pair as before. The
+/// program makes 54.
+const SITE_SLOTS: u32 = 96;
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -3272,6 +3284,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut first_pair = None;
+        let mut site_slots: Option<u32> = None;
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -3420,6 +3433,10 @@ impl<'a> Lower<'a> {
                                         s.lds_dwords += 2;
                                     }
                                     s.lds_dwords += 2 * group.div_ceil(64);
+                                    if first_pair.is_some() {
+                                        site_slots = Some(s.lds_dwords);
+                                        s.lds_dwords += 4 * SITE_SLOTS;
+                                    }
                                 }
                                 // by hash: a dword for each lane read of the block that has
                                 // the most, per console wave
@@ -3586,6 +3603,9 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             first_pair,
+            site_slots,
+            sites_made: 0,
+            sites: Vec::new(),
             pair: None,
             halves,
             wave_base: None,
@@ -4395,6 +4415,10 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        if !self.sites.is_empty() {
+            let lds = self.s.lds();
+            self.s.m.release_meetings(lds, &self.sites);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -6119,11 +6143,11 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
-    fn group_sync(&mut self, block: usize) {
+    fn group_sync(&mut self, block: usize) -> V {
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -6157,8 +6181,13 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        // the pair of dwords of this thread's console wave: its half's, then both (an
+        // exchange's own, where it has them)
+        let site = self.site();
+        let pair = match site {
+            Some(base) => self.s.m.i32(base),
+            None => self.exchange_pair(slot),
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -6174,7 +6203,10 @@ impl<'a> Lower<'a> {
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
-        self.group_sync(at);
+        let release = self.group_sync(at);
+        if let Some(lo) = site {
+            self.sites.push(super::bitcode::opt::Exchange { lo, hi: lo + 4, release });
+        }
         (lo, hi)
     }
 
@@ -6183,6 +6215,8 @@ impl<'a> Lower<'a> {
     /// barrier still protects reuse of all four words on the next round.
     fn exchange_first(&mut self, base: u32, has: V, mine: V) -> ((V, V), (V, V)) {
         let c = self.cur;
+        let site = self.site();
+        let base = site.unwrap_or(base);
         // The slot addresses are invariant across all ten guarded reads.
         let entry = self.s.entry;
         let cl = self.console_lane();
@@ -6201,8 +6235,23 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(entry, lds, index);
             self.s.m.load(c, ptr)
         });
-        self.group_sync(c);
+        let release = self.group_sync(c);
+        if let Some(lo) = site {
+            self.sites.push(super::bitcode::opt::Exchange { lo, hi: lo + 4, release });
+        }
         ((a, b), (x, y))
+    }
+
+    /// The four LDS words of the next exchange between the halves ([`Self::site_slots`]), while
+    /// there are runs left.
+    fn site(&mut self) -> Option<u32> {
+        let base = self.site_slots?;
+        let k = self.sites_made;
+        if k >= SITE_SLOTS {
+            return None;
+        }
+        self.sites_made += 1;
+        Some(base + 4 * k)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry

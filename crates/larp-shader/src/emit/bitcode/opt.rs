@@ -2561,6 +2561,240 @@ fn shifted_bits(op: Bin, bits: u32, n: u32) -> u32 {
     }
 }
 
+/// An exchange between the two host waves of a console wave through dwords of its own: they
+/// are written at `lo..hi` of group memory `lds` before a meeting, read after it, and
+/// `release` is the meeting after the reads that kept the next write of those dwords behind
+/// every thread's read ([`Module::release_meetings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Exchange {
+    pub lo: u32,
+    pub hi: u32,
+    pub release: V,
+}
+
+/// `dx.op.barrier`.
+const BARRIER_CODE: i64 = 80;
+
+impl Module {
+    /// Drops the meeting `release` of each exchange in `exchanges` behind which no write of
+    /// its dwords can come before another meeting; returns how many went. A write of the
+    /// exchange's dwords comes again only where the code goes round to it; where every way
+    /// there from `release` holds another meeting (a group barrier with its fence on group
+    /// memory, which every thread of the group meets in the same order), every thread has
+    /// read the dwords before any thread writes them again: a thread that writes them has
+    /// passed that meeting, which no thread reaches before its own reads (they come before it
+    /// on the way). Group memory written where the address may fall in the dwords counts as
+    /// such a write; an address that is not a known element of `lds` may fall anywhere.
+    pub(crate) fn release_meetings(&mut self, lds: V, exchanges: &[Exchange]) -> usize {
+        let (rpo, _, _) = self.analyze();
+        let mut place: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+        for &b in &rpo {
+            for (k, &i) in self.blocks[b].body.iter().enumerate() {
+                place.insert(i, (b, k));
+            }
+        }
+        let mut gone: Vec<u32> = Vec::new();
+        for e in exchanges {
+            let V::Inst(t) = e.release else { continue };
+            if self.dx_code(t) != Some(BARRIER_CODE) {
+                continue;
+            }
+            let Some(&(b, k)) = place.get(&t) else { continue };
+            if !self.written_before_meeting(lds, e.lo, e.hi, b, k + 1) {
+                gone.push(t);
+            }
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|i| !gone.contains(i));
+        }
+        gone.len()
+    }
+
+    /// Whether some way from instruction `k` of block `b` writes group memory that may be
+    /// dwords `lo..hi` of `lds` before it meets a group barrier.
+    fn written_before_meeting(&self, lds: V, lo: u32, hi: u32, b: usize, k: usize) -> bool {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut work = vec![(b, k)];
+        while let Some((b, k)) = work.pop() {
+            let mut met = false;
+            for &i in self.blocks[b].body.iter().skip(k) {
+                if self.dx_code(i) == Some(BARRIER_CODE) {
+                    met = true;
+                    break;
+                }
+                let ptr = match self.insts[i as usize].op {
+                    Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => p,
+                    _ => continue,
+                };
+                if self.may_be_dwords(ptr, lds, lo, hi) {
+                    return true;
+                }
+            }
+            if met {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    work.push((s, 0));
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `ptr` may address dwords `lo..hi` of `lds`: never for memory other than the
+    /// group's; for an element of `lds`, where its index's bounds meet them; else always.
+    fn may_be_dwords(&self, ptr: V, lds: V, lo: u32, hi: u32) -> bool {
+        if !matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3)) {
+            return false;
+        }
+        if let V::Inst(g) = ptr
+            && let Op::Gep(_, base, idx) = &self.insts[g as usize].op
+            && *base == lds
+            && let [first, index] = idx[..]
+            && self.int_value(first) == Some(0)
+            && let Some((a, z)) = self.index_bounds(index, 6)
+        {
+            return a < u64::from(hi) && z >= u64::from(lo);
+        }
+        true
+    }
+
+    /// Bounds of an i32 index made of constants, sums, masks and right shifts.
+    fn index_bounds(&self, v: V, depth: u8) -> Option<(u64, u64)> {
+        if let Some(k) = self.int_value(v) {
+            let k = u64::from(k as u32);
+            return Some((k, k));
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                let ((a0, a1), (b0, b1)) = (self.index_bounds(a, depth - 1)?, self.index_bounds(b, depth - 1)?);
+                let hi = a1 + b1;
+                (hi <= u64::from(u32::MAX)).then_some((a0 + b0, hi))
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let m = [a, b].iter().filter_map(|&x| self.int_value(x)).map(|k| u64::from(k as u32)).min()?;
+                let other = if self.int_value(a).is_some() { b } else { a };
+                let hi = self.index_bounds(other, depth - 1).map_or(m, |(_, z)| z.min(m));
+                Some((0, hi))
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let s = u64::from(self.int_value(b)? as u32);
+                if s >= 32 {
+                    return None;
+                }
+                let (a0, a1) = self.index_bounds(a, depth - 1).unwrap_or((0, u64::from(u32::MAX)));
+                Some((a0 >> s, a1 >> s))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+
+    /// A loop whose body is exchanges at dwords `at` (each: write, meet, read, meet), then a
+    /// write of group memory at `then` (`Some(None)`: at an index not known); the module, its
+    /// group memory and the exchanges.
+    fn looped(at: &[u32], then: Option<Option<u32>>) -> (Module, V, Vec<Exchange>) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let arr = m.array(64, i32t);
+        let lds = m.global("lds", arr, 3);
+        let void = m.void();
+        let bar_ty = m.func_ty(void, vec![i32t, i32t]);
+        let bar = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+        let (entry, body, exit) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(body));
+        let (code, mode, one) = (m.i32(80), m.i32(9), m.i32(1));
+        let mut exchanges = Vec::new();
+        for &d in at {
+            let k = m.i32(d);
+            let ptr = m.element(body, lds, k);
+            m.store(body, ptr, one);
+            m.call(body, bar, vec![code, mode]);
+            let _ = m.load(body, ptr);
+            let release = m.call(body, bar, vec![code, mode]);
+            exchanges.push(Exchange { lo: d, hi: d + 2, release });
+        }
+        if let Some(index) = then {
+            let index = match index {
+                Some(k) => m.i32(k),
+                None => m.undef(i32t),
+            };
+            let ptr = m.element(body, lds, index);
+            m.store(body, ptr, one);
+        }
+        let flag = m.int(1);
+        let c = m.undef(flag);
+        m.terminate(body, Term::CondBr(c, body, exit));
+        m.terminate(exit, Term::Ret);
+        (m, lds, exchanges)
+    }
+
+    fn barriers(m: &Module) -> usize {
+        m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| m.dx_code(i) == Some(BARRIER_CODE)).count()
+    }
+
+    #[test]
+    fn a_release_meeting_goes_only_where_another_meeting_stands_before_the_next_write() {
+        // One exchange alone in a loop: its next write comes round with no other meeting.
+        let (mut m, lds, e) = looped(&[10], None);
+        assert_eq!(m.release_meetings(lds, &e), 0);
+        assert_eq!(barriers(&m), 2);
+        // Three exchanges of their own dwords: each one's next write is behind another
+        // exchange's first meeting, the last one's too (round the loop, behind the first's).
+        let (mut m, lds, e) = looped(&[10, 14, 18], None);
+        assert_eq!(m.release_meetings(lds, &e), 3);
+        assert_eq!(barriers(&m), 3);
+        // Two exchanges of the same dwords: each writes the other's before meeting.
+        let (mut m, lds, e) = looped(&[10, 10], None);
+        assert_eq!(m.release_meetings(lds, &e), 0);
+        assert_eq!(barriers(&m), 4);
+    }
+
+    #[test]
+    fn a_write_that_may_fall_in_the_dwords_keeps_the_meeting() {
+        // A write at an index not known after the second exchange: it may be the second's
+        // dwords, and comes before any meeting; the first's way to it meets the second.
+        let (mut m, lds, e) = looped(&[10, 14], Some(None));
+        assert_eq!(m.release_meetings(lds, &e), 1);
+        assert_eq!(barriers(&m), 3);
+        // A write known to be elsewhere keeps nothing.
+        let (mut m, lds, e) = looped(&[10, 14], Some(Some(40)));
+        assert_eq!(m.release_meetings(lds, &e), 2);
+        // ... and one known to fall in the second's dwords keeps the second's.
+        let (mut m, lds, e) = looped(&[10, 14], Some(Some(15)));
+        assert_eq!(m.release_meetings(lds, &e), 1);
+    }
+
+    #[test]
+    fn index_bounds_cover_the_exchange_forms() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let x = m.undef(i32t);
+        let (k63, k5, k130) = (m.i32(63), m.i32(5), m.i32(130));
+        let lane = m.bin(b, Bin::And, x, k63);
+        let half = m.bin(b, Bin::LShr, lane, k5);
+        let at = m.bin(b, Bin::Add, k130, half);
+        assert_eq!(m.index_bounds(at, 6), Some((130, 131)));
+        assert_eq!(m.index_bounds(x, 6), None);
+        let shifted = m.bin(b, Bin::LShr, x, k5);
+        assert_eq!(m.index_bounds(shifted, 6), Some((0, u64::from(u32::MAX >> 5))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
