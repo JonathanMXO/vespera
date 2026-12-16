@@ -351,6 +351,34 @@ fn lowered_category(budget: u64, asked: u64, own: u64) -> u64 {
     ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
 }
 
+/// What category 4 keeps of its lowered budget when [`rebalanced`] moves
+/// the rest to category 2. In Tests 43-45 category 4 never passed 52 % of
+/// its 65.4 MB (34 MB; median 10-12 %, 90th percentile 18-31 %): 40 MB is
+/// 1.18 times the most it held.
+const CATEGORY_4_KEEPS: u64 = 40 << 20;
+
+/// The lowered category budgets with what category 4 never uses moved to
+/// category 2, the total unchanged. Category 2 stood over its lowered 65.4
+/// MB in 12-22 % of the windows in play of Tests 43-45, up to 191 %, and at
+/// 123-147 % on Test 45's race track, whose road showed untextured: over
+/// its budget a category has the title's fit lower its owners' levels
+/// again and again ([`lowered_category`]). Category 2 is given no more than
+/// the title's own budget for it (`console`), and nothing moves where
+/// either was not lowered.
+fn rebalanced(mut lowered: [u64; CATEGORIES], console: [u64; CATEGORIES]) -> [u64; CATEGORIES] {
+    let (from, to) = (4, 2);
+    if lowered[from] >= console[from]
+        || lowered[to] >= console[to]
+        || lowered[from] <= CATEGORY_4_KEEPS
+    {
+        return lowered;
+    }
+    let moved = (lowered[from] - CATEGORY_4_KEEPS).min(console[to] - lowered[to]) & !0xFFFF;
+    lowered[from] -= moved;
+    lowered[to] += moved;
+    lowered
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
@@ -374,16 +402,16 @@ fn lower_budget() {
         return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+    // image; its init thread is in the pager's init and nothing reads them
+    // before a hand-out.
+    let console: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { at(i).read_volatile() });
+    let lowered = rebalanced(console.map(|b| lowered_category(b, asked, own)), console);
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = lowered_category(c[0], asked, own);
-            at.write_volatile(c[1]);
-        }
+        *c = [console[i], lowered[i]];
+        // SAFETY: as above.
+        unsafe { at(i).write_volatile(lowered[i]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -2993,6 +3021,35 @@ mod tests {
         assert_eq!(kept, 41 * M);
         // No title budget known: nothing changes.
         assert_eq!(super::lowered_category(100 * M, asked, 0), 100 * M);
+    }
+
+    /// Category 4's unused budget goes to category 2, the total the same,
+    /// never past the title's own for 2 (Tests 43-45).
+    #[test]
+    fn category_4s_unused_budget_goes_to_category_2() {
+        const M: u64 = 1 << 20;
+        let (own, asked) = (3977 * M, 2600 * M);
+        let console = [1029 * M, 96 * M, 100 * M, 80 * M, 100 * M, 16 * M, 8 * M, 16 * M, M, 0];
+        let lowered = console.map(|b| super::lowered_category(b, asked, own));
+        let moved = super::rebalanced(lowered, console);
+        assert_eq!(moved.iter().sum::<u64>(), lowered.iter().sum::<u64>());
+        assert_eq!(moved[4], super::CATEGORY_4_KEEPS + (lowered[4] - super::CATEGORY_4_KEEPS) % (64 * 1024));
+        assert!(moved[2] > 90 * M && moved[2] <= console[2], "{}", moved[2] / M);
+        assert_eq!(moved[2] & 0xFFFF, 0);
+        for i in [0, 1, 3, 5, 6, 7, 8, 9] {
+            assert_eq!(moved[i], lowered[i]);
+        }
+        // A budget lowered so little that 2 would pass the title's own: 2 stops there.
+        let near = console.map(|b| super::lowered_category(b, 3900 * M, own));
+        let capped = super::rebalanced(near, console);
+        assert!(capped[2] <= console[2]);
+        assert_eq!(capped.iter().sum::<u64>(), near.iter().sum::<u64>());
+        // Nothing lowered (the title's own budgets): nothing moves.
+        assert_eq!(super::rebalanced(console, console), console);
+        // Category 4 lowered under what it keeps: nothing moves.
+        let deep = console.map(|b| super::lowered_category(b, 1000 * M, own));
+        assert!(deep[4] <= super::CATEGORY_4_KEEPS);
+        assert_eq!(super::rebalanced(deep, console), deep);
     }
 
     /// Test 42 had no loan line: the probe counts every loan decision by
