@@ -1871,13 +1871,23 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
-/// The pipelines were made anew while the title waited (no cache to load them from: a first run,
-/// or a new driver or translator): when the last of them is made, [`first_run_done`] says once
-/// that a new start plays better.
+/// The cache was made anew while the title waited ([`cache_rebuilt`], said at the hold's end):
+/// when the last pipeline is made, [`first_run_done`] says once that a new start plays better.
 static FIRST_RUN: AtomicBool = AtomicBool::new(false);
 
-/// How long the word of [`first_run_done`] stays on screen.
-const FIRST_RUN_WORD_MS: u64 = 20_000;
+/// How long the word of [`first_run_done`] stays on screen: read in passing, not a wait.
+const FIRST_RUN_WORD_MS: u64 = 8_000;
+
+/// The fewest pipelines compiled at the start for the cache to count as made anew: a start from
+/// the cache compiles a handful it lacked (new ones seen last run), a first run, a new driver or a
+/// new translator all of them (some 7300).
+const REBUILT_MIN: u64 = 500;
+
+/// Whether the start's pipelines were mostly compiled, not loaded from the cache: the cache was
+/// made anew. Only then is a new start worth suggesting.
+fn cache_rebuilt(compiled: u64, loaded: u64) -> bool {
+    compiled >= REBUILT_MIN && compiled > loaded
+}
 
 /// Every pipeline of a first run is made (at the end of the start's, or of the background ones
 /// after it): once, a word on screen that the cache is complete and that a new start (F10, quit,
@@ -2055,6 +2065,7 @@ fn progress() {
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     mark_ready(made);
+                    FIRST_RUN.store(cache_rebuilt(compiled, loaded), Ordering::Relaxed);
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -2096,9 +2107,6 @@ fn progress() {
             // whole output's upload.
             if hold {
                 let first_run = !loading_cache;
-                if first_run {
-                    FIRST_RUN.store(true, Ordering::Relaxed);
-                }
                 let minutes_left = first_run
                     .then(|| {
                         let (at, from) = rate_samples.front().copied().unwrap_or((Instant::now(), made));
@@ -3186,6 +3194,20 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cache_made_anew_counts_as_rebuilt() {
+        // The first look of a start: nothing loaded or compiled yet.
+        assert!(!cache_rebuilt(0, 0));
+        // A start from the cache, with the few it lacked compiled.
+        assert!(!cache_rebuilt(40, 7260));
+        assert!(!cache_rebuilt(600, 6700));
+        // A first run, a new driver or translator.
+        assert!(cache_rebuilt(7300, 0));
+        assert!(cache_rebuilt(4000, 3300));
+        // A small batch compiled in full is not worth a new start.
+        assert!(!cache_rebuilt(120, 0));
+    }
 
     #[test]
     fn a_first_run_says_once_that_a_new_start_plays_better() {
