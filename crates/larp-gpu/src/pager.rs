@@ -81,6 +81,16 @@
 //! budget goes back to the lowered one, with the use where it lent past
 //! ([`repaid`]). From larpcity/larp #2203 (jaxe v2026.12.14.1 carries it).
 //!
+//! **A stuck map.** Out of that pause the pool full at a lowered budget
+//! starves its large hand-outs: every few KB the title frees go to the small
+//! maps asking beside them, and a block's map never finds its room (Test 47,
+//! the club to the hotel, no pause held: a 5 MB chunk refused for 360
+//! frames with 4-40 KB free, the cutscene's characters frozen; a 128 KB one
+//! for 84). A map whose blocks have been refused for [`STUCK_FRAMES`] is lent
+//! what it needs ([`Locked::lend_stuck`]), no more, the budget held to the
+//! lowered one and [`STUCK_ROOM`]; it is repaid as the pause's loans are, the
+//! budget stepping down with the use ([`repaid`]).
+//!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
 //! made from its bytes there and released when the memory comes back here
@@ -174,6 +184,67 @@ const LOAN_STEP: u64 = 64 << 20;
 /// (later looks only lower the ceiling, [`Locked::pause_ceiling`]) and repaid
 /// after it, is a small part of what the card is over by already.
 const LOAN_FLOOR: u64 = LOAN_STEP;
+
+/// The frames a map's blocks are refused for, out of the streaming pause,
+/// before it is lent their room ([`Locked::lend_stuck`]): about a second.
+const STUCK_FRAMES: u64 = 20;
+
+/// The most a stuck map's loans hold the budget past the lowered one: the
+/// pause's floor ([`LOAN_FLOOR`]), a small part of what a 6 GB card is over by.
+const STUCK_ROOM: u64 = LOAN_FLOOR;
+
+/// A retry not seen for this many frames starts a map's wait anew.
+const STUCK_GAP: u64 = 60;
+
+/// Loans made to stuck maps since the start.
+static STUCK_LOANS: AtomicU64 = AtomicU64::new(0);
+
+/// The maps whose blocks are refused now, by their address and estimate:
+/// the frames of their first and latest refusal ([`Waits::refused`]).
+static STUCK: Mutex<Waits> = Mutex::new(Waits { maps: [(0, 0, 0); 8] });
+
+/// A few maps' waits: (key, first frame refused, latest frame refused), the
+/// key 0 where none. The title retries the same map (its address and
+/// estimate) until it is admitted.
+struct Waits {
+    maps: [(u64, u64, u64); 8],
+}
+
+impl Waits {
+    /// A map refused at `frame`: the frames it has waited, 0 the first time
+    /// or after a gap of [`STUCK_GAP`] (the oldest one's place taken).
+    fn refused(&mut self, key: u64, frame: u64) -> u64 {
+        if let Some(m) = self.maps.iter_mut().find(|m| m.0 == key) {
+            if frame.saturating_sub(m.2) > STUCK_GAP {
+                m.1 = frame;
+            }
+            m.2 = frame;
+            return frame.saturating_sub(m.1);
+        }
+        let oldest = self.maps.iter_mut().min_by_key(|m| if m.0 == 0 { 0 } else { m.2 + 1 }).expect("eight places");
+        *oldest = (key, frame, frame);
+        0
+    }
+
+    /// A map admitted: its wait is over.
+    fn admitted(&mut self, key: u64) {
+        if let Some(m) = self.maps.iter_mut().find(|m| m.0 == key) {
+            *m = (0, 0, 0);
+        }
+    }
+}
+
+fn stuck_key(map: usize, total: u64) -> u64 {
+    ((map as u64) ^ total.rotate_left(32)).max(1)
+}
+
+/// The budget a stuck map of `asked` bytes raises the pool's to, with `used`
+/// in use: what it needs, in 64 KiB, never under `budget`; `None` past the
+/// `lowered` budget and [`STUCK_ROOM`], or the title's `own`.
+fn stuck_loan(used: u64, asked: u64, budget: u64, lowered: u64, own: u64) -> Option<u64> {
+    let need = used.checked_add(asked)?.checked_add(0xFFFF)? & !0xFFFF;
+    (need <= own.min(lowered.saturating_add(STUCK_ROOM))).then(|| need.max(budget))
+}
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -595,6 +666,41 @@ impl Locked {
         }
         self.set_budget(to);
         LOANS.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// A map of `asked` bytes whose blocks do not fit, out of the streaming
+    /// pause: true where it has been refused for [`STUCK_FRAMES`] and the
+    /// budget is raised to fit it ([`stuck_loan`]). Nothing with the title's
+    /// own budget standing, or in the pause (its own loan, [`Locked::lend`]).
+    fn lend_stuck(&self, map: usize, asked: u64) -> bool {
+        self.lend_stuck_at(map, asked, crate::frame::current())
+    }
+
+    fn lend_stuck_at(&self, map: usize, asked: u64, frame: u64) -> bool {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 || self.streaming_pause() {
+            return false;
+        }
+        let waited = STUCK.lock().unwrap_or_else(|e| e.into_inner()).refused(stuck_key(map, asked), frame);
+        if waited < STUCK_FRAMES {
+            return false;
+        }
+        let (used, budget) = (self.used(), self.budget());
+        let Some(to) = stuck_loan(used, asked, budget, lowered, OWN.load(Relaxed)) else {
+            return false;
+        };
+        self.set_budget(to);
+        let loans = STUCK_LOANS.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            waited_frames = waited,
+            asked_kb = asked >> 10,
+            budget_mb = to >> 20,
+            lowered_mb = lowered >> 20,
+            loans,
+            "streamed memory: a map refused for its blocks out of the streaming pause is lent their room past the \
+             budget; repaid as the use falls"
+        );
         true
     }
 
@@ -1506,7 +1612,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     t.settle();
     let before = t.loans();
     let (used, budget) = (t.used(), t.budget());
-    let over = used.wrapping_add(total) > budget && !t.lend(total);
+    let mut over = used.wrapping_add(total) > budget && !t.lend(total);
+    // A map whose blocks find no room, refused long enough, is lent it
+    // (module comment, **A stuck map**).
+    if over && blocks > budget.saturating_sub(used) && t.lend_stuck(map as usize, total) {
+        over = false;
+    }
     let budget = t.budget();
     // The pause byte as the budget was decided (diagnostics only, `pausewatch`).
     let pause = t.pause_byte();
@@ -1599,6 +1710,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     }
     sync_populated(st);
+    if blocks != 0 && LOWERED.load(Relaxed) != 0 {
+        STUCK.lock().unwrap_or_else(|e| e.into_inner()).admitted(stuck_key(map as usize, total));
+    }
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
@@ -2922,6 +3036,59 @@ mod tests {
         t.set_used(2500 * MIB);
         t.settle();
         assert_eq!(t.budget(), 2600 * MIB);
+        end_loan_test();
+    }
+
+    /// Test 47's club: a map's blocks refused out of the pause are lent their
+    /// room once refused for STUCK_FRAMES, within STUCK_ROOM past the lowered
+    /// budget; the loan is repaid as the use falls.
+    #[test]
+    fn a_stuck_map_is_lent_its_room_and_repays_it() {
+        let mut w = Waits { maps: [(0, 0, 0); 8] };
+        assert_eq!(w.refused(7, 100), 0);
+        assert_eq!(w.refused(7, 119), 19);
+        assert_eq!(w.refused(7, 120), 20);
+        // Another map's retries beside it keep their own count.
+        assert_eq!(w.refused(9, 121), 0);
+        assert_eq!(w.refused(7, 121), 21);
+        // Admitted, or not retried for a while: a new wait.
+        w.admitted(7);
+        assert_eq!(w.refused(7, 122), 0);
+        assert_eq!(w.refused(7, 122 + STUCK_GAP + 1), 0);
+        // Nine maps in eight places: the oldest gives way.
+        for k in 10..19 {
+            w.refused(k, 300 + k);
+        }
+        assert_eq!(w.refused(10, 400), 0);
+
+        // The loan: what the map needs, in 64 KiB, within the room.
+        let chunk = 5184 << 10;
+        assert_eq!(stuck_loan(2600 * MIB, chunk, 2600 * MIB, 2600 * MIB, 3977 * MIB), Some(2600 * MIB + chunk));
+        assert_eq!(stuck_loan(2600 * MIB, 100 << 10, 2600 * MIB, 2600 * MIB, 3977 * MIB), Some(2600 * MIB + (128 << 10)));
+        assert_eq!(stuck_loan(2600 * MIB + STUCK_ROOM - MIB, chunk, 2600 * MIB, 2600 * MIB, 3977 * MIB), None);
+        assert_eq!(stuck_loan(2600 * MIB, chunk, 2600 * MIB, 2600 * MIB, 2602 * MIB), None);
+
+        // Through the title's words: refused until STUCK_FRAMES, then lent;
+        // repaid to the use, then to the lowered budget.
+        let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(0));
+        let map = 0x1234_5000usize;
+        STUCK.lock().unwrap().admitted(stuck_key(map, chunk));
+        assert!(!t.lend_stuck_at(map, chunk, 1000));
+        assert!(!t.lend_stuck_at(map, chunk, 1000 + STUCK_FRAMES - 1));
+        assert_eq!(t.budget(), 2600 * MIB);
+        assert!(t.lend_stuck_at(map, chunk, 1000 + STUCK_FRAMES));
+        assert_eq!(t.budget(), 2600 * MIB + chunk);
+        t.set_used(2600 * MIB + chunk);
+        t.settle();
+        assert_eq!(t.budget(), 2600 * MIB + chunk);
+        t.set_used(2500 * MIB);
+        t.settle();
+        assert_eq!(t.budget(), 2600 * MIB);
+        // In the streaming pause the pause's own loan decides.
+        pause.store(STREAMING_PAUSE, Relaxed);
+        assert!(!t.lend_stuck_at(map, chunk, 1100 + STUCK_FRAMES));
+        pause.store(0, Relaxed);
+        STUCK.lock().unwrap().admitted(stuck_key(map, chunk));
         end_loan_test();
     }
 
