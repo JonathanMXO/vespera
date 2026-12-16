@@ -328,6 +328,7 @@ namespace Larp
         // when nothing changed.
         public static string ApplyIfNew(Store store)
         {
+            Settings.VsyncOnce(store);
             string signature = Signature();
             if (store.Get("hw_signature", "") == signature) return null;
             store.Set("hw_signature", signature);
@@ -518,7 +519,8 @@ namespace Larp
             // A screen without variable refresh (G-SYNC, FreeSync) shows a present made mid-refresh as a torn
             // picture, lines across it as the camera turns (Test 45, a 60 Hz laptop panel the integrated GPU
             // drives). The engine's own switch: presents wait for the refresh, the borderless window is composed.
-            list.Add(new Opt(Group.Main, "vsync", "Sincronización vertical", "off",
+            // On by default since Test 47: the frames came more evenly with it (the player's own report).
+            list.Add(new Opt(Group.Main, "vsync", "Sincronización vertical", "on",
                 new string[] { "off", "on" },
                 new string[] { "No", "Sí" },
                 "Espera al refresco de la pantalla para que la imagen no se corte en franjas al girar la cámara. Úsala si tu pantalla no tiene G-SYNC ni FreeSync; añade un poco de retraso.")
@@ -769,6 +771,15 @@ namespace Larp
             if (!rtx) s.Set("framegen_by", "default");
             s.Set("keyboard_driving", "on");
             s.Set("prompts", "keys");
+        }
+
+        // Vertical sync on once for a launcher.ini from before it was the default (the test packages wrote
+        // "off" there; no release had the row): what the player picks afterwards stays.
+        public static void VsyncOnce(Store s)
+        {
+            if (s.Has("vsync_set_up")) return;
+            s.Set("vsync", "on");
+            s.Set("vsync_set_up", "1");
         }
 
         // MFG Unlocker on (an RTX 20 or 30): DLSS frame generation, 2x unless the player picked more.

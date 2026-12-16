@@ -190,9 +190,16 @@ namespace Larp
             Same("MFG Unlocker on", Settings.Value(mfg, options, "mfg_unlocker") + "|" + Settings.Value(mfg, options, "framegen_by") + "|"
                 + Settings.Value(mfg, options, "framegen"), "on|dlss|2x");
             Same("MFG Unlocker environment", Settings.Environment_(mfg, options, runtime)["LARP_MFG_UNLOCKER"], "1");
-            // Vertical sync: the engine's LARP_NO_TEARING when chosen, nothing (tearing allowed) by default.
-            Same("vertical sync on", Settings.Environment_(Stored("vsync", "on"), options, runtime)["LARP_NO_TEARING"], "1");
-            Same("vertical sync off by default", Settings.Environment_(new Store(), options, runtime).ContainsKey("LARP_NO_TEARING").ToString(), "False");
+            // Vertical sync: on by default (the engine's LARP_NO_TEARING), nothing (tearing allowed) when turned off.
+            Same("vertical sync on by default", Settings.Environment_(new Store(), options, runtime)["LARP_NO_TEARING"], "1");
+            Same("vertical sync off", Settings.Environment_(Stored("vsync", "off"), options, runtime).ContainsKey("LARP_NO_TEARING").ToString(), "False");
+            // A launcher.ini of a test package had it off: turned on once, then the player's choice stays.
+            Store oldIni = Stored("vsync", "off");
+            Settings.VsyncOnce(oldIni);
+            Same("vertical sync on once", Settings.Value(oldIni, options, "vsync"), "on");
+            oldIni.Set("vsync", "off");
+            Settings.VsyncOnce(oldIni);
+            Same("vertical sync choice kept after", Settings.Value(oldIni, options, "vsync"), "off");
             int mostMfg;
             Same("MFG cards", (Machine.MfgHelps("NVIDIA GeForce RTX 3050") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 2060 SUPER") ? "y" : "n")
                 + (Machine.MfgHelps("NVIDIA GeForce RTX 3070 Laptop GPU") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 4050 Laptop GPU") ? "y" : "n")
@@ -858,7 +865,7 @@ namespace Larp
             // The variables: nothing chosen, every row changed, a stored value no list has (the default runs, as
             // the list shows), Further switches.
             ScrollRows(opts);
-            const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_RESOLUTION=1920x1080";
+            const string defaults = "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_NO_TEARING=1 LARP_RESOLUTION=1920x1080";
             Same("env defaults", Env(new Store(), opts), defaults);
             Same("unsupported stored choices fall back", Env(Stored("kept_mips", "invalid", "audio_lock", "bad"), opts), defaults);
             Same("decoded UI text", Array.Find(opts, o => o.Key == "heap_block").Label, "Tama\u00f1o de bloques VRAM");
@@ -878,9 +885,9 @@ namespace Larp
             Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=My Games\\x\n# c=1\nreflex=boost")),
                 "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
-                "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_REFLEX=boost LARP_RESOLUTION=1920x1080");
+                "LARP_DISPLAY_MODE=borderless LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=direct LARP_NO_TEARING=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080");
             Same("runtime switches", Env(Stored("fg_backend", "ngx", "mouse_mode", "stick", "audio_lock", "off", "shadow_replace", "od", "kept_mips", "256"), opts),
-                "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=1920x1080");
+                "LARP_AUDIO_LOCK=0 LARP_DISPLAY_MODE=borderless LARP_FG_BACKEND=ngx LARP_KEPT_MIPS_MB=256 LARP_MFG_UNLOCKER=0 LARP_MOUSE_CAMERA=stick LARP_NO_TEARING=1 LARP_NVIDIA_SHADOW_REPLACE=od LARP_RESOLUTION=1920x1080");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
             Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "Native 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
             {
