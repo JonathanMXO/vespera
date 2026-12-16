@@ -3,8 +3,6 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
-#[cfg(windows)]
-pub mod margin;
 pub mod mips;
 pub mod prompts;
 pub mod settings;
