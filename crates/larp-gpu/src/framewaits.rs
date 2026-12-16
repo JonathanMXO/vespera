@@ -169,6 +169,17 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 /// from the pending ones here.
 const PENDING_MOST: usize = 4096;
 
+/// Signals still pending at the gap sample and the age of the oldest
+/// in milliseconds. Never delay a submission to collect a sample. A
+/// released fence can leave a stale signal, so include its identity.
+pub(crate) fn pending_at_gap() -> Option<(usize, usize, u64, u64)> {
+    let fences = FENCES.try_lock().ok()?;
+    let Some(&(fence, value, since)) = fences.pending.first() else {
+        return Some((0, 0, 0, 0));
+    };
+    Some((fences.pending.len(), fence, value, since.elapsed().as_millis() as u64))
+}
+
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
     if !crate::cardzones::times() {

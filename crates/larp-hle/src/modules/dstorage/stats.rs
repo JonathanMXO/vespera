@@ -26,6 +26,8 @@ pub(super) enum Phase {
     /// Looking up and reading the decoded-result store, and copying a
     /// decoded result for it.
     Store,
+    /// A transient mip buffer's completion, including detiling and queuing.
+    Land,
 }
 
 /// How a request was served.
@@ -82,7 +84,7 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
+    const PHASES: usize = 6;
     /// Plain, decoded, stored (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
@@ -106,7 +108,9 @@ mod on {
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    // Keep the publication frame alongside the duration. Matching a gap
+    // to an unrelated maximum from the same five-second window is misleading.
+    static STATUS_US: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
     thread_local! {
@@ -195,7 +199,9 @@ mod on {
 
     pub(crate) fn status_written(submitted: Stamp) {
         if let Some(at) = submitted.0 {
-            push(&STATUS_US, at.elapsed().as_micros());
+            let us = at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+            let frame = larp_gpu::frame::current();
+            STATUS_US.lock().unwrap_or_else(|e| e.into_inner()).push((us, frame));
         }
     }
 
@@ -224,8 +230,7 @@ mod on {
     }
 
     /// Median, 99th percentile and worst, in ms, and how many.
-    fn spread(list: &Mutex<Vec<u32>>) -> String {
-        let mut us = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+    fn spread(mut us: Vec<u32>) -> String {
         if us.is_empty() {
             return "none".into();
         }
@@ -238,6 +243,17 @@ mod on {
             at(1.0),
             us.len()
         )
+    }
+
+    static INDEPENDENT: AtomicU64 = AtomicU64::new(0);
+    static SHARED: AtomicU64 = AtomicU64::new(0);
+
+    /// A read found its file's original synchronous handle busy.
+    pub(crate) fn overlap(independent: bool) {
+        if super::enabled() {
+            let counter = if independent { &INDEPENDENT } else { &SHARED };
+            counter.fetch_add(1, Relaxed);
+        }
     }
 
     /// The lines, every five seconds while requests run. An interval
@@ -293,7 +309,7 @@ mod on {
                 busy += ns.iter().sum::<u64>();
                 let per = |p: usize| ns[p] as f64 / 1e6 / n.max(1) as f64;
                 format!(
-                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2} \
+                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2}, land {:.2} \
                      ({:.1} s in all)",
                     mb(b),
                     per(0),
@@ -301,6 +317,7 @@ mod on {
                     per(2),
                     per(3),
                     per(4),
+                    per(5),
                     ns.iter().sum::<u64>() as f64 / 1e9
                 )
             })
@@ -311,14 +328,28 @@ mod on {
             served.join("; ")
         ));
         let (waiting, running) = super::super::depth_now();
+        let queue = std::mem::take(&mut *QUEUE_US.lock().unwrap_or_else(|e| e.into_inner()));
+        let statuses = std::mem::take(&mut *STATUS_US.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(&(us, frame)) = statuses.iter().max_by_key(|s| s.0)
+            && us >= 100_000
+        {
+            say(format_args!("dstorage slowest status: published at frame {frame}, {us} us since Submit"));
+        }
         say(format_args!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
              running, most waiting after a Submit {}; staging refusals {}",
-            spread(&QUEUE_US),
-            spread(&STATUS_US),
+            spread(queue),
+            spread(statuses.into_iter().map(|s| s.0).collect()),
             take(&DEPTH),
             take(&REFUSED)
         ));
+        let independent = take(&INDEPENDENT);
+        let shared = take(&SHARED);
+        if independent != 0 || shared != 0 {
+            say(format_args!(
+                "dstorage overlapping file reads: independent {independent}, original handle fallback {shared}"
+            ));
+        }
         #[cfg(feature = "diagnostics")]
         store::report();
     }

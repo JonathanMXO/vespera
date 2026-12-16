@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -126,10 +126,11 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 
 type Factory = *const Object;
 
+const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_SHARE_READ: u32 = 1;
+
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
     if path.is_null() {
         return E_INVALIDARG;
@@ -158,7 +159,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let state = File { file, id, busy: AtomicBool::new(false), readers: Mutex::new(Vec::new()) };
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -287,6 +289,43 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Uncontended reads use the original handle without taking the pool lock.
+    busy: AtomicBool,
+    /// Extra synchronous readers, only for overlapping reads. A failed
+    /// reopen leaves a fallback slot so the next request need not retry.
+    readers: Mutex<Vec<Option<std::fs::File>>>,
+}
+
+impl File {
+    fn reopen(&self) -> Option<std::fs::File> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
+
+        // A synchronous file object serializes even explicit-offset reads.
+        // Duplicating a handle would still share that file object.
+        // SAFETY: self owns the live handle; access and sharing match open_file.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: ReOpenFile returned a new handle owned by this reader.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
+        if !self.busy.swap(true, Ordering::Acquire) {
+            let result = read_exact_at(&self.file, offset, out);
+            self.busy.store(false, Ordering::Release);
+            return result;
+        }
+        // Hold the pool lock only to borrow or return a reader, never for I/O.
+        let idle = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let reader = idle.unwrap_or_else(|| self.reopen());
+        stats::overlap(reader.is_some());
+        let result = read_exact_at(reader.as_ref().unwrap_or(&self.file), offset, out);
+        self.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        result
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -600,8 +639,8 @@ fn work(scheduler: &'static Scheduler) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+        if let Some(into @ Destination::Buffer(_)) = job.into.take() {
+            stats::timed(Phase::Land, || larp_gpu::mips::landed(into, result.is_ok()));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -1334,15 +1373,17 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    file.read_at(request.offset, out)
+}
+
+fn read_exact_at(file: &std::fs::File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut done = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match file.seek_read(&mut out[done..], offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),

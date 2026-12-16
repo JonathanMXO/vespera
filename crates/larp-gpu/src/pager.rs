@@ -1609,10 +1609,20 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // The budget kept to the title's streaming pause, then, as it stands
     // before any loan of this map's: a map refused after them takes them
     // back (module comment, **The loan**).
-    t.settle();
+    let settled = t.settle();
     let before = t.loans();
-    let (used, budget) = (t.used(), t.budget());
-    let mut over = used.wrapping_add(total) > budget && !t.lend(total);
+    let (used, budget) = (t.used(), before.0);
+    let mut over = used.wrapping_add(total) > budget;
+    if over {
+        // Under the pager lock nothing has changed the pool since settle.
+        // The pause byte has its own lock: check it again before taking
+        // the common no-loan path. A pause still gets a fresh card look.
+        if settled == Pause::Off && !t.streaming_pause() {
+            pausewatch::lent(pausewatch::Lend::Off);
+        } else {
+            over = !t.lend(total);
+        }
+    }
     // A map whose blocks find no room, refused long enough, is lent it
     // (module comment, **A stuck map**).
     if over && blocks > budget.saturating_sub(used) && t.lend_stuck(map as usize, total) {

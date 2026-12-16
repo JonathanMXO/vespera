@@ -432,7 +432,7 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    made: once_cell::sync::OnceCell<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -512,7 +512,7 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: once_cell::sync::OnceCell::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -571,13 +571,25 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.try_texture(by, false)
+    }
+
+    /// Speculative placement must leave a failed allocation retryable.
+    pub(crate) fn prepare(&self) -> bool {
+        self.try_texture(Maker::Thread, true).is_some()
+    }
+
+    fn try_texture(&self, by: Maker, speculative: bool) -> Option<&ID3D12Resource> {
         self.made
-            .get_or_init(|| {
+            .get_or_try_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
+                let host = crate::host::host().ok_or(())?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                    if speculative {
+                        return Err(());
+                    }
                     NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
+                    return Ok(None);
                 };
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
@@ -604,8 +616,9 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
+                Ok(Some((texture, bytes)))
             })
+            .ok()?
             .as_ref()
             .map(|(texture, _)| texture)
     }
@@ -1047,20 +1060,33 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+enum TextureWork {
+    Read(Arc<Late>),
+    PrepareMips,
+}
+
+static PREPARING_MIPS: AtomicBool = AtomicBool::new(false);
+
+static TEXTURE_THREAD: OnceLock<Option<std::sync::mpsc::Sender<TextureWork>>> = OnceLock::new();
+
+/// Without the thread the drain reads the bytes.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+    let thread = TEXTURE_THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel();
         let work = move || {
             crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+            for work in receive {
+                match work {
+                    TextureWork::Read(late) => read_late(&late, false),
+                    TextureWork::PrepareMips => {
+                        crate::mips::prepare_waiting();
+                        PREPARING_MIPS.store(false, Relaxed);
+                    }
+                }
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+            Ok(_) => Some(send),
             Err(e) => {
                 tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
                 None
@@ -1068,7 +1094,18 @@ fn send_late(late: &Arc<Late>) {
         }
     });
     if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        let _ = send.send(TextureWork::Read(late.clone()));
+    }
+}
+
+/// One hint at most, including work in progress. No texture or copy is
+/// held by the message. A missing worker leaves creation to the drain.
+pub(crate) fn prepare_mips() {
+    if let Some(Some(send)) = TEXTURE_THREAD.get()
+        && !PREPARING_MIPS.swap(true, Relaxed)
+        && send.send(TextureWork::PrepareMips).is_err()
+    {
+        PREPARING_MIPS.store(false, Relaxed);
     }
 }
 
@@ -5377,7 +5414,7 @@ mod drain_snapshot_tests {
         Arc::new(Hosted {
             desc: Default::default(),
             title: [0; 14],
-            made: OnceLock::new(),
+            made: once_cell::sync::OnceCell::new(),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),

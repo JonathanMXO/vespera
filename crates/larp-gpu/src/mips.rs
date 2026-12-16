@@ -802,7 +802,44 @@ pub(crate) fn take() -> (Vec<Op>, Option<u64>) {
             LIMITED_FRAMES.fetch_add(1, Relaxed);
         }
     }
+    drop(taken);
+    drop(queued);
+    // A fresh burst can arrive after this frame spent its copy budget.
+    // Hint once when a backlog first appears even if nothing fit. Further
+    // drains of the same blocked head need no hint until they make progress.
+    if waiting != 0 && (spent != 0 || previous == 0) {
+        crate::texevents::prepare_mips();
+    }
     (ready, view)
+}
+
+/// RAM restores and changes that only drop levels have no storage worker
+/// to make their destination in landed(). While the current batch is being
+/// sent, make a bounded prefix of the next one on the texture thread.
+/// The queue still owns every op. Never wait on it or hold it over D3D12.
+pub(crate) fn prepare_waiting() {
+    let Ok(queued) = OPS.try_lock() else { return };
+    let batch: Vec<_> = queued.ops.iter().take(64)
+        .filter_map(|op| match op {
+            Op::Upload { into, .. } | Op::Copy { into, moved: false, .. } if !into.asked() => Some(into.clone()),
+            _ => None,
+        })
+        .take(32)
+        .collect();
+    drop(queued);
+    // Leave time for the thread's normal reads. A single placement can
+    // overrun the budget, but then no more are started in this pass.
+    let began = crate::host::now_us();
+    for (i, hosted) in batch.into_iter().enumerate() {
+        if !within_budget(began, crate::host::now_us(), i, PASS_BUDGET_US) {
+            break;
+        }
+        // Only mips_send makes the copies visible. Stop at the first
+        // allocation failure and leave it for the drain to retry.
+        if !hosted.prepare() {
+            break;
+        }
+    }
 }
 
 /// The frame last counted in [`LIMITED_FRAMES`], and the frames since the
@@ -1543,8 +1580,9 @@ pub fn landed(into: Destination, ok: bool) {
 
 /// A change's host texture is made on the storage worker that detiled a
 /// read of it ([`landed`]), with no lock of the handles' held, if the read
-/// brought an upload into it. Else the drain that first records a copy into
-/// it makes it, on the submitting thread (`Host::mips_send`), where placing
+/// brought an upload into it. Otherwise the texture thread may prepare it
+/// during a backlog ([`prepare_waiting`]). The drain makes any still needed
+/// on the submitting thread (`Host::mips_send`), where placing
 /// a texture can make a heap: Test #14's A/B had there 28 textures a frame
 /// (median, 1.2 ms) without this and 8 (0.3 ms) with it, the textures phase's
 /// 90th percentile 7.5 ms against 4.9. (Counted as the texture thread's

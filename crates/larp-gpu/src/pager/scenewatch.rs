@@ -22,9 +22,8 @@
 //! - state 10 ends the scene, played out or dropped (state 2's step there
 //!   at +0x23D3FA is a scene whose dictionary did not resolve).
 //!
-//! So a cutscene the player sees start half loaded (people standing still,
-//! a club half drawn) is, on this reading, a forced start or a hold let go:
-//! the log says which, with the pool's state at that moment.
+//! These samples distinguish a forced start from a hold. Neither the scene
+//! state nor the pool's state tells whether an individual actor animated.
 //!
 //! Scene memory is the title's heap: a scene may end and be freed while it
 //! is read, so every read goes through [`crate::safecopy::copy_known`],
@@ -80,9 +79,9 @@ impl Look {
 /// What the log says of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
-    /// Out of state 4 into `to`: after `waited` ms, `forced` past the
-    /// title's 10 s, with an event still `loading`.
-    Started { hash: u32, to: u32, waited: u32, forced: bool, loading: bool },
+    /// Last sample in 4 (`was_loading`) and first sample outside it
+    /// (`loading`). A scene can go straight to 10 between samples.
+    LeftWait { hash: u32, to: u32, waited: u32, forced: bool, was_loading: bool, loading: bool },
     /// A hold in state 6 of `held` ms ended (let go at 5 s, or the data came).
     Held { hash: u32, held: u32, loading: bool },
     /// Out of state 8 into `to` after `waited` ms.
@@ -108,12 +107,13 @@ pub(super) fn step(was: &mut Vec<Followed>, now: &[Look], clock: u32, out: &mut 
             let since = |from: u64| clock.wrapping_sub(from as u32);
             if p.state != l.state {
                 match p.state {
-                    4 => out.push(Event::Started {
+                    4 => out.push(Event::LeftWait {
                         hash: l.hash,
                         to: l.state,
                         waited: since(u64::from(p.wait_from)),
                         forced: l.forced,
-                        loading: p.loading,
+                        was_loading: p.loading,
+                        loading: l.loading,
                     }),
                     8 => out.push(Event::Sectioned {
                         hash: l.hash,
@@ -175,7 +175,11 @@ const ENDS_UNRESOLVED: usize = 10;
 pub(super) fn count(e: &Event) {
     let add = |i: usize| COUNTS[i].fetch_add(1, Relaxed);
     match *e {
-        Event::Started { waited, forced, loading, .. } => {
+        Event::LeftWait { to, waited, forced, loading, .. } => {
+            // Count only observed starts. A 4 -> 10 also has an Ended event.
+            if !matches!(to, 5 | 6) {
+                return;
+            }
             add(STARTS);
             if forced {
                 add(FORCED);
@@ -241,7 +245,7 @@ static SAID_ROUTINE: AtomicU64 = AtomicU64::new(0);
 /// step past its 5 s; an end before the scene resolved.
 fn notable(e: &Event) -> bool {
     match *e {
-        Event::Started { waited, forced, loading, .. } => forced || loading || waited >= 1_000,
+        Event::LeftWait { waited, forced, was_loading, loading, .. } => forced || was_loading || loading || waited >= 1_000,
         Event::Held { .. } => true,
         Event::Sectioned { waited, .. } => waited > SECTION_STEP_MS,
         Event::Ended { from, .. } => from == 2,
@@ -261,10 +265,14 @@ fn may_say(e: &Event) -> bool {
     if notable(e) {
         return SAID_NOTABLE.fetch_add(1, Relaxed) < SAY_NOTABLE_AT_MOST;
     }
+    routine_line(&SAID_ROUTINE)
+}
+
+fn routine_line(quota: &AtomicU64) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let minute = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 60) as u32;
     let mut said = false;
-    let _ = SAID_ROUTINE.fetch_update(Relaxed, Relaxed, |was| {
+    let _ = quota.fetch_update(Relaxed, Relaxed, |was| {
         let (ok, next) = routine_quota(was, minute);
         said = ok;
         ok.then_some(next)
@@ -331,9 +339,27 @@ pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64,
     if now.is_empty() && was.is_empty() {
         return;
     }
+    // A scene can already be in 5 or 6 when first sampled. Leaving 4
+    // does not date playback, and ending a different scene cannot date it
+    // either. Keep these observations apart from the wait/timeout counts.
+    static SAID_STATES: AtomicU64 = AtomicU64::new(0);
+    let mut states = Vec::new();
+    for l in now.iter().filter(|l| matches!(l.state, 5 | 6)) {
+        let from = was.iter().find(|f| f.last.at == l.at && f.last.hash == l.hash).map_or(0, |f| f.last.state);
+        if from != l.state && routine_line(&SAID_STATES) {
+            states.push((l.hash, from, l.state, l.loading));
+        }
+    }
     let mut events = Vec::new();
     step(&mut was, &now, clock, &mut events);
     drop(was);
+    for (hash, from, state, loading) in states {
+        tracing::info!(
+            frame = crate::frame::current(), scene = %format_args!("{hash:#010x}"), from, state, loading,
+            title_clock_ms = clock,
+            "cutscene: state observed (from 0 means first seen, 6 is playing)"
+        );
+    }
     for e in &events {
         count(e);
         if !may_say(e) {
@@ -343,11 +369,11 @@ pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64,
         let mb = |b: u64| b >> 20;
         let frame = crate::frame::current();
         match *e {
-            Event::Started { hash, to, waited, forced, loading } => tracing::info!(
-                frame, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, forced, loading,
+            Event::LeftWait { hash, to, waited, forced, was_loading, loading } => tracing::info!(
+                frame, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, forced, was_loading, loading,
                 pool_used_mb = mb(used), pool_budget_mb = mb(budget), pool_starved = starved,
                 "cutscene: a scene left its wait for what it needs ({}; the title starts it anyway past {} ms)",
-                if forced { "forced, the wait ran out" } else { "ready" }, READY_WAIT_MS
+                if forced { "forced, the wait ran out" } else { "no timeout flag" }, READY_WAIT_MS
             ),
             Event::Held { hash, held, loading } => tracing::info!(
                 frame, scene = %format_args!("{hash:#010x}"), held_ms = held, loading,
@@ -411,14 +437,14 @@ mod tests {
         let waiting = Look { wait_from: 1_000, loading: true, ..look(4) };
         step(&mut was, &[waiting], 5_000, &mut out);
         assert!(out.is_empty(), "a scene first seen says nothing");
-        step(&mut was, &[Look { forced: true, ..look(5) }], 11_002, &mut out);
-        assert_eq!(out, [Event::Started { hash: 0xABCD, to: 5, waited: 10_002, forced: true, loading: true }]);
+        step(&mut was, &[Look { forced: true, loading: true, ..look(5) }], 11_002, &mut out);
+        assert_eq!(out, [Event::LeftWait { hash: 0xABCD, to: 5, waited: 10_002, forced: true, was_loading: true, loading: true }]);
 
         out.clear();
         let mut was = Vec::new();
-        step(&mut was, &[Look { wait_from: 1_000, ..look(4) }], 1_500, &mut out);
+        step(&mut was, &[waiting], 1_500, &mut out);
         step(&mut was, &[look(5)], 3_000, &mut out);
-        assert_eq!(out, [Event::Started { hash: 0xABCD, to: 5, waited: 2_000, forced: false, loading: false }]);
+        assert_eq!(out, [Event::LeftWait { hash: 0xABCD, to: 5, waited: 2_000, forced: false, was_loading: true, loading: false }]);
     }
 
     #[test]
@@ -460,8 +486,9 @@ mod tests {
     fn the_window_counts_against_the_titles_figures() {
         reset();
         for e in [
-            Event::Started { hash: 1, to: 5, waited: 10_001, forced: true, loading: true },
-            Event::Started { hash: 2, to: 5, waited: 300, forced: false, loading: false },
+            Event::LeftWait { hash: 1, to: 5, waited: 10_001, forced: true, was_loading: true, loading: true },
+            Event::LeftWait { hash: 2, to: 5, waited: 300, forced: false, was_loading: true, loading: false },
+            Event::LeftWait { hash: 3, to: 10, waited: 400, forced: false, was_loading: true, loading: false },
             Event::Held { hash: 1, held: 5_001, loading: true },
             Event::Held { hash: 1, held: 800, loading: false },
             Event::Sectioned { hash: 1, to: 6, waited: 5_001, loading: true },
@@ -490,7 +517,7 @@ mod tests {
 
     #[test]
     fn late_and_forced_scenes_keep_their_lines_past_the_routine_quota() {
-        let start = |waited, forced, loading| Event::Started { hash: 1, to: 5, waited, forced, loading };
+        let start = |waited, forced, loading| Event::LeftWait { hash: 1, to: 5, waited, forced, was_loading: false, loading };
         assert!(!notable(&start(400, false, false)), "a scene ready in 400 ms is routine");
         assert!(notable(&start(400, false, true)));
         assert!(notable(&start(400, true, false)));

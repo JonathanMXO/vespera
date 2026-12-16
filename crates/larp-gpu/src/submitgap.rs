@@ -634,6 +634,11 @@ fn other_threads(skip: &[u32]) -> Vec<u32> {
 fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms: u64) {
     let resolve =
         |pcs: &[usize]| -> Vec<FrameLoc> { pcs.iter().map(|&pc| resolve_address(pc)).collect() };
+    // Before walking the threads: a fence can retire during the census.
+    let frame = crate::frame::current();
+    let started = crate::host::started();
+    let finished = crate::host::finished();
+    let pending = crate::framewaits::pending_at_gap();
     // The semaphore first, as near the gap's state as can be.
     let semaphore = RenderSemaphore::find();
     let words = semaphore.map(RenderSemaphore::words);
@@ -673,6 +678,10 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
         Ok(w) => format_semaphore(&w),
         Err(why) => format!("not read ({why})"),
     });
+    tracing::info!(
+        frame, started, finished, ?pending,
+        "submit-gap queue sample at {gap_ms} ms (pending signals, oldest fence, value, age ms; None if busy)"
+    );
     tracing::info!("{}", format_census_detail(gap_ms, said, &threads));
     let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     guard

@@ -96,6 +96,7 @@ unsafe impl Send for Slab {}
 unsafe impl Send for Entry {}
 
 /// The ring (module comment). Under the handles' lock, in the store.
+#[derive(Default)]
 pub(super) struct Ram {
     ceiling: Option<u64>,
     slabs: Vec<Slab>,
@@ -104,14 +105,11 @@ pub(super) struct Ram {
     entries: HashMap<Name, Entry>,
     /// What this frame parked: the frame, bytes, copies.
     frame: (u64, u64, usize),
+    /// Negative result only. A burst of drops shares one failed memory
+    /// check under the handles' lock. Always recheck before allocating.
+    no_room_frame: Option<u64>,
     /// A slab could not be made: no more are tried.
     refused: bool,
-}
-
-impl Default for Ram {
-    fn default() -> Self {
-        Ram { ceiling: None, slabs: Vec::new(), at: (0, 0), entries: HashMap::new(), frame: (0, 0, 0), refused: false }
-    }
 }
 
 /// Counts for the window line ([`window`]).
@@ -156,16 +154,15 @@ pub(crate) fn window() -> [u64; 10] {
     ]
 }
 
-/// Every subresource of a texture of description `d`, placed from `base`:
-/// the footprints and the bytes they span from `base`.
-fn footprints(d: &D3D12_RESOURCE_DESC, base: u64) -> Option<(Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, u64)> {
+/// Layout relative to the start of the park and the bytes it spans.
+fn footprints(d: &D3D12_RESOURCE_DESC) -> Option<(Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, u64)> {
     let host = crate::host::host()?;
     let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     let n = u32::from(d.MipLevels).max(1) * slices;
     let mut f = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
     let mut total = 0u64;
     // SAFETY: outputs for `n` subresources.
-    unsafe { host.device.GetCopyableFootprints(d, 0, n, base, Some(f.as_mut_ptr()), None, None, Some(&mut total)) };
+    unsafe { host.device.GetCopyableFootprints(d, 0, n, 0, Some(f.as_mut_ptr()), None, None, Some(&mut total)) };
     (total != u64::MAX && total > 0).then(|| (f.into_iter().enumerate().map(|(i, f)| (i as u32, f)).collect(), total))
 }
 
@@ -211,8 +208,12 @@ impl Ram {
     }
 
     /// A slab more, if the PC has memory to spare.
-    fn make_slab(&mut self) -> bool {
-        if self.refused || !pc_has_room() {
+    fn make_slab(&mut self, frame: u64) -> bool {
+        if self.refused || self.no_room_frame == Some(frame) {
+            return false;
+        }
+        if !pc_has_room() {
+            self.no_room_frame = Some(frame);
             return false;
         }
         let Some(host) = crate::host::host() else { return false };
@@ -265,17 +266,21 @@ impl Ram {
         if most == 0 || hosted.made().is_none() || self.entries.contains_key(&name) {
             return None;
         }
-        let (all, len) = footprints(hosted.desc(), 0)?;
+        if self.slabs.is_empty() && (self.refused || self.no_room_frame == Some(frame)) {
+            NO_ROOM.fetch_add(1, Relaxed);
+            return None;
+        }
+        let (mut copies, len) = footprints(hosted.desc())?;
         if self.frame.0 != frame {
             self.frame = (frame, 0, 0);
         }
-        let subs = all.len();
+        let subs = copies.len();
         if self.frame.1 + len > PARK_BYTES_A_FRAME || self.frame.2 + subs > PARK_COPIES_A_FRAME {
             SKIPPED.fetch_add(1, Relaxed);
             return None;
         }
         let (mut at, new, mut again) = place(self.at, self.slabs.len(), most, len)?;
-        if new && !self.make_slab() {
+        if new && !self.make_slab(frame) {
             // No slab more: go round the ones there are.
             if self.slabs.is_empty() {
                 NO_ROOM.fetch_add(1, Relaxed);
@@ -290,10 +295,12 @@ impl Ram {
             self.entries.retain(|_, e| e.slab != at.0 || e.turn == turn);
             FORGOTTEN.fetch_add((before - self.entries.len()) as u64, Relaxed);
         }
-        let (copies, end) = footprints(hosted.desc(), at.1)?;
-        self.at = (at.0, end);
-        self.frame.1 += len;
-        self.frame.2 += copies.len();
+        // place() returns an aligned base. Use the same layout we measured,
+        // as for the uploads in mips.rs, without a second device query.
+        for (_, footprint) in &mut copies {
+            footprint.Offset += at.1;
+        }
+        self.record_placement(at, len, copies.len());
         let recorded = Recorded::default();
         let buffer = self.slabs[at.0].buffer.clone();
         self.entries.insert(name, Entry {
@@ -308,6 +315,14 @@ impl Ram {
         PARKED.fetch_add(1, Relaxed);
         PARKED_KIB.fetch_add(len >> 10, Relaxed);
         Some(super::Op::Park { from: hosted.clone(), buffer, copies, recorded })
+    }
+
+    fn record_placement(&mut self, at: (usize, u64), len: u64, subs: usize) {
+        // GetCopyableFootprints returns a byte count, not the end offset.
+        // place() has already aligned the start and checked that this fits.
+        self.at = (at.0, at.1 + len);
+        self.frame.1 += len;
+        self.frame.2 += subs;
     }
 
     /// The parked texture of `name` for a change whose texture `into` is
@@ -370,6 +385,20 @@ mod tests {
         // Larger than a slab, or no ceiling: not parked.
         assert_eq!(place((0, 0), 1, 2, SLAB + 1), None);
         assert_eq!(place((0, 0), 0, 0, MB), None);
+    }
+
+    #[test]
+    fn consecutive_parks_do_not_overwrite_a_live_texture() {
+        let mut ram = Ram::default();
+        // Equal BC7 textures used to put the third park on top of the second.
+        // A shorter texture must not move the cursor backwards either.
+        let tex = 64 << 10;
+        for (len, start) in [(tex, 0), (tex, tex), (tex, 2 * tex), (17, 3 * tex), (tex, 3 * tex + ALIGN)] {
+            let (at, new, again) = place(ram.at, 1, 1, len).unwrap();
+            assert_eq!((at, new, again), ((0, start), false, false));
+            ram.record_placement(at, len, 1);
+        }
+        assert_eq!(ram.frame, (0, 4 * tex + 17, 5));
     }
 
     #[test]
