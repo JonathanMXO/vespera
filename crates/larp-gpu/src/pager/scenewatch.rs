@@ -225,9 +225,52 @@ pub(super) fn window() -> Window {
     }
 }
 
-/// Lines said of single events, at most.
-const SAY_AT_MOST: u64 = 512;
-static SAID: AtomicU64 = AtomicU64::new(0);
+/// Lines said of notable events ([`notable`]) in a run, at most.
+const SAY_NOTABLE_AT_MOST: u64 = 4096;
+/// Lines said of the other events a minute, at most. Test 46 spent a single
+/// cap of 512 lines in its first four minutes, mostly on scenes ready in
+/// 400 ms at a load, and said nothing of the yacht's or the hotel's scenes.
+const SAY_ROUTINE_A_MINUTE: u32 = 32;
+static SAID_NOTABLE: AtomicU64 = AtomicU64::new(0);
+/// The minute of the run the routine lines count in (high 32 bits) and how
+/// many were said in it (low 32).
+static SAID_ROUTINE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an event is worth a line past the routine quota: a start forced,
+/// with an event still loading or after a second or more; a hold; a section
+/// step past its 5 s; an end before the scene resolved.
+fn notable(e: &Event) -> bool {
+    match *e {
+        Event::Started { waited, forced, loading, .. } => forced || loading || waited >= 1_000,
+        Event::Held { .. } => true,
+        Event::Sectioned { waited, .. } => waited > SECTION_STEP_MS,
+        Event::Ended { from, .. } => from == 2,
+    }
+}
+
+/// Whether a routine line may be said in `minute`, given the quota's word
+/// `was`; and the word after it.
+fn routine_quota(was: u64, minute: u32) -> (bool, u64) {
+    let (at, n) = ((was >> 32) as u32, was as u32);
+    let n = if at == minute { n } else { 0 };
+    (n < SAY_ROUTINE_A_MINUTE, (u64::from(minute) << 32) | u64::from(n.saturating_add(1)))
+}
+
+/// Whether event `e` gets its line (taking it from its quota).
+fn may_say(e: &Event) -> bool {
+    if notable(e) {
+        return SAID_NOTABLE.fetch_add(1, Relaxed) < SAY_NOTABLE_AT_MOST;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let minute = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 60) as u32;
+    let mut said = false;
+    let _ = SAID_ROUTINE.fetch_update(Relaxed, Relaxed, |was| {
+        let (ok, next) = routine_quota(was, minute);
+        said = ok;
+        ok.then_some(next)
+    });
+    said
+}
 
 static FOLLOWED: Mutex<Vec<Followed>> = Mutex::new(Vec::new());
 
@@ -271,8 +314,9 @@ fn looks(list: usize) -> Vec<Look> {
 }
 
 /// Each frame begun, with `LARP_CARD_TIMES`: the scenes' steps since the
-/// last frame, counted for the window line and said one by one (at most
-/// [`SAY_AT_MOST`] lines).
+/// last frame, counted for the window line and said one by one (the
+/// notable ones up to [`SAY_NOTABLE_AT_MOST`] lines, the rest
+/// [`SAY_ROUTINE_A_MINUTE`] a minute).
 pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64, u8)) {
     if list == 0 || clock_at == 0 {
         return;
@@ -292,7 +336,7 @@ pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64,
     drop(was);
     for e in &events {
         count(e);
-        if SAID.fetch_add(1, Relaxed) >= SAY_AT_MOST {
+        if !may_say(e) {
             continue;
         }
         let (used, budget, starved) = pool();
@@ -442,5 +486,33 @@ mod tests {
             }
         );
         assert!(window().is_empty());
+    }
+
+    #[test]
+    fn late_and_forced_scenes_keep_their_lines_past_the_routine_quota() {
+        let start = |waited, forced, loading| Event::Started { hash: 1, to: 5, waited, forced, loading };
+        assert!(!notable(&start(400, false, false)), "a scene ready in 400 ms is routine");
+        assert!(notable(&start(400, false, true)));
+        assert!(notable(&start(400, true, false)));
+        assert!(notable(&start(2_452, false, false)));
+        assert!(notable(&Event::Held { hash: 1, held: 100, loading: false }));
+        assert!(!notable(&Event::Sectioned { hash: 1, to: 9, waited: 300, loading: false }));
+        assert!(notable(&Event::Sectioned { hash: 1, to: 9, waited: 5_001, loading: false }));
+        assert!(notable(&Event::Ended { hash: 1, from: 2 }));
+        assert!(!notable(&Event::Ended { hash: 1, from: 9 }));
+    }
+
+    #[test]
+    fn the_routine_quota_is_a_minutes_and_comes_back_the_next() {
+        let mut word = 0u64;
+        for _ in 0..SAY_ROUTINE_A_MINUTE {
+            let (ok, next) = routine_quota(word, 3);
+            assert!(ok);
+            word = next;
+        }
+        assert!(!routine_quota(word, 3).0, "the minute's quota is spent");
+        let (ok, next) = routine_quota(word, 4);
+        assert!(ok, "a new minute has its own");
+        assert_eq!(next, (4u64 << 32) | 1);
     }
 }
