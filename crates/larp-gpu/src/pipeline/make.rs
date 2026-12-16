@@ -2102,9 +2102,9 @@ fn progress() {
                 }
             }
             // Held at its first screen, the title shows nothing: the wait
-            // screen takes the output until the hold ends, painted anew only
-            // when what it says changes ([`wait_due`]): each picture is a
-            // whole output's upload.
+            // screen takes the output until the hold ends, painted anew when
+            // what it says changes and four times a second for what moves on
+            // it ([`wait_due`]): each picture is a whole output's upload.
             if hold {
                 let first_run = !loading_cache;
                 let minutes_left = first_run
@@ -2180,6 +2180,9 @@ const RATE_STEP: Duration = Duration::from_secs(10);
 const WAIT_FADE_STEPS: f32 = 16.0;
 /// How often at most the wait screen is painted anew for its count alone.
 const WAIT_COUNT_STEP: Duration = Duration::from_millis(500);
+/// The pace of what moves on the wait screen ([`crate::overlay::WAIT_MOTION_MS`]),
+/// a little under it so that every look of the progress' loop paints.
+const WAIT_MOTION_STEP: Duration = Duration::from_millis(crate::overlay::WAIT_MOTION_MS - 20);
 
 /// What the wait screen says: the whole percent done, the count, whether
 /// from the cache, the minutes left and the tip; and its scene, with the
@@ -2215,9 +2218,13 @@ impl WaitSays {
 /// Whether the wait screen is painted anew, after `said` painted `ago`, to say
 /// `says`: at once for a new percent, total, source, time left, tip or step
 /// of its scenes' fade; for the
-/// count alone once [`WAIT_COUNT_STEP`] has passed; not when nothing changed.
+/// count alone once [`WAIT_COUNT_STEP`] has passed; for what moves on it
+/// once [`WAIT_MOTION_STEP`] has; not sooner when nothing changed.
 fn wait_due(said: Option<(&WaitSays, Duration)>, says: &WaitSays) -> bool {
     let Some((said, ago)) = said else { return true };
+    if ago >= WAIT_MOTION_STEP {
+        return true;
+    }
     if said == says {
         return false;
     }
@@ -3540,18 +3547,20 @@ mod tests {
     }
 
     /// The wait screen (a whole output's upload) is painted anew for what it
-    /// says, the count alone twice a second at most, never for nothing.
+    /// says, the count alone twice a second at most, and for what moves on it
+    /// four times a second.
     #[test]
     fn the_wait_screen_is_painted_anew_only_when_what_it_says_changes() {
         use crate::overlay::{WAIT_TIP_MS, Wait};
         let at = |made, minutes_left, ms| WaitSays::of(&Wait { made, of: 7300, loading_cache: false, first_run: true, minutes_left, ms });
         let said = at(730, Some(9), 0);
         assert_eq!(said.percent, 10);
-        let soon = Duration::from_millis(250);
-        // The first picture, and nothing new.
+        let soon = Duration::from_millis(100);
+        // The first picture, and nothing new: only for what moves, a look later.
         assert!(wait_due(None, &said));
         assert!(!wait_due(Some((&said, soon)), &said));
-        assert!(!wait_due(Some((&said, Duration::from_secs(60))), &said));
+        assert!(wait_due(Some((&said, WAIT_MOTION_STEP)), &said));
+        assert!(wait_due(Some((&said, Duration::from_millis(250))), &said));
         // The count alone: after half a second.
         assert!(!wait_due(Some((&said, soon)), &at(740, Some(9), 0)));
         assert!(wait_due(Some((&said, WAIT_COUNT_STEP)), &at(740, Some(9), 0)));

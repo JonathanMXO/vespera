@@ -669,14 +669,17 @@
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
         "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+        "wait.almost": "Neredeyse hazır…",
         "wait.auto_start": "Bitince oyun kendiliğinden devam eder: hiçbir tuşa basmana gerek yok.",
         "wait.count": "{0} / {1} ardışık düzen",
         "wait.loading_detail": "Ekran kartının önceden hazırladığı gölgelendiriciler okunuyor: oyun birkaç saniye içinde başlar.",
         "wait.tip": "İPUCU",
+        "wait.tip.coffee": "Bir kahve için iyi bir an: bu bekleme yalnızca ilk seferde olur.",
         "wait.tip.f10": "F10, oyunun her anında Vespera ayarlarını açar.",
         "wait.tip.f12": "F12, bu oturumun klasörüne ekran görüntüsü kaydeder.",
         "wait.tip.f8": "F8, araç sürerken kameranın otomatik ortalanmasını açar veya kapatır.",
         "wait.tip.f9": "F9 performans panelini gösterir: küçük, orta, büyük veya kapalı.",
-        "wait.tip.quit": "Ardışık düzen önbelleğini korumak için F10 ile çık: sonraki açılış daha hızlı olur."
+        "wait.tip.quit": "Ardışık düzen önbelleğini korumak için F10 ile çık: sonraki açılış daha hızlı olur.",
+        "wait.tip.restart": "Bittiğinde F10 ile çık ve oyunu yeniden başlat: ikinci açılış daha iyi çalışır."
     }
 }

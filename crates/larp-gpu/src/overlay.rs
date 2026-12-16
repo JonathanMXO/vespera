@@ -247,6 +247,11 @@ pub const WAIT_TIP_MS: u64 = 6000;
 /// look while it fades, and not for its scene while it does not.
 pub const WAIT_SCENE_MS: u64 = 15_000;
 pub const WAIT_FADE_MS: u64 = 3_000;
+/// How often the wait screen is painted anew for what moves on it (its painter's glints, boat,
+/// gulls, stars and neon): a look every quarter second, the progress' own pace. A look at 1080p
+/// is a few milliseconds of one thread and an upload of the output, beside the workers'
+/// compiles.
+pub const WAIT_MOTION_MS: u64 = 250;
 
 /// The wait screen's scene at `ms`: how many it has turned through (the
 /// painter takes it modulo its number of scenes) and, while it fades into the
