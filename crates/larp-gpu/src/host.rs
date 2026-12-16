@@ -894,6 +894,9 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    // Once, on native NVIDIA: the driver shader cache trimmer.
+    #[cfg(windows)]
+    crate::drivercache::start();
     crate::poolheap::let_go_earlier();
     crate::shadow::let_go_idle();
     crate::shadow::let_go_idle_objects();
