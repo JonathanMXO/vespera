@@ -115,6 +115,8 @@ namespace Larp
             { "Intercala fotogramas generados entre los que dibuja la GPU. Los multiplicadores disponibles dependen de la tarjeta y del generador.",
               "Generated frames between the ones the GPU draws. The multipliers available depend on the card and the generator." },
             { "Límite de FPS", "FPS limit" },
+            { "Sincronización vertical", "Vertical sync" },
+            { "Espera al refresco de la pantalla para que la imagen no se corte en franjas al girar la cámara. Úsala si tu pantalla no tiene G-SYNC ni FreeSync; añade un poco de retraso.", "Waits for the screen's refresh so the picture does not tear into strips as the camera turns. Use it if your screen has neither G-SYNC nor FreeSync; it adds a little delay." },
             { "Fija el objetivo de fotogramas por segundo y el intervalo mínimo del reloj de GAME TITLE.",
               "The frames-per-second target and the shortest tick of the GAME TITLE clock." },
             { "Trazado de rayos", "Ray tracing" }, { "Personalizado (F10)", "Custom (F10)" },

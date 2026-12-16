@@ -515,6 +515,14 @@ namespace Larp
                 new string[] { "30 fps", "40 fps", "60 fps" },
                 "Fija el objetivo de fotogramas por segundo y el intervalo mínimo del reloj de GAME TITLE." + f10)
                 { Ini = "frame_rate", Kind = Kind.Segments });
+            // A screen without variable refresh (G-SYNC, FreeSync) shows a present made mid-refresh as a torn
+            // picture, lines across it as the camera turns (Test 45, a 60 Hz laptop panel the integrated GPU
+            // drives). The engine's own switch: presents wait for the refresh, the borderless window is composed.
+            list.Add(new Opt(Group.Main, "vsync", "Sincronización vertical", "off",
+                new string[] { "off", "on" },
+                new string[] { "No", "Sí" },
+                "Espera al refresco de la pantalla para que la imagen no se corte en franjas al girar la cámara. Úsala si tu pantalla no tiene G-SYNC ni FreeSync; añade un poco de retraso.")
+                { Env = "LARP_NO_TEARING", Sets = new string[] { null, "1" }, Kind = Kind.Segments });
             list.Add(new Opt(Group.Main, "raytracing", "Trazado de rayos", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "series-s-6gb", "custom" },
                 new string[] { "Auto", "Ultra", "Alto", "Medio", "Bajo", "Series S (6 GB)", "Personalizado (F10)" },

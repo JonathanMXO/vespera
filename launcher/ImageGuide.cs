@@ -10,7 +10,7 @@ namespace Larp
         static readonly string[][] blocks = {
             new[] { "resolution","display","window","hdr" },
             new[] { "upscaler","upscaler_mode","sharpening" },
-            new[] { "fps","framegen" },
+            new[] { "fps","vsync","framegen" },
             new[] { "raytracing","exposure" },
             new[] { "textures" },
             new[] { "console","first_person","close_on_play" }

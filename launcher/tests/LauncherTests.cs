@@ -190,6 +190,9 @@ namespace Larp
             Same("MFG Unlocker on", Settings.Value(mfg, options, "mfg_unlocker") + "|" + Settings.Value(mfg, options, "framegen_by") + "|"
                 + Settings.Value(mfg, options, "framegen"), "on|dlss|2x");
             Same("MFG Unlocker environment", Settings.Environment_(mfg, options, runtime)["LARP_MFG_UNLOCKER"], "1");
+            // Vertical sync: the engine's LARP_NO_TEARING when chosen, nothing (tearing allowed) by default.
+            Same("vertical sync on", Settings.Environment_(Stored("vsync", "on"), options, runtime)["LARP_NO_TEARING"], "1");
+            Same("vertical sync off by default", Settings.Environment_(new Store(), options, runtime).ContainsKey("LARP_NO_TEARING").ToString(), "False");
             int mostMfg;
             Same("MFG cards", (Machine.MfgHelps("NVIDIA GeForce RTX 3050") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 2060 SUPER") ? "y" : "n")
                 + (Machine.MfgHelps("NVIDIA GeForce RTX 3070 Laptop GPU") ? "y" : "n") + (Machine.MfgHelps("NVIDIA GeForce RTX 4050 Laptop GPU") ? "y" : "n")
