@@ -448,23 +448,31 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers, from `larp_gpu::pipeline::make::memory_cap` but
+/// 8 up to 24 GiB (below).
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
 /// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
+/// default decompression workers to `memory_cap(ram_gib)` (8 at <=24 GiB,
+/// 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
 /// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+///
+/// 8, not the compile workers' 4, on 16 GiB PCs since Test 47: a scene's load
+/// asks 2000-3000 reads at once (1 GB in 5 s at the yacht's arrival), each about
+/// 1 ms of a worker (0.7 read, 0.35 inflate), and with 4 the last of them waited
+/// 1.8 s in the queue (99%), the cutscene starting late. A worker holds one
+/// request's buffers (at most 16 MiB, nearly all under 1 MiB) and the staged
+/// bytes stay bounded by `STAGING` whatever the count; the hold's compiles are
+/// over before a scene loads.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 24 => 8,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
         Some(_) => 24,
@@ -1492,11 +1500,13 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(15), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(15), 12), 8);
+        assert_eq!(dstorage_workers_for(Some(15), 6), 6);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 8);
         assert_eq!(dstorage_workers_for(Some(25), 16), 12);
         assert_eq!(dstorage_workers_for(Some(31), 24), 12);
         assert_eq!(dstorage_workers_for(Some(32), 16), 12);
