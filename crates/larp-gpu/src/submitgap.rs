@@ -76,6 +76,15 @@ const TAIL_SLACK: usize = 16 << 10;
 const MAX_FRAMES: usize = 12;
 /// Maximum entries shown per list in the per-window log line.
 const TOP_PLACES: usize = 8;
+/// A gap this long has every other thread of the process sampled once
+/// ([`census`]): the submitting thread mostly waits in a lock of the title's
+/// (`+0x569f0`, a semaphore taken unit by unit, from `+0x6254`), 466-517 ms
+/// in Tests 44 and 45, and whoever holds that lock is on another thread.
+const CENSUS_AT_MS: u64 = 250;
+/// Threads sampled in one census at most.
+const CENSUS_MAX_THREADS: usize = 512;
+/// Title frames kept of the submitting thread's chain in a census.
+const CHAIN_FRAMES: usize = 5;
 
 /// OS thread ID of the title's submitting thread (0: none seen yet).
 static SUBMIT_TID: AtomicU32 = AtomicU32::new(0);
@@ -90,6 +99,8 @@ static WATCHER: Once = Once::new();
 /// suspended (only after `ResumeThread`), so no deadlock with the submitting
 /// thread is possible.
 static STATS: Mutex<Option<WindowStats>> = Mutex::new(None);
+/// Aggregated censuses for the current reporting window (same discipline).
+static CENSUS: Mutex<Option<CensusStats>> = Mutex::new(None);
 
 /// Monotonic nanoseconds since the first timestamp read here (>= 1).
 fn now_ns() -> u64 {
@@ -275,6 +286,226 @@ fn pick_caller(returns: &[FrameLoc]) -> Option<CallerKey> {
         })
 }
 
+/// Where a title thread stood in a census: running (its RIP in the title's,
+/// our or the driver's code) or waiting (in `ntdll` or elsewhere), at the
+/// first frame of the title, ours or the driver, with the title's frame that
+/// called into it when that first frame is ours or the driver's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Standing {
+    running: bool,
+    at: FrameLoc,
+    from: Option<FrameLoc>,
+}
+
+impl Standing {
+    fn format(&self) -> String {
+        match &self.from {
+            Some(from) => format!("{} <- {}", self.at.format_place(), from.format_short()),
+            None => self.at.format_place(),
+        }
+    }
+}
+
+/// A thread's standing, if a frame of the title is on its stack (the title's
+/// threads; the layer's own run no title code and hold none of its locks).
+fn standing(frames: &[FrameLoc]) -> Option<Standing> {
+    let rip = frames.first()?;
+    frames.iter().find(|f| f.kind == ModuleKind::Title)?;
+    let code = |f: &FrameLoc| {
+        matches!(
+            f.kind,
+            ModuleKind::Title | ModuleKind::Ours | ModuleKind::Driver
+        )
+    };
+    let pos = frames.iter().position(code)?;
+    let at = frames[pos].clone();
+    let from = if at.kind == ModuleKind::Title {
+        None
+    } else {
+        frames[pos + 1..]
+            .iter()
+            .find(|f| f.kind == ModuleKind::Title)
+            .cloned()
+    };
+    Some(Standing {
+        running: code(rip),
+        at,
+        from,
+    })
+}
+
+/// The title frames of a stack, innermost first, at most [`CHAIN_FRAMES`].
+fn title_chain(frames: &[FrameLoc]) -> Vec<FrameLoc> {
+    frames
+        .iter()
+        .filter(|f| f.kind == ModuleKind::Title)
+        .take(CHAIN_FRAMES)
+        .cloned()
+        .collect()
+}
+
+/// Censuses of one reporting window.
+#[derive(Default)]
+struct CensusStats {
+    censuses: u64,
+    threads: u64,
+    standings: HashMap<Standing, u64>,
+    chains: HashMap<Vec<FrameLoc>, u64>,
+}
+
+impl CensusStats {
+    fn record(&mut self, submitting: &[FrameLoc], others: &[Vec<FrameLoc>]) {
+        self.censuses += 1;
+        let chain = title_chain(submitting);
+        if !chain.is_empty() {
+            *self.chains.entry(chain).or_insert(0) += 1;
+        }
+        for frames in others {
+            if let Some(st) = standing(frames) {
+                self.threads += 1;
+                *self.standings.entry(st).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+/// The census line; `None` when no gap was long enough.
+fn format_census(frames: f64, stats: &CensusStats) -> Option<String> {
+    if stats.censuses == 0 {
+        return None;
+    }
+    let top = |pick: &dyn Fn(&Standing) -> bool| -> String {
+        let mut v: Vec<(String, u64)> = stats
+            .standings
+            .iter()
+            .filter(|(st, _)| pick(st))
+            .map(|(st, &n)| (st.format(), n))
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let v: Vec<String> = v
+            .into_iter()
+            .take(TOP_PLACES)
+            .map(|(p, n)| format!("{p} ({n})"))
+            .collect();
+        if v.is_empty() {
+            "none".into()
+        } else {
+            v.join(", ")
+        }
+    };
+    let mut chains: Vec<(String, u64)> = stats
+        .chains
+        .iter()
+        .map(|(c, &n)| {
+            (
+                c.iter()
+                    .map(FrameLoc::format_short)
+                    .collect::<Vec<_>>()
+                    .join(" <- "),
+                n,
+            )
+        })
+        .collect();
+    chains.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let chains: Vec<String> = chains
+        .into_iter()
+        .take(4)
+        .map(|(c, n)| format!("{c} ({n})"))
+        .collect();
+    Some(format!(
+        "submit-gap census (LARP_CARD_TIMES), every title thread sampled once a gap passed {CENSUS_AT_MS} ms, \
+         over {frames:.0} frames: {} censuses, {} title threads; the submitting thread's title frames: {}; \
+         running: {}; waiting in the layer or the driver: {}; waiting in the title: {}",
+        stats.censuses,
+        stats.threads,
+        if chains.is_empty() {
+            "none".into()
+        } else {
+            chains.join(", ")
+        },
+        top(&|st| st.running),
+        top(&|st| !st.running && st.at.kind != ModuleKind::Title),
+        top(&|st| !st.running && st.at.kind == ModuleKind::Title),
+    ))
+}
+
+/// Whether a census is due: once per gap ([`SUBMIT_SEQ`] value), past
+/// [`CENSUS_AT_MS`].
+fn census_due(done_seq: u64, seq: u64, gap_ns: u64) -> bool {
+    done_seq != seq && gap_ns >= CENSUS_AT_MS * 1_000_000
+}
+
+/// The ids of this process's threads but `skip`, at most
+/// [`CENSUS_MAX_THREADS`].
+fn other_threads(skip: &[u32]) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut ids = Vec::new();
+    // SAFETY: a snapshot of every thread, walked with a sized entry; no thread
+    // is suspended meanwhile.
+    unsafe {
+        let process = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return ids;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more && ids.len() < CENSUS_MAX_THREADS {
+            if entry.th32OwnerProcessID == process && !skip.contains(&entry.th32ThreadID) {
+                ids.push(entry.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    ids
+}
+
+/// Samples the submitting thread (`submitting`, open) and every other thread
+/// but the watcher, one at a time: each is suspended only while its context
+/// and stack are copied ([`sample_thread_into`]); nothing is resolved or
+/// locked until it runs again.
+fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch) {
+    let resolve =
+        |pcs: &[usize]| -> Vec<FrameLoc> { pcs.iter().map(|&pc| resolve_address(pc)).collect() };
+    let waiter = if sample_thread_into(submitting, scratch) {
+        resolve(&scratch.frames)
+    } else {
+        Vec::new()
+    };
+    let mut others = Vec::new();
+    for tid in other_threads(skip) {
+        // SAFETY: opens a thread of our own process for sampling.
+        let h = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        if h.is_null() {
+            continue;
+        }
+        let sampled = sample_thread_into(h, scratch);
+        // SAFETY: opened above; resumed by `sample_thread_into`.
+        unsafe { CloseHandle(h) };
+        if sampled {
+            others.push(resolve(&scratch.frames));
+        }
+    }
+    let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(CensusStats::default)
+        .record(&waiter, &others);
+}
+
 /// Pure gap-sampler state machine (unit-tested independently of wall-clock OS
 /// threads).
 #[derive(Default)]
@@ -362,6 +593,12 @@ pub(crate) fn report(frames: f64) {
     };
     if let Some(stats) = taken
         && let Some(line) = format_report(frames, &stats)
+    {
+        tracing::info!("{line}");
+    }
+    let census = CENSUS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(stats) = census
+        && let Some(line) = format_census(frames, &stats)
     {
         tracing::info!("{line}");
     }
@@ -522,8 +759,11 @@ fn sample_thread_into(thread: HANDLE, scratch: &mut SampleScratch) -> bool {
             let rsp = ctx.0.Rsp as usize;
             let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             if rsp != 0
-                && VirtualQuery(rsp as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
-                    != 0
+                && VirtualQuery(
+                    rsp as *const c_void,
+                    &mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                ) != 0
                 && mbi.State == MEM_COMMIT
                 && (mbi.Protect & PAGE_GUARD) == 0
             {
@@ -560,13 +800,7 @@ fn sample_thread_into(thread: HANDLE, scratch: &mut SampleScratch) -> bool {
 /// Unwinds up to [`MAX_FRAMES`] addresses from `context` using a private copy
 /// of the stack (`buf[head..head + len]` holds the bytes copied from
 /// `context.Rsp`, surrounded by zeroed head/tail slack).
-fn unwind_copy(
-    context: CONTEXT,
-    buf: &[u8],
-    head: usize,
-    len: usize,
-    frames: &mut Vec<usize>,
-) {
+fn unwind_copy(context: CONTEXT, buf: &[u8], head: usize, len: usize, frames: &mut Vec<usize>) {
     let mut aligned = AlignedContext(context);
     let ctx = &mut aligned.0;
     if ctx.Rip == 0 {
@@ -753,6 +987,7 @@ fn watcher_loop() {
     let mut target = ThreadHandle::empty();
     let mut budget = GapBudget::default();
     let mut resolved = Vec::with_capacity(MAX_FRAMES);
+    let mut census_seq = 0u64;
 
     loop {
         let tid = SUBMIT_TID.load(Ordering::Relaxed);
@@ -763,6 +998,12 @@ fn watcher_loop() {
             continue;
         }
         let gap_ns = now_ns().saturating_sub(last_ns);
+        if census_due(census_seq, seq, gap_ns)
+            && let Some(handle) = target.get_or_open(tid)
+        {
+            census_seq = seq;
+            census(handle, &[my_tid, tid], &mut scratch);
+        }
         let Some(first_in_gap) = budget.should_sample(seq, gap_ns) else {
             std::thread::sleep(WATCH_POLL);
             continue;
@@ -889,7 +1130,10 @@ mod tests {
         assert_eq!(b.should_sample(1, 99_999_999), None);
         assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS), Some(true));
         for _ in 1..MAX_SAMPLES_PER_GAP {
-            assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS + 10_000_000), Some(false));
+            assert_eq!(
+                b.should_sample(1, GAP_THRESHOLD_NS + 10_000_000),
+                Some(false)
+            );
         }
         // Cap reached for sequence 1.
         assert_eq!(b.should_sample(1, GAP_THRESHOLD_NS + 500_000_000), None);
@@ -957,7 +1201,11 @@ mod tests {
 
         for _ in 0..10 {
             if sample_thread_into(os_handle, &mut scratch) {
-                let locs: Vec<FrameLoc> = scratch.frames.iter().map(|&pc| resolve_address(pc)).collect();
+                let locs: Vec<FrameLoc> = scratch
+                    .frames
+                    .iter()
+                    .map(|&pc| resolve_address(pc))
+                    .collect();
                 if matches!(locs[0].kind, ModuleKind::Ntdll | ModuleKind::Other) {
                     saw_sleep_rip = true;
                 }
@@ -986,5 +1234,126 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(saw_sleep_rip, "expected leaf RIP inside ntdll/kernel sleep");
+    }
+
+    #[test]
+    fn a_census_places_title_threads_and_skips_the_layers_own() {
+        let ntdll = loc(ModuleKind::Ntdll, "ntdll.dll", 0x16_6464);
+        let ours = loc(ModuleKind::Ours, "vespera.exe", 0x68_be4d);
+        let title = |o| loc(ModuleKind::Title, "", o);
+        // Waiting in ntdll, called by the title: waiting in the title at its frame.
+        let w = standing(&[ntdll.clone(), title(0x56a0d), title(0x4e7f358)]).unwrap();
+        assert!(!w.running);
+        assert_eq!(w.at, title(0x56a0d));
+        assert_eq!(w.from, None);
+        // Waiting inside the layer for a title call: the layer's place and the title's caller.
+        let l = standing(&[ntdll.clone(), ours.clone(), title(0x1234), title(0x5678)]).unwrap();
+        assert!(!l.running);
+        assert_eq!(
+            (l.at.clone(), l.from.clone()),
+            (ours.clone(), Some(title(0x1234)))
+        );
+        assert_eq!(l.format(), "vespera.exe+0x68be4d <- +0x1234");
+        // Running title code.
+        assert!(standing(&[title(0x99), title(0x77)]).unwrap().running);
+        // A thread of the layer's own, with no title frame, is not counted.
+        assert_eq!(standing(&[ntdll, ours]), None);
+        assert_eq!(standing(&[]), None);
+    }
+
+    #[test]
+    fn a_census_is_taken_once_a_gap_and_only_past_its_threshold() {
+        let at = CENSUS_AT_MS * 1_000_000;
+        assert!(!census_due(0, 7, at - 1));
+        assert!(census_due(0, 7, at));
+        assert!(!census_due(7, 7, at * 4));
+        assert!(census_due(7, 8, at));
+    }
+
+    #[test]
+    fn the_census_line_names_the_waiters_chain_and_the_threads_by_standing() {
+        let ntdll = loc(ModuleKind::Ntdll, "ntdll.dll", 0x16_6464);
+        let ours = loc(ModuleKind::Ours, "vespera.exe", 0x10);
+        let title = |o| loc(ModuleKind::Title, "", o);
+        let waiter = [
+            ntdll.clone(),
+            title(0x56a0d),
+            title(0x4e7f358),
+            title(0x6259),
+            title(0x100),
+            title(0x200),
+            title(0x300),
+        ];
+        let others = vec![
+            vec![title(0xaaa), title(0xbbb)],
+            vec![ntdll.clone(), ours, title(0xccc)],
+            vec![ntdll.clone(), title(0xddd)],
+            vec![ntdll],
+        ];
+        let mut stats = CensusStats::default();
+        assert_eq!(format_census(60.0, &stats), None);
+        stats.record(&waiter, &others);
+        assert_eq!(title_chain(&waiter).len(), CHAIN_FRAMES);
+        let line = format_census(60.0, &stats).unwrap();
+        assert!(line.contains("1 censuses, 3 title threads"), "{line}");
+        assert!(
+            line.contains(
+                "title frames: +0x56a0d <- +0x4e7f358 <- +0x6259 <- +0x100 <- +0x200 (1)"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("running: +0xaaa en la imagen del título (1)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("waiting in the layer or the driver: vespera.exe+0x10 <- +0xccc (1)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("waiting in the title: +0xddd en la imagen del título (1)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_census_walks_the_live_process_and_skips_whom_it_is_told() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let sleeper = std::thread::spawn(move || {
+            // SAFETY: plain OS query.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            while !stopping.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let tid = rx.recv().unwrap();
+        // SAFETY: plain OS query.
+        let me = unsafe { GetCurrentThreadId() };
+        let all = other_threads(&[me]);
+        assert!(all.contains(&tid) && !all.contains(&me));
+        assert!(!other_threads(&[me, tid]).contains(&tid));
+        // SAFETY: opens a thread of our own process for sampling.
+        let h = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        assert!(!h.is_null());
+        let mut scratch = SampleScratch::new();
+        census(h, &[me, tid], &mut scratch);
+        // SAFETY: opened above.
+        unsafe { CloseHandle(h) };
+        stop.store(true, Ordering::Relaxed);
+        sleeper.join().unwrap();
+        let stats = CENSUS.lock().unwrap().take().unwrap();
+        // No title image in a test: one census, no title threads, no chain.
+        assert_eq!(
+            (stats.censuses, stats.threads, stats.chains.len()),
+            (1, 0, 0)
+        );
     }
 }
