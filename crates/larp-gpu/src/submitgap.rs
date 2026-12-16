@@ -174,21 +174,23 @@ impl RenderSemaphore {
             .as_ref()
     }
 
-    /// Its five words now; `None` while there is no render context.
-    fn words(&self) -> Option<[u64; 5]> {
+    /// Its five words now; else why they were not read, as a census line says it (Test 47 read
+    /// none in 44 censuses, and its line did not say why).
+    fn words(&self) -> Result<[u64; 5], String> {
         let mut context = [0u8; 8];
         if !read_own(self.base + render_sem::CONTEXT_GLOBAL, &mut context) {
-            return None;
+            return Err("the context's global unreadable".into());
         }
         let context = u64::from_le_bytes(context) as usize;
         if context == 0 {
-            return None;
+            return Err("no render context: its global holds 0".into());
         }
         let mut raw = [0u8; 40];
-        if !read_own(context.checked_add(render_sem::SEMAPHORE)?, &mut raw) {
-            return None;
+        let at = context.checked_add(render_sem::SEMAPHORE).ok_or_else(|| format!("context {context:#x} out of range"))?;
+        if !read_own(at, &mut raw) {
+            return Err(format!("context {context:#x} unreadable at +{:#x}", render_sem::SEMAPHORE));
         }
-        Some(std::array::from_fn(|i| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())))
+        Ok(std::array::from_fn(|i| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())))
     }
 
     /// Whether a stack of code addresses `pcs` holds a unit: one of its
@@ -634,7 +636,7 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
         |pcs: &[usize]| -> Vec<FrameLoc> { pcs.iter().map(|&pc| resolve_address(pc)).collect() };
     // The semaphore first, as near the gap's state as can be.
     let semaphore = RenderSemaphore::find();
-    let words = semaphore.and_then(RenderSemaphore::words);
+    let words = semaphore.map(RenderSemaphore::words);
     let waiter = if sample_thread_into(submitting, scratch) {
         resolve(&scratch.frames)
     } else {
@@ -667,7 +669,11 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
         .zip(&holding)
         .filter_map(|(frames, &holds)| standing(frames).map(|st| (st, title_chain(frames), holds)))
         .collect();
-    tracing::info!("{}", format_census_detail(gap_ms, words.as_ref().map(format_semaphore), &threads));
+    let said = words.map(|w| match w {
+        Ok(w) => format_semaphore(&w),
+        Err(why) => format!("not read ({why})"),
+    });
+    tracing::info!("{}", format_census_detail(gap_ms, said, &threads));
     let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(CensusStats::default)
@@ -1200,6 +1206,28 @@ fn watcher_loop() {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    /// A semaphore whose context's global is `global`, in this process.
+    fn semaphore_at(global: &u64) -> RenderSemaphore {
+        RenderSemaphore { base: std::ptr::from_ref(global) as usize - render_sem::CONTEXT_GLOBAL }
+    }
+
+    #[test]
+    fn the_semaphore_says_why_it_was_not_read() {
+        // A global holding 0: no context yet, said as such.
+        let empty = 0u64;
+        assert_eq!(semaphore_at(&empty).words(), Err("no render context: its global holds 0".into()));
+        // A context that cannot be read (the null page past the semaphore's offset).
+        let wild = 0x10u64;
+        let why = semaphore_at(&wild).words().unwrap_err();
+        assert!(why.starts_with("context 0x10 unreadable at +0x1b38"), "{why}");
+        // A context that can: its five words, from +0x1b38.
+        let mut context = vec![0u64; (render_sem::SEMAPHORE + 40) / 8];
+        let words = [0x3_0000_0291u64, 0, 0x10, 0x18, 0x20];
+        context[render_sem::SEMAPHORE / 8..].copy_from_slice(&words);
+        let global = context.as_ptr() as u64;
+        assert_eq!(semaphore_at(&global).words(), Ok(words));
+    }
 
     fn loc(kind: ModuleKind, module: &str, offset: usize) -> FrameLoc {
         FrameLoc {
