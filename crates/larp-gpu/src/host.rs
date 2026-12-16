@@ -2483,6 +2483,16 @@ pub fn on_report(report: fn()) {
     ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
+/// What the runtime prints with each report when the card's times are
+/// taken (`LARP_CARD_TIMES`), in every build: `larp-hle`'s storage counts,
+/// which a diagnostics build prints with [`on_report`]'s.
+static ON_TIMED_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Adds to what the runtime prints with each report under `LARP_CARD_TIMES`.
+pub fn on_timed_report(report: fn()) {
+    ON_TIMED_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+}
+
 /// What the runtime prints with each report in every build, release too
 /// (`larp-hle` gameinput's line).
 static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
@@ -15369,6 +15379,12 @@ impl Meter {
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
+            }
+            if crate::cardzones::times() {
+                let reports = ON_TIMED_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for report in reports {
+                    report();
+                }
             }
             #[cfg(feature = "diagnostics")]
             {

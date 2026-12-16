@@ -1,13 +1,16 @@
-//! Diagnostics builds: what the storage requests are and where their time
-//! goes, printed with the GPU side's report every five seconds
-//! (`larp_gpu::on_report`). Requests by kind (zlib, BCPack by BC format,
+//! Diagnostics builds, and any build run with `LARP_CARD_TIMES`: what the
+//! storage requests are and where their time goes, printed with the GPU
+//! side's report every five seconds (`larp_gpu::on_report`, or
+//! `larp_gpu::on_timed_report` in a release build). Tests 44 and 45 had
+//! cutscenes wait 0.5-6.3 s for what they need with no load refused for
+//! room, and voices run dry, with nothing in the log of the reads. Requests by kind (zlib, BCPack by BC format,
 //! both, plain) with their destination bytes, destination sizes, the
 //! sources (file or memory), each request's time by phase (exclusive:
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals and the decoded-result store's counts. Otherwise the same calls
+//! return at once ([`enabled`]).
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -37,53 +40,45 @@ pub(super) enum Served {
     Failed,
 }
 
-#[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
-#[cfg(not(feature = "diagnostics"))]
-pub(super) use off::*;
-
-#[cfg(not(feature = "diagnostics"))]
-mod off {
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
-    }
-
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
-    }
-    pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
-    pub(crate) fn depth(_: usize) {}
-    pub(crate) fn refused() {}
+/// Whether the counts are kept: a diagnostics build, or `LARP_CARD_TIMES`
+/// (as `larp_gpu`'s card times read it).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "diagnostics")
+        || *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
-#[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
+    #[cfg(feature = "diagnostics")]
+    use super::super::store;
+    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted.
+    /// When a request or status entry was submitted (none kept when the
+    /// counts are not: [`super::enabled`]).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
+    pub(crate) struct Stamp(pub(super) Option<Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
+            Stamp(super::enabled().then(Instant::now))
+        }
+    }
+
+    /// A line of the report: at info with `LARP_CARD_TIMES` (the test
+    /// sessions' logs), else at debug as in a diagnostics build.
+    fn say(line: std::fmt::Arguments) {
+        if cfg!(feature = "diagnostics") && std::env::var_os("LARP_CARD_TIMES").is_none() {
+            tracing::debug!("{line}");
+        } else {
+            tracing::info!("{line}");
         }
     }
 
@@ -137,6 +132,9 @@ mod on {
 
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !super::enabled() {
+            return f();
+        }
         let outer = boundary(Some(phase));
         let result = f();
         boundary(outer);
@@ -145,7 +143,10 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        let Some(queued) = queued.0 else {
+            return;
+        };
+        push(&QUEUE_US, queued.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
@@ -157,6 +158,9 @@ mod on {
 
     /// A worker has run `request`.
     pub(crate) fn finished(request: &Request, served: Served) {
+        if !super::enabled() {
+            return;
+        }
         boundary(None);
         let spent = SPENT.replace([0; PHASES]);
         let options = request.options;
@@ -190,16 +194,24 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        if let Some(at) = submitted.0 {
+            push(&STATUS_US, at.elapsed().as_micros());
+        }
     }
 
     /// Requests waiting for a worker after a submission.
     pub(crate) fn depth(waiting: usize) {
+        if !super::enabled() {
+            return;
+        }
         DEPTH.fetch_max(waiting as u64, Relaxed);
     }
 
     /// A start waited for staging space.
     pub(crate) fn refused() {
+        if !super::enabled() {
+            return;
+        }
         REFUSED.fetch_add(1, Relaxed);
     }
 
@@ -254,7 +266,7 @@ mod on {
             .map(|k| format!("{} {} ({:.1} MB)", name(k), requests[k], mb(bytes[k])))
             .collect();
         let sources = SOURCES.each_ref().map(take);
-        tracing::debug!(
+        say(format_args!(
             "dstorage requests, last {seconds:.1} s: {} ({:.1} MB of destination; file sources {}, memory {}), \
              failed {}; by kind: {}",
             requests.iter().sum::<u64>(),
@@ -263,13 +275,13 @@ mod on {
             sources[1],
             take(&FAILED),
             kinds.join(", ")
-        );
+        ));
         let sizes = BY_SIZE.each_ref().map(take);
-        tracing::debug!(
+        say(format_args!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
-        );
+        ));
         let mut busy = 0;
         let served: Vec<String> = ["plain", "decoded", "from the store"]
             .iter()
@@ -293,20 +305,42 @@ mod on {
                 )
             })
             .collect();
-        tracing::debug!(
+        say(format_args!(
             "dstorage time per request, ms by phase (workers busy on average {:.2}): {}",
             busy as f64 / 1e9 / seconds,
             served.join("; ")
-        );
+        ));
         let (waiting, running) = super::super::depth_now();
-        tracing::debug!(
+        say(format_args!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
              running, most waiting after a Submit {}; staging refusals {}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
             take(&REFUSED)
-        );
+        ));
+        #[cfg(feature = "diagnostics")]
         store::report();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Phase, Stamp, enabled, timed};
+
+    /// Without `LARP_CARD_TIMES` (and in a release build) nothing is kept
+    /// and a request's work runs as it is.
+    #[test]
+    fn without_card_times_nothing_is_kept_and_the_work_runs() {
+        if cfg!(feature = "diagnostics") || std::env::var_os("LARP_CARD_TIMES").is_some() {
+            return;
+        }
+        assert!(!enabled());
+        assert!(Stamp::now().0.is_none());
+        assert_eq!(timed(Phase::Read, || 41 + 1), 42);
+        super::started(Stamp::now());
+        super::status_written(Stamp::now());
+        super::depth(3);
+        super::refused();
     }
 }

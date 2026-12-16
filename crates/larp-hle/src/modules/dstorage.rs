@@ -522,6 +522,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        #[cfg(not(feature = "diagnostics"))]
+        if stats::enabled() {
+            larp_gpu::on_timed_report(stats::report);
+        }
     });
     Some(scheduler)
 }
@@ -539,7 +543,6 @@ pub fn use_cache(dir: std::path::PathBuf) {
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
