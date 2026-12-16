@@ -86,6 +86,163 @@ const CENSUS_MAX_THREADS: usize = 512;
 /// Title frames kept of the submitting thread's chain in a census.
 const CHAIN_FRAMES: usize = 5;
 
+/// The title build whose render-submit semaphore a census reads (Test 46):
+/// its submitting thread waits at `+0x2481f6e` for one unit of the counting
+/// semaphore at `+0x1b38` of the render context (the unit count in the high
+/// 32 bits, as `+0x6180` takes them), which the same function gives back at
+/// its end (`+0x248253d`). The context is the global `+0x78aef40`, stored
+/// where the semaphore is registered (`+0x23a5515`, `mov [rip+x], rsi`).
+/// Every offset is checked against the image's bytes before a read
+/// ([`RenderSemaphore::find`]); another build reads nothing.
+mod render_sem {
+    /// The cached image of the build (`larp-loader`'s `larp-image-<hash>`).
+    pub(super) const IMAGE: &str = "larp-image-b99f876b74d4a77f.dll";
+    /// `mov [rip+x], rsi` storing the render context.
+    pub(super) const STORE: usize = 0x23a_5515;
+    pub(super) const CONTEXT_GLOBAL: usize = 0x78a_ef40;
+    /// The submit function, from its start to its end (`.pdata`).
+    pub(super) const SUBMIT_FN: (usize, usize) = (0x248_1e90, 0x248_2653);
+    /// The return from its wait for a unit (`call +0x6180`): a thread there
+    /// waits for one and holds none.
+    pub(super) const ACQUIRE_RETURN: usize = 0x248_1f73;
+    /// `lea r12, [rcx+0x1b38]` in it.
+    pub(super) const SUBMIT_LEA: usize = 0x248_1ebe;
+    pub(super) const LEA_BYTES: [u8; 7] = [0x4c, 0x8d, 0xa1, 0x38, 0x1b, 0x00, 0x00];
+    pub(super) const SEMAPHORE: usize = 0x1b38;
+}
+
+/// The global a `mov [rip+disp32], rsi` at `at` (its seven `bytes`) stores
+/// to, as an offset in the same image.
+fn rip_store_target(bytes: &[u8], at: usize) -> Option<usize> {
+    let [0x48, 0x89, 0x35, d0, d1, d2, d3] = *bytes else {
+        return None;
+    };
+    let disp = i32::from_le_bytes([d0, d1, d2, d3]) as isize;
+    at.checked_add(7)?.checked_add_signed(disp)
+}
+
+/// The words of the render-submit semaphore (five: its count word, then
+/// what the title keeps beside it), as a census line says them.
+fn format_semaphore(words: &[u64; 5]) -> String {
+    let w = words[0];
+    format!(
+        "units {} wait slot {} middle {:#x} raw [{}]",
+        (w >> 32) as u32 as i32,
+        w & 0x7f,
+        (w >> 7) & 0x00ff_ffff,
+        words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" ")
+    )
+}
+
+/// Reads `len` bytes of this process at `at` through the kernel (never
+/// faults); false if any could not be read.
+fn read_own(at: usize, out: &mut [u8]) -> bool {
+    let mut read = 0usize;
+    // SAFETY: reads our own process into `out`; a range not readable fails.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr().cast(), out.len(), &mut read)
+    };
+    ok != 0 && read == out.len()
+}
+
+/// The render-submit semaphore of [`render_sem`]'s build, found once.
+struct RenderSemaphore {
+    base: usize,
+}
+
+impl RenderSemaphore {
+    fn find() -> Option<&'static RenderSemaphore> {
+        static FOUND: OnceLock<Option<RenderSemaphore>> = OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                let name: Vec<u16> = render_sem::IMAGE.encode_utf16().chain([0]).collect();
+                // SAFETY: a name, NUL-terminated; no reference taken.
+                let base = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
+                if base == 0 {
+                    return None;
+                }
+                let mut store = [0u8; 7];
+                let mut lea = [0u8; 7];
+                let known = read_own(base + render_sem::STORE, &mut store)
+                    && rip_store_target(&store, render_sem::STORE) == Some(render_sem::CONTEXT_GLOBAL)
+                    && read_own(base + render_sem::SUBMIT_LEA, &mut lea)
+                    && lea == render_sem::LEA_BYTES;
+                tracing::info!(known, "submit-gap census: the title's render-submit semaphore (+0x1b38 of +0x78aef40)");
+                known.then_some(RenderSemaphore { base })
+            })
+            .as_ref()
+    }
+
+    /// Its five words now; `None` while there is no render context.
+    fn words(&self) -> Option<[u64; 5]> {
+        let mut context = [0u8; 8];
+        if !read_own(self.base + render_sem::CONTEXT_GLOBAL, &mut context) {
+            return None;
+        }
+        let context = u64::from_le_bytes(context) as usize;
+        if context == 0 {
+            return None;
+        }
+        let mut raw = [0u8; 40];
+        if !read_own(context.checked_add(render_sem::SEMAPHORE)?, &mut raw) {
+            return None;
+        }
+        Some(std::array::from_fn(|i| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())))
+    }
+
+    /// Whether a stack of code addresses `pcs` holds a unit: one of its
+    /// frames is in the submit function, and that thread is not waiting for
+    /// its unit there ([`holds_unit`]).
+    fn holds(&self, pcs: &[usize]) -> bool {
+        holds_unit(pcs.iter().map(|&pc| pc.wrapping_sub(self.base)))
+    }
+}
+
+/// Whether a stack of title offsets holds a unit of the render-submit
+/// semaphore: a frame in the submit function past the wait for it.
+fn holds_unit(offsets: impl Iterator<Item = usize>) -> bool {
+    let (start, end) = render_sem::SUBMIT_FN;
+    let mut inside = false;
+    for at in offsets {
+        if at == render_sem::ACQUIRE_RETURN {
+            return false;
+        }
+        inside |= (start..end).contains(&at);
+    }
+    inside
+}
+
+/// A census's threads as one line (`LARP_CARD_TIMES`): each standing with
+/// its title chain, grouped, the most first; `holding` marks those with a
+/// frame in the submit function (they hold a unit of its semaphore).
+fn format_census_detail(gap_ms: u64, semaphore: Option<String>, threads: &[(Standing, Vec<FrameLoc>, bool)]) -> String {
+    let mut groups: HashMap<(String, bool), u64> = HashMap::new();
+    for (standing, chain, holding) in threads {
+        let chain: Vec<String> = chain.iter().map(FrameLoc::format_short).collect();
+        let key = format!(
+            "{} {}: {}",
+            if standing.running { "running" } else { "waiting" },
+            standing.format(),
+            if chain.is_empty() { "-".into() } else { chain.join(" <- ") }
+        );
+        *groups.entry((key, *holding)).or_insert(0) += 1;
+    }
+    let mut groups: Vec<((String, bool), u64)> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.0.1.cmp(&a.0.1).then(b.1.cmp(&a.1)).then_with(|| a.0.0.cmp(&b.0.0)));
+    let holding = threads.iter().filter(|t| t.2).count();
+    format!(
+        "submit-gap census threads (LARP_CARD_TIMES) at a gap of {gap_ms} ms: render-submit semaphore {}; \
+         {holding} other threads in the submit function (holding a unit); {}",
+        semaphore.unwrap_or_else(|| "not read".into()),
+        groups
+            .iter()
+            .map(|((key, holding), n)| format!("{}{key} ({n})", if *holding { "[holds] " } else { "" }))
+            .collect::<Vec<_>>()
+            .join("; ")
+    )
+}
+
 /// OS thread ID of the title's submitting thread (0: none seen yet).
 static SUBMIT_TID: AtomicU32 = AtomicU32::new(0);
 /// Timestamp (`now_ns`, >= 1) of the most recent submission activity (0: none).
@@ -472,15 +629,19 @@ fn other_threads(skip: &[u32]) -> Vec<u32> {
 /// but the watcher, one at a time: each is suspended only while its context
 /// and stack are copied ([`sample_thread_into`]); nothing is resolved or
 /// locked until it runs again.
-fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch) {
+fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms: u64) {
     let resolve =
         |pcs: &[usize]| -> Vec<FrameLoc> { pcs.iter().map(|&pc| resolve_address(pc)).collect() };
+    // The semaphore first, as near the gap's state as can be.
+    let semaphore = RenderSemaphore::find();
+    let words = semaphore.and_then(RenderSemaphore::words);
     let waiter = if sample_thread_into(submitting, scratch) {
         resolve(&scratch.frames)
     } else {
         Vec::new()
     };
     let mut others = Vec::new();
+    let mut holding = Vec::new();
     for tid in other_threads(skip) {
         // SAFETY: opens a thread of our own process for sampling.
         let h = unsafe {
@@ -497,9 +658,16 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch) {
         // SAFETY: opened above; resumed by `sample_thread_into`.
         unsafe { CloseHandle(h) };
         if sampled {
+            holding.push(semaphore.is_some_and(|s| s.holds(&scratch.frames)));
             others.push(resolve(&scratch.frames));
         }
     }
+    let threads: Vec<(Standing, Vec<FrameLoc>, bool)> = others
+        .iter()
+        .zip(&holding)
+        .filter_map(|(frames, &holds)| standing(frames).map(|st| (st, title_chain(frames), holds)))
+        .collect();
+    tracing::info!("{}", format_census_detail(gap_ms, words.as_ref().map(format_semaphore), &threads));
     let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(CensusStats::default)
@@ -1002,7 +1170,7 @@ fn watcher_loop() {
             && let Some(handle) = target.get_or_open(tid)
         {
             census_seq = seq;
-            census(handle, &[my_tid, tid], &mut scratch);
+            census(handle, &[my_tid, tid], &mut scratch, gap_ns / 1_000_000);
         }
         let Some(first_in_gap) = budget.should_sample(seq, gap_ns) else {
             std::thread::sleep(WATCH_POLL);
@@ -1344,7 +1512,7 @@ mod tests {
         };
         assert!(!h.is_null());
         let mut scratch = SampleScratch::new();
-        census(h, &[me, tid], &mut scratch);
+        census(h, &[me, tid], &mut scratch, 300);
         // SAFETY: opened above.
         unsafe { CloseHandle(h) };
         stop.store(true, Ordering::Relaxed);
@@ -1355,5 +1523,60 @@ mod tests {
             (stats.censuses, stats.threads, stats.chains.len()),
             (1, 0, 0)
         );
+    }
+
+    #[test]
+    fn the_render_context_store_is_read_from_its_instruction() {
+        // +0x23a5515: mov [0x1478aef40], rsi, with the image at 0x140000000.
+        let disp = (0x78a_ef40i64 - (0x23a_5515 + 7)) as i32;
+        let mut bytes = vec![0x48, 0x89, 0x35];
+        bytes.extend_from_slice(&disp.to_le_bytes());
+        assert_eq!(rip_store_target(&bytes, render_sem::STORE), Some(render_sem::CONTEXT_GLOBAL));
+        bytes[2] = 0x05; // mov [rip+x], rax: not the store
+        assert_eq!(rip_store_target(&bytes, render_sem::STORE), None);
+        assert_eq!(rip_store_target(&bytes[..6], render_sem::STORE), None);
+    }
+
+    #[test]
+    fn a_unit_is_held_past_the_wait_for_it_only() {
+        let fun = render_sem::SUBMIT_FN.0;
+        // Inside the submit function, past its wait (a vtable call's return).
+        assert!(holds_unit([0x56a0d, 0x24_821e3, 0x221_5eca].into_iter()));
+        // Waiting for its unit there: holds none.
+        assert!(!holds_unit([0x56a0d, 0x4e7_f358, 0x6259, render_sem::ACQUIRE_RETURN, 0x221_5eca].into_iter()));
+        // Not in the function at all.
+        assert!(!holds_unit([0x221_c3c2, fun - 1].into_iter()));
+        assert!(!holds_unit([render_sem::SUBMIT_FN.1].into_iter()));
+    }
+
+    #[test]
+    fn the_semaphore_words_say_units_and_slot() {
+        let words = [(3u64 << 32) | (5 << 7) | 0x11, 0, 0x10, 0x18, 0x20];
+        let text = format_semaphore(&words);
+        assert!(text.starts_with("units 3 wait slot 17 middle 0x5 raw [0x300000291 0x0 0x10 0x18 0x20]"), "{text}");
+        let none = format_semaphore(&[0x11, 0, 0, 0, 0]);
+        assert!(none.starts_with("units 0 wait slot 17"), "{none}");
+    }
+
+    #[test]
+    fn the_census_detail_puts_holders_first_and_groups_the_rest() {
+        let title = |o| loc(ModuleKind::Title, "", o);
+        let idle = Standing { running: false, at: title(0x221_c3c2), from: None };
+        let holder = Standing {
+            running: false,
+            at: loc(ModuleKind::Ours, "vespera.exe", 0x30_bc5c),
+            from: Some(title(0x24_821e3)),
+        };
+        let threads = vec![
+            (idle.clone(), vec![title(0x221_c3c2), title(0x237d8)], false),
+            (idle.clone(), vec![title(0x221_c3c2), title(0x237d8)], false),
+            (holder, vec![title(0x24_821e3), title(0x221_5eca)], true),
+        ];
+        let line = format_census_detail(512, Some("units 0".into()), &threads);
+        assert!(line.contains("at a gap of 512 ms: render-submit semaphore units 0; 1 other threads"), "{line}");
+        let holds = line.find("[holds] waiting vespera.exe+0x30bc5c <- +0x24821e3: +0x24821e3 <- +0x2215eca (1)");
+        let idle_at = line.find("waiting +0x221c3c2 en la imagen del título: +0x221c3c2 <- +0x237d8 (2)");
+        assert!(holds.is_some() && idle_at.is_some() && holds < idle_at, "{line}");
+        assert!(format_census_detail(300, None, &[]).contains("semaphore not read; 0 other threads"));
     }
 }
