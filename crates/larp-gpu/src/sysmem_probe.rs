@@ -331,3 +331,75 @@ fn a_texture_parked_in_pc_memory_comes_back_whole() {
     assert_eq!(x, y);
     assert!(errs.is_empty(), "{errs:?}");
 }
+
+/// The move of `crate::sparse` `plan_moves`, both ways: a reserved buffer's
+/// chunk on the card, copied into a buffer placed over tiles of a heap in
+/// the PC's memory and mapped there in the same queue order (the list,
+/// then the mapping), reads back its bytes; and back to the card the same.
+#[test]
+#[ignore = "hardware: the discrete card"]
+fn a_chunk_moved_to_pc_memory_and_back_keeps_its_bytes() {
+    let (device, name) = discrete_device();
+    let mut gpu = Gpu::new(device.clone());
+    let chunk = 4 * MB;
+    let n = (chunk / 65_536) as u32;
+    let card = {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 2 * chunk,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&desc, &mut h) }.unwrap();
+        h.unwrap()
+    };
+    let pc = heap(&device, 2 * chunk, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap();
+    let mut reserved: Option<ID3D12Resource> = None;
+    let mut rdesc = buffer_desc(4 * chunk);
+    rdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    unsafe { device.CreateReservedResource(&rdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.unwrap();
+    let reserved = reserved.unwrap();
+    let map = |gpu: &Gpu, h: &ID3D12Heap, at_tile: u32| unsafe {
+        let start = D3D12_TILED_RESOURCE_COORDINATE { X: n, ..Default::default() };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        gpu.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), h, 1, Some(&flags), Some(&at_tile), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE);
+    };
+    let placed = |h: &ID3D12Heap, at: u64| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(h, at, &buffer_desc(chunk), D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    // Chunk 1 on the card at its second chunk, filled.
+    map(&gpu, &card, n);
+    let upload = committed(&device, D3D12_HEAP_TYPE_UPLOAD, chunk, D3D12_RESOURCE_STATE_GENERIC_READ);
+    fill(&upload, chunk as usize, 3);
+    gpu.run(|l| unsafe { l.CopyBufferRegion(&reserved, chunk, &upload, 0, chunk) });
+    let want = read(&upload_as_readback(&device, &mut gpu, &upload, chunk), chunk as usize);
+    let check = |gpu: &mut Gpu, label: &str| {
+        let back = committed(&device, D3D12_HEAP_TYPE_READBACK, chunk, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.run(|l| unsafe { l.CopyBufferRegion(&back, 0, &reserved, chunk, chunk) });
+        let got = read(&back, chunk as usize);
+        let errs = errors(&device);
+        eprintln!("{name}: {label}: equal {} errors {} {:?}", got == want, errs.len(), errs.first());
+        assert_eq!(got, want, "{label}");
+        assert!(errs.is_empty(), "{label}: {errs:?}");
+    };
+    check(&mut gpu, "on the card");
+    // To the PC's memory: copy into a buffer over its tiles (PC chunk 1), then map there.
+    for (to, at, label) in [(&pc, chunk, "moved to the PC's memory"), (&card, 0, "moved back to the card")] {
+        let dest = placed(to, at);
+        unsafe {
+            gpu.alloc.Reset().unwrap();
+            let list: ID3D12GraphicsCommandList =
+                gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &gpu.alloc, None).unwrap();
+            list.CopyBufferRegion(&dest, 0, &reserved, chunk, chunk);
+            list.Close().unwrap();
+            gpu.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        }
+        map(&gpu, to, (at / 65_536) as u32);
+        gpu.wait();
+        check(&mut gpu, label);
+    }
+}

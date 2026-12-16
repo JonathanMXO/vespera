@@ -66,7 +66,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -131,6 +131,9 @@ pub(crate) struct Sparse {
     /// A chunk's bytes: whole tiles.
     chunk: u64,
     class: Class,
+    /// Per chunk, the frame something last reached it ([`Sparse::stamps`];
+    /// the pieces' buffers, for [`moves`]).
+    stamps: Arc<[AtomicU32]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -153,6 +156,8 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
+    /// Its memory is in the PC's memory ([`moves`]).
+    pc: bool,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -164,6 +169,7 @@ struct Entry {
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
+    stamps: Arc<[AtomicU32]>,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
@@ -334,19 +340,35 @@ impl Sparse {
             });
             return None;
         };
+        let frame = crate::frame::current() as u32;
+        let stamps: Arc<[AtomicU32]> = (0..width / chunk).map(|_| AtomicU32::new(frame)).collect();
         let id = {
             let mut r = registry();
             let id = r.next;
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                    stamps: stamps.clone(),
+                },
             );
             id
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, stamps }))
+    }
+
+    /// Per chunk, the frame it was last reached: a bind of a piece in it
+    /// stamps it (`crate::pieces::answer`), as does a span taken.
+    pub(crate) fn stamps(&self) -> &Arc<[AtomicU32]> {
+        &self.stamps
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -364,7 +386,11 @@ impl Sparse {
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
+        let frame = crate::frame::current() as u32;
         for c in first..=last {
+            if let Some(stamp) = self.stamps.get(c as usize) {
+                stamp.store(frame, Ordering::Relaxed);
+            }
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
                 k.idle_at = None;
@@ -372,7 +398,7 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.class.heap_use(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, pc: false });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -482,9 +508,19 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    // Moves between the card and the PC's memory ([`plan_moves`]): looked
+    // at every [`MOVE_EVERY`] frames, with the card over its target or
+    // something in the PC's memory to bring back.
+    let frame = crate::frame::current();
+    let moving = (geometry_ram_most() > 0 && frame >= NEXT_LOOK.load(Ordering::Relaxed)).then(|| {
+        NEXT_LOOK.store(frame + MOVE_EVERY, Ordering::Relaxed);
+        crate::cardmem::figures().is_some_and(|f| f.used > f.target())
+    });
+    let moving = moving.filter(|&over| over || PC_BYTES.load(Ordering::Relaxed) > 0);
+    if !PENDING.load(Ordering::Acquire) && moving.is_none() {
         return;
     }
+    let mut moved: Option<Moved> = None;
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -524,6 +560,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            if k.pc {
+                left_pc(e.chunk);
+            }
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -535,6 +574,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                if k.pc {
+                    left_pc(e.chunk);
+                }
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -544,10 +586,29 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
+        if let Some(over) = moving {
+            moved = plan_moves(&host.device, buffers, over, &mut back);
+        }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
+    }
+    if let Some(mut m) = moved {
+        // Behind every compute flight; the copies, then the chunks mapped to
+        // their new memory, on the graphics queue in that order; every
+        // compute submission from here on behind them, and the copy queue
+        // behind the mappings' fence (below), as a mapping's.
+        host.tiles_send(true, |queue| {
+            if let Ok(list) = m.list.cast::<ID3D12CommandList>() {
+                // SAFETY: a closed list of ours over live buffers.
+                unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
+            }
+            update(queue, &mut m.remaps);
+        });
+        host.tiles_send(false, |_| {});
+        geometry = true;
+        crate::host::retire((m.list, m.allocator, m.into));
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
@@ -559,6 +620,193 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Frames between two looks for chunks of the pieces' buffers to move.
+const MOVE_EVERY: u64 = 4;
+/// Frames a chunk of the pieces' buffers stands unreached (no bind of a piece in it, no piece
+/// made in it) before its memory may move to the PC's: some 30 s at 20 frames a second.
+const COLD_FRAMES: u32 = 600;
+/// A chunk in the PC's memory reached within these frames goes back to the card.
+const HOT_FRAMES: u32 = 8;
+/// Chunks moved at most at one look, each way (4 MB each: under a millisecond of copying).
+const MOVES_A_LOOK: usize = 2;
+/// The ceiling of the pieces' memory in the PC's with no `LARP_GEOMETRY_RAM_MB`.
+const GEOMETRY_RAM_MB: u64 = 768;
+
+/// The frame of the next look ([`MOVE_EVERY`]).
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+/// The pieces' memory in the PC's now, and chunks moved there and back since the last line.
+static PC_BYTES: AtomicU64 = AtomicU64::new(0);
+static TO_PC: AtomicU64 = AtomicU64::new(0);
+static TO_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// The ceiling of the pieces' memory in the PC's: `LARP_GEOMETRY_RAM_MB` (`0`: none moves),
+/// else [`GEOMETRY_RAM_MB`]; read once.
+fn geometry_ram_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = geometry_ram_mb(std::env::var("LARP_GEOMETRY_RAM_MB").ok().as_deref());
+        tracing::info!(
+            ceiling_mb = mb,
+            cold_frames = COLD_FRAMES,
+            "pieces: chunks of streamed geometry unreached for this many frames move to the PC's memory while the card \
+             is over its target, up to this (LARP_GEOMETRY_RAM_MB, 0 moves none), and back when reached"
+        );
+        mb << 20
+    })
+}
+
+fn geometry_ram_mb(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        Some(v) => v.parse().unwrap_or(GEOMETRY_RAM_MB),
+        None => GEOMETRY_RAM_MB,
+    }
+}
+
+/// A chunk of `bytes` in the PC's memory left it (moved back, unmapped, or its buffer ended).
+fn left_pc(bytes: u64) {
+    let _ = PC_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
+}
+
+/// The window's counts: chunks moved to the PC's memory and back, and the MB there now.
+pub(crate) fn moves_window() -> [u64; 3] {
+    [TO_PC.swap(0, Ordering::Relaxed), TO_CARD.swap(0, Ordering::Relaxed), PC_BYTES.load(Ordering::Relaxed) >> 20]
+}
+
+/// The periodic line (`Host`'s report): chunks moved since the last, when any did.
+pub(crate) fn line() {
+    let [to_pc, to_card, pc_mb] = moves_window();
+    if to_pc | to_card != 0 {
+        tracing::info!(to_pc, to_card, pc_mb, chunk_mb = 4,
+            "pieces: chunks of streamed geometry moved to the PC's memory (unreached) and back to the card (reached) \
+             this interval; the pieces' memory in the PC's now");
+    }
+}
+
+/// A chunk looked at for a move: its buffer, its index, whether its memory is in the PC's, and
+/// the frame it was last reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    id: u64,
+    c: u32,
+    pc: bool,
+    stamp: u32,
+}
+
+/// The chunks to move at `frame`: back to the card, those in the PC's memory reached within
+/// [`HOT_FRAMES`]; to the PC's, with the card `over` its target and room under `pc_most`
+/// (`pc_bytes` there now, chunks of `chunk` bytes), those unreached for [`COLD_FRAMES`], the
+/// longest unreached first. At most [`MOVES_A_LOOK`] each way.
+fn choose(seen: &[Seen], frame: u32, over: bool, pc_bytes: u64, pc_most: u64, chunk: u64) -> (Vec<Seen>, Vec<Seen>) {
+    let to_card: Vec<Seen> =
+        seen.iter().filter(|s| s.pc && frame.saturating_sub(s.stamp) < HOT_FRAMES).take(MOVES_A_LOOK).copied().collect();
+    if !over || chunk == 0 {
+        return (Vec::new(), to_card);
+    }
+    let room = (pc_most.saturating_sub(pc_bytes) / chunk) as usize;
+    let mut cold: Vec<Seen> =
+        seen.iter().filter(|s| !s.pc && frame.saturating_sub(s.stamp) >= COLD_FRAMES).copied().collect();
+    cold.sort_by_key(|s| (s.stamp, s.id, s.c));
+    cold.truncate(MOVES_A_LOOK.min(room));
+    (cold, to_card)
+}
+
+/// What a look moves: the copies' list (closed) and allocator, the buffers over the new
+/// memory, and the chunks' new mappings.
+struct Moved {
+    list: ID3D12GraphicsCommandList,
+    allocator: ID3D12CommandAllocator,
+    into: Vec<ID3D12Resource>,
+    remaps: Vec<Op>,
+}
+
+/// A buffer of `len` bytes over the memory of `heap` at `at`.
+fn placed(device: &ID3D12Device, heap: &ID3D12Heap, at: u64, len: u64) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer placed in a live heap of ours, inside it.
+    unsafe { device.CreatePlacedResource(heap, at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.ok()?;
+    r
+}
+
+/// The chunks of the pieces' buffers whose memory moves (module comment of `crate::pieces`:
+/// the card holds what is reached, the PC what stood unreached): each takes memory of the
+/// other place, a copy from its buffer into a buffer over that memory is recorded, and it is
+/// mapped there after the copy; its old memory goes back once this submission has finished
+/// (in `back`). The copy queue writes a piece's bytes only behind the mappings' fence of the
+/// send that holds this ([`send`] signals it), and every earlier copy of it ran before the
+/// graphics queue's earlier submissions; a chunk with no user is not moved (it goes idle).
+fn plan_moves(
+    device: &ID3D12Device, buffers: &mut BTreeMap<u64, Entry>, over: bool, back: &mut Vec<crate::heaps::Tiles>,
+) -> Option<Moved> {
+    let frame = crate::frame::current() as u32;
+    let seen: Vec<Seen> = buffers
+        .iter()
+        .filter(|(_, e)| e.class == Class::Geometry && !e.dead)
+        .flat_map(|(&id, e)| {
+            e.chunks.iter().filter(|(_, k)| k.mapped && k.users > 0).map(move |(&c, k)| Seen {
+                id,
+                c,
+                pc: k.pc,
+                stamp: e.stamps.get(c as usize).map_or(frame, |s| s.load(Ordering::Relaxed)),
+            })
+        })
+        .collect();
+    let chunk = buffers.values().find(|e| e.class == Class::Geometry).map_or(0, |e| e.chunk);
+    let (to_pc, to_card) = choose(&seen, frame, over, PC_BYTES.load(Ordering::Relaxed), geometry_ram_most(), chunk);
+    if to_pc.is_empty() && to_card.is_empty() {
+        return None;
+    }
+    // SAFETY: plain creation.
+    let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()?;
+    // SAFETY: as above, with the allocator just made.
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }.ok()?;
+    crate::host::name(&list, || "streamed geometry's chunks moved".into());
+    let (mut into, mut remaps) = (Vec::new(), Vec::new());
+    for (s, to_pc) in to_pc.iter().map(|s| (s, true)).chain(to_card.iter().map(|s| (s, false))) {
+        let Some(e) = buffers.get_mut(&s.id) else { continue };
+        let kind = if to_pc { crate::heaps::Kind::Shared } else { crate::heaps::Kind::Card };
+        let Some(tiles) = crate::heaps::tiles(device, kind, e.class.pool(), e.class.heap_use(), e.chunk) else { continue };
+        let Some(dest) = placed(device, tiles.heap(), tiles.at(), e.chunk) else { continue };
+        let Some(k) = e.chunks.get_mut(&s.c) else { continue };
+        // SAFETY: an open list of ours; both buffers live and the ranges in them.
+        unsafe { list.CopyBufferRegion(&dest, 0, &e.resource, u64::from(s.c) * e.chunk, e.chunk) };
+        let n = (e.chunk / TILE) as u32;
+        remaps.push(Op {
+            resource: e.resource.clone(),
+            tile: s.c * n,
+            tiles: n,
+            heap: Some((tiles.heap().clone(), (tiles.at() / TILE) as u32)),
+        });
+        back.push(std::mem::replace(&mut k.tiles, tiles));
+        k.pc = to_pc;
+        into.push(dest);
+        if to_pc {
+            PC_BYTES.fetch_add(e.chunk, Ordering::Relaxed);
+            TO_PC.fetch_add(1, Ordering::Relaxed);
+        } else {
+            left_pc(e.chunk);
+            TO_CARD.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: our list.
+    if unsafe { list.Close() }.is_err() || remaps.is_empty() {
+        // Nothing recorded can run: what was swapped stays swapped only with its copy, so a
+        // failed close with moves recorded is a lost device's (the queue's sends fail too).
+        return None;
+    }
+    Some(Moved { list, allocator, into, remaps })
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -631,6 +879,51 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    fn seen(c: u32, pc: bool, stamp: u32) -> Seen {
+        Seen { id: 1, c, pc, stamp }
+    }
+
+    #[test]
+    fn the_longest_unreached_go_to_the_pc_only_over_the_target() {
+        let all = [seen(0, false, 1000), seen(1, false, 10), seen(2, false, 300), seen(3, false, 5)];
+        let (to_pc, back) = choose(&all, 1000, true, 0, 1 << 30, 4 << 20);
+        assert_eq!(to_pc, vec![seen(3, false, 5), seen(1, false, 10)], "coldest first, two a look");
+        assert!(back.is_empty());
+        assert!(choose(&all, 1000, false, 0, 1 << 30, 4 << 20).0.is_empty(), "under the target nothing goes");
+        // 300 is 700 frames ago: cold too, but past the look's two.
+        let (to_pc, _) = choose(&[seen(2, false, 300)], 1000, true, 0, 1 << 30, 4 << 20);
+        assert_eq!(to_pc, vec![seen(2, false, 300)]);
+        assert!(choose(&[seen(2, false, 500)], 1000, true, 0, 1 << 30, 4 << 20).0.is_empty(), "500 frames: not cold");
+    }
+
+    #[test]
+    fn the_ceiling_bounds_what_goes_and_a_reached_chunk_comes_back() {
+        let all = [seen(0, false, 1), seen(1, false, 2), seen(2, true, 999), seen(3, true, 100)];
+        // Room for one chunk only.
+        let (to_pc, back) = choose(&all, 1000, true, 12 << 20, 16 << 20, 4 << 20);
+        assert_eq!(to_pc, vec![seen(0, false, 1)]);
+        assert_eq!(back, vec![seen(2, true, 999)], "reached a frame ago: back to the card");
+        // Back to the card even under the target; nothing goes at the ceiling.
+        let (to_pc, back) = choose(&all, 1000, false, 16 << 20, 16 << 20, 4 << 20);
+        assert!(to_pc.is_empty());
+        assert_eq!(back, vec![seen(2, true, 999)]);
+        // A stamp newer than the frame read (a race) is taken as reached.
+        assert_eq!(choose(&[seen(0, true, 1005)], 1000, false, 0, 0, 4 << 20).1.len(), 1);
+    }
+
+    #[test]
+    fn the_ceiling_is_megabytes_and_zero_moves_none() {
+        assert_eq!(geometry_ram_mb(None), 768);
+        assert_eq!(geometry_ram_mb(Some("0")), 0);
+        assert_eq!(geometry_ram_mb(Some(" 256 ")), 256);
+        assert_eq!(geometry_ram_mb(Some("x")), 768);
     }
 }
 

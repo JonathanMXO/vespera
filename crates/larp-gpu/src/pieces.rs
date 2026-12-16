@@ -322,6 +322,16 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// A reserved large buffer's chunks' stamps, by slot (`crate::sparse::Sparse::stamps`): a bind
+/// of a piece stamps its chunk with the frame ([`answer`]), for the moves of chunks unreached
+/// to the PC's memory and back (`crate::sparse`).
+static STAMPS: RwLock<Vec<Option<Arc<[std::sync::atomic::AtomicU32]>>>> = RwLock::new(Vec::new());
+
+/// The chunk of a large buffer's `CHUNK`s `address` (in slot `slot`) lies in.
+fn chunk_in_slot(address: u64, slot: u32) -> usize {
+    ((address - slot_address(slot)) / CHUNK) as usize
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -454,6 +464,13 @@ impl State {
                 }
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+        }
+        if let Some(s) = &sparse {
+            let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+            if stamps.len() <= slot as usize {
+                stamps.resize(slot as usize + 1, None);
+            }
+            stamps[slot as usize] = Some(s.stamps().clone());
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
@@ -936,7 +953,13 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address);
+    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)?.clone();
+    if let Some(Some(stamps)) = STAMPS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)
+        && let Some(stamp) = stamps.get(chunk_in_slot(address, slot))
+    {
+        stamp.store(crate::frame::current() as u32, Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
