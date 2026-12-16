@@ -9076,10 +9076,17 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = UniqueResources::default();
         let mut resolved: Vec<MipWaveOp> = Vec::with_capacity(ops.len());
+        // Parks into the PC's memory (`crate::mips` `ram`): recorded after
+        // every other copy of the list; the slabs restores read here first.
+        let mut parks: Vec<(usize, usize)> = Vec::new();
+        let mut restored_from: Vec<usize> = Vec::new();
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push_cloned(buffer);
+                    if crate::mips::is_slab(buffer) {
+                        restored_from.push(buffer.as_raw() as usize);
+                    }
                     let Some(i) = find(&mut seen, &mut index, into) else { continue };
                     resolved.push(MipWaveOp { op: op_idx, from: None, into: i });
                 }
@@ -9092,6 +9099,12 @@ impl Host {
                 Op::Shows { handle, hosted, loaded } => {
                     let _ = find(&mut seen, &mut index, hosted);
                     shows.push((*handle, hosted.clone(), *loaded));
+                }
+                Op::Park { from, buffer, .. } => {
+                    buffers.push_cloned(buffer);
+                    if let Some(i) = find(&mut seen, &mut index, from) {
+                        parks.push((op_idx, i));
+                    }
                 }
             }
         }
@@ -9154,10 +9167,56 @@ impl Host {
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
                             }
-                            Op::Shows { .. } => {}
+                            Op::Shows { .. } | Op::Park { .. } => {}
                         }
                     }
                 });
+                if !parks.is_empty() {
+                    for &(_, i) in &parks {
+                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                    }
+                    // A slab a restore of this list read is written after
+                    // it (a park recorded before the restore's never is:
+                    // `crate::mips` `ram` gives out finished parks only).
+                    let mut slabs_moved: Vec<usize> = Vec::new();
+                    for &(op_idx, _) in &parks {
+                        if let Op::Park { buffer, .. } = &ops[op_idx] {
+                            let raw = buffer.as_raw() as usize;
+                            if restored_from.contains(&raw) && !slabs_moved.contains(&raw) {
+                                slabs_moved.push(raw);
+                                barriers.push(transition(
+                                    buffer,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                ));
+                            }
+                        }
+                    }
+                    if !barriers.is_empty() {
+                        tex_count(tex::MIP_BARRIERS, 1);
+                        list.ResourceBarrier(&barriers);
+                        barriers.clear();
+                    }
+                    for &(op_idx, i) in &parks {
+                        let Op::Park { buffer, copies, recorded: recorded_park, .. } = &ops[op_idx] else { continue };
+                        tex_count(tex::MIP_COPIES, copies.len() as u64);
+                        recorded += copies.len() as u64;
+                        for &(subresource, footprint) in copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                        recorded_park.store(number, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);

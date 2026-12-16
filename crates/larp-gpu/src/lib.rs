@@ -149,6 +149,8 @@ pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
+#[cfg(test)]
+mod sysmem_probe;
 
 pub use host::{
     alt_enter, keep_host_max_wave, make_host_early, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_timed_report, set_borderless,

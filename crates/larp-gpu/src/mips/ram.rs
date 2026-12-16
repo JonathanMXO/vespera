@@ -1,0 +1,367 @@
+//! Kept textures parked in the PC's memory (module comment of `crate::mips`,
+//! "Kept textures"): where the card's budget drops a kept texture, its
+//! levels are copied on the card into a buffer in the PC's memory, and a
+//! change that asks its name again ([`Ram::take`]) gets a new texture
+//! copied from there: no storage read, no decompression, no detiling, no
+//! upload.
+//!
+//! Test #46 (a 6 GB card 1.0-1.3 GB over its budget): 140 GB of the run's
+//! 321 GB of storage reads were kept textures dropped and asked for again,
+//! 74-90 % of them within 10 s at the peaks, and the storage queue stood
+//! 1-2.5 s behind at the yacht's late cutscene. A name's bytes never change
+//! (the name is the file, the texinfo and the first level), so a parked
+//! copy is good for the whole run.
+//!
+//! **The ring.** Slabs of [`SLAB`] bytes, committed buffers in the PC's
+//! memory that the card reads and writes (custom heap, pool L0, write-back:
+//! `crate::sysmem_probe` copies a texture there and back on the card bit
+//! for bit), made as they are needed up to the ceiling ([`ceiling`]) while
+//! the PC keeps [`KEEP_FREE`] of its memory free. Parks are written one
+//! after another; entering a slab again forgets every texture parked in
+//! it, the oldest first. A texture larger than a slab is not parked.
+//!
+//! **Order.** A park is an op of the mip queue ([`super::Op::Park`]) behind
+//! the ops that wrote the texture, recorded after the drain's other copies
+//! (`Host::mips_send`); its submission's number is kept with the entry,
+//! and the entry is given out only once that submission has finished
+//! (`crate::host::finished`), so a park and a restore of one place are
+//! never in one list. A restore is an upload op
+//! ([`super::Op::Upload`]) from the slab into the change's new texture,
+//! queued where the change is opened, ahead of its exchange. A slab
+//! entered again is written only by parks recorded after the restores of
+//! the drain that holds them, behind a barrier on the same queue.
+//!
+//! **Bounds.** A frame parks at most [`PARK_BYTES_A_FRAME`] and
+//! [`PARK_COPIES_A_FRAME`] subresources (each a copy recorded on the
+//! submitting thread); what is dropped past them is lost as before.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+use crate::texevents::Hosted;
+
+use super::Name;
+
+/// A slab's bytes.
+pub(super) const SLAB: u64 = 64 << 20;
+/// The ring's ceiling with no `LARP_KEPT_RAM_MB`.
+const DEFAULT_MB: u64 = 1024;
+/// The PC's memory left free: no slab is made past it.
+const KEEP_FREE: u64 = 3 << 30;
+/// A park's place in a slab is on this.
+const ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+/// What a frame parks at most: bytes, and subresource copies.
+pub(super) const PARK_BYTES_A_FRAME: u64 = 32 << 20;
+pub(super) const PARK_COPIES_A_FRAME: usize = 96;
+
+/// The ceiling in bytes: `LARP_KEPT_RAM_MB` (`0` parks nothing), else
+/// [`DEFAULT_MB`]; whole slabs.
+pub(super) fn ceiling(value: Option<&str>) -> u64 {
+    let mb = match value.map(str::trim) {
+        Some(v) => v.parse::<u64>().unwrap_or(DEFAULT_MB),
+        None => DEFAULT_MB,
+    };
+    (mb << 20) / SLAB * SLAB
+}
+
+/// The submission that recorded a park; 0 until it is recorded.
+pub(crate) type Recorded = Arc<AtomicU64>;
+
+/// A parked texture.
+struct Entry {
+    slab: usize,
+    /// The slab's turn when it was written ([`Slab::turn`]).
+    turn: u64,
+    key: [u32; 14],
+    desc: D3D12_RESOURCE_DESC,
+    /// Per subresource, its footprint in the slab.
+    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    bytes: u64,
+    recorded: Recorded,
+}
+
+struct Slab {
+    buffer: ID3D12Resource,
+    /// Times it was entered: an entry of another turn is gone.
+    turn: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Slab {}
+// SAFETY: as above.
+unsafe impl Send for Entry {}
+
+/// The ring (module comment). Under the handles' lock, in the store.
+pub(super) struct Ram {
+    ceiling: Option<u64>,
+    slabs: Vec<Slab>,
+    /// Where the next park is written: slab and offset.
+    at: (usize, u64),
+    entries: HashMap<Name, Entry>,
+    /// What this frame parked: the frame, bytes, copies.
+    frame: (u64, u64, usize),
+    /// A slab could not be made: no more are tried.
+    refused: bool,
+}
+
+impl Default for Ram {
+    fn default() -> Self {
+        Ram { ceiling: None, slabs: Vec::new(), at: (0, 0), entries: HashMap::new(), frame: (0, 0, 0), refused: false }
+    }
+}
+
+/// Counts for the window line ([`window`]).
+static PARKED: AtomicU64 = AtomicU64::new(0);
+static PARKED_KIB: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static RESTORED: AtomicU64 = AtomicU64::new(0);
+static RESTORED_KIB: AtomicU64 = AtomicU64::new(0);
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+static NOT_YET: AtomicU64 = AtomicU64::new(0);
+static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The slabs' buffers, for `Host::mips_send` to know a restore's source.
+static SLABS: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether `buffer` is a slab of the ring.
+pub(crate) fn is_slab(buffer: &ID3D12Resource) -> bool {
+    use windows::core::Interface;
+    let raw = buffer.as_raw() as usize;
+    SLABS.read().unwrap_or_else(|e| e.into_inner()).contains(&raw)
+}
+
+/// The window's counts: parked, parked MB, skipped past the frame's bound,
+/// restored, restored MB, forgotten (a slab entered again), asked before
+/// the park's submission finished, the ring's MB.
+pub(crate) fn window() -> [u64; 8] {
+    [
+        PARKED.swap(0, Relaxed),
+        PARKED_KIB.swap(0, Relaxed) >> 10,
+        SKIPPED.swap(0, Relaxed),
+        RESTORED.swap(0, Relaxed),
+        RESTORED_KIB.swap(0, Relaxed) >> 10,
+        FORGOTTEN.swap(0, Relaxed),
+        NOT_YET.swap(0, Relaxed),
+        SLAB_BYTES.load(Relaxed) >> 20,
+    ]
+}
+
+/// Every subresource of a texture of description `d`, placed from `base`:
+/// the footprints and the bytes they span from `base`.
+fn footprints(d: &D3D12_RESOURCE_DESC, base: u64) -> Option<(Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, u64)> {
+    let host = crate::host::host()?;
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let n = u32::from(d.MipLevels).max(1) * slices;
+    let mut f = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
+    let mut total = 0u64;
+    // SAFETY: outputs for `n` subresources.
+    unsafe { host.device.GetCopyableFootprints(d, 0, n, base, Some(f.as_mut_ptr()), None, None, Some(&mut total)) };
+    (total != u64::MAX && total > 0).then(|| (f.into_iter().enumerate().map(|(i, f)| (i as u32, f)).collect(), total))
+}
+
+/// Whether two descriptions make the same texture.
+fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.Layout)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.Layout)
+}
+
+/// Where a park of `len` bytes goes in a ring of `slabs` slabs (of which
+/// `made` exist, at most `most`) written up to `at`: the slab and offset,
+/// whether a slab must be made for it, and whether the slab is entered
+/// again (its parks forgotten). None: it does not fit a slab.
+pub(super) fn place(at: (usize, u64), made: usize, most: usize, len: u64) -> Option<((usize, u64), bool, bool)> {
+    if len > SLAB || most == 0 {
+        return None;
+    }
+    let (slab, offset) = at;
+    if made > 0 && slab < made && offset.next_multiple_of(ALIGN) + len <= SLAB {
+        return Some(((slab, offset.next_multiple_of(ALIGN)), false, false));
+    }
+    // The next slab: a new one while the ceiling allows, else the oldest.
+    let next = if made == 0 { 0 } else { slab + 1 };
+    if next < most && next >= made {
+        return Some(((next, 0), true, false));
+    }
+    let next = if next >= made.min(most) { 0 } else { next };
+    Some(((next, 0), false, true))
+}
+
+impl Ram {
+    fn ceiling(&mut self) -> u64 {
+        *self.ceiling.get_or_insert_with(|| {
+            let c = ceiling(std::env::var("LARP_KEPT_RAM_MB").ok().as_deref());
+            tracing::info!(
+                ceiling_mb = c >> 20,
+                slab_mb = SLAB >> 20,
+                keep_free_mb = KEEP_FREE >> 20,
+                "mip kept textures: dropped ones are parked in the PC's memory up to this (LARP_KEPT_RAM_MB, 0 parks nothing)"
+            );
+            c
+        })
+    }
+
+    /// A slab more, if the PC has memory to spare.
+    fn make_slab(&mut self) -> bool {
+        if self.refused || !pc_has_room() {
+            return false;
+        }
+        let Some(host) = crate::host::host() else { return false };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: SLAB,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        let made = unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        let Some(buffer) = made.ok().and(buffer) else {
+            self.refused = true;
+            tracing::warn!("mip kept textures: no buffer in the PC's memory for parked textures; no more are parked");
+            return false;
+        };
+        crate::host::name(&buffer, || "parked mip textures".into());
+        crate::made::at("parked mip textures", SLAB);
+        use windows::core::Interface;
+        SLABS.write().unwrap_or_else(|e| e.into_inner()).push(buffer.as_raw() as usize);
+        SLAB_BYTES.fetch_add(SLAB, Relaxed);
+        self.slabs.push(Slab { buffer, turn: 0 });
+        true
+    }
+
+    /// `hosted`, the kept texture of `name` (description key `key`) the
+    /// card's budget drops at `frame`: an op that parks it, if it is parked.
+    pub(super) fn park(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, frame: u64) -> Option<super::Op> {
+        let most = (self.ceiling() / SLAB) as usize;
+        if most == 0 || hosted.made().is_none() || self.entries.contains_key(&name) {
+            return None;
+        }
+        let (all, len) = footprints(hosted.desc(), 0)?;
+        if self.frame.0 != frame {
+            self.frame = (frame, 0, 0);
+        }
+        let subs = all.len();
+        if self.frame.1 + len > PARK_BYTES_A_FRAME || self.frame.2 + subs > PARK_COPIES_A_FRAME {
+            SKIPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        let (mut at, new, mut again) = place(self.at, self.slabs.len(), most, len)?;
+        if new && !self.make_slab() {
+            // No slab more: go round the ones there are.
+            if self.slabs.is_empty() {
+                return None;
+            }
+            (at, _, again) = place((self.slabs.len() - 1, SLAB), self.slabs.len(), self.slabs.len(), len)?;
+        }
+        if again {
+            self.slabs[at.0].turn += 1;
+            let turn = self.slabs[at.0].turn;
+            let before = self.entries.len();
+            self.entries.retain(|_, e| e.slab != at.0 || e.turn == turn);
+            FORGOTTEN.fetch_add((before - self.entries.len()) as u64, Relaxed);
+        }
+        let (copies, end) = footprints(hosted.desc(), at.1)?;
+        self.at = (at.0, end);
+        self.frame.1 += len;
+        self.frame.2 += copies.len();
+        let recorded = Recorded::default();
+        let buffer = self.slabs[at.0].buffer.clone();
+        self.entries.insert(name, Entry {
+            slab: at.0,
+            turn: self.slabs[at.0].turn,
+            key,
+            desc: *hosted.desc(),
+            copies: copies.clone(),
+            bytes: len,
+            recorded: recorded.clone(),
+        });
+        PARKED.fetch_add(1, Relaxed);
+        PARKED_KIB.fetch_add(len >> 10, Relaxed);
+        Some(super::Op::Park { from: hosted.clone(), buffer, copies, recorded })
+    }
+
+    /// The parked texture of `name` for a change whose texture `into` is
+    /// new (description key `key`): an op that copies it there, if it is
+    /// parked and its park's submission has finished.
+    pub(super) fn take(&mut self, name: Name, key: &[u32; 14], into: &Arc<Hosted>) -> Option<super::Op> {
+        let e = self.entries.get(&name)?;
+        if e.key != *key || !same(&e.desc, into.desc()) || self.slabs[e.slab].turn != e.turn {
+            return None;
+        }
+        let recorded = e.recorded.load(Relaxed);
+        if recorded == 0 || crate::host::finished() < recorded {
+            NOT_YET.fetch_add(1, Relaxed);
+            return None;
+        }
+        RESTORED.fetch_add(1, Relaxed);
+        RESTORED_KIB.fetch_add(e.bytes >> 10, Relaxed);
+        Some(super::Op::Upload { into: into.clone(), buffer: self.slabs[e.slab].buffer.clone(), copies: e.copies.clone() })
+    }
+}
+
+/// Whether the PC has more than [`KEEP_FREE`] and a slab of its memory free.
+fn pc_has_room() -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut s) } != 0) && s.ullAvailPhys >= KEEP_FREE + SLAB
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ceiling_is_whole_slabs_and_zero_parks_nothing() {
+        assert_eq!(ceiling(None), 1024 << 20);
+        assert_eq!(ceiling(Some("0")), 0);
+        assert_eq!(ceiling(Some("100")), 64 << 20);
+        assert_eq!(ceiling(Some(" 512 ")), 512 << 20);
+        assert_eq!(ceiling(Some("x")), 1024 << 20);
+    }
+
+    #[test]
+    fn parks_fill_a_slab_then_the_next_then_go_round() {
+        const MB: u64 = 1 << 20;
+        // The first park makes the first slab.
+        assert_eq!(place((0, 0), 0, 2, MB), Some(((0, 0), true, false)));
+        // In the slab, aligned.
+        assert_eq!(place((0, 100), 1, 2, MB), Some(((0, 512), false, false)));
+        // Past its end: a new slab while the ceiling allows.
+        assert_eq!(place((0, SLAB - 10), 1, 2, MB), Some(((1, 0), true, false)));
+        // At the ceiling: the oldest is entered again.
+        assert_eq!(place((1, SLAB - 10), 2, 2, MB), Some(((0, 0), false, true)));
+        // Going round, the next one after it.
+        assert_eq!(place((0, SLAB - 10), 2, 2, MB), Some(((1, 0), false, true)));
+        // Larger than a slab, or no ceiling: not parked.
+        assert_eq!(place((0, 0), 1, 2, SLAB + 1), None);
+        assert_eq!(place((0, 0), 0, 0, MB), None);
+    }
+
+    #[test]
+    fn a_ring_of_one_slab_goes_round_itself() {
+        assert_eq!(place((0, SLAB - 1), 1, 1, 4096), Some(((0, 0), false, true)));
+    }
+}

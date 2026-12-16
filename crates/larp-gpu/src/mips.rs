@@ -301,6 +301,8 @@ use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
 mod ghosts;
+mod ram;
+pub(crate) use ram::is_slab;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -435,6 +437,10 @@ struct Change {
     /// the texture's hashes.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// Its texture is new and copied from a texture parked in the PC's
+    /// memory (`ram`, `found` too: it reads nothing): it holds every level
+    /// from `first` once that copy has run.
+    restored: bool,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
 }
@@ -600,6 +606,16 @@ pub(crate) enum Op {
     /// Only a loaded handle owns an unsent upload for CPU readback.
     /// The producer knows this for the lifetime of this generation.
     Shows { handle: u64, hosted: Arc<Hosted>, loaded: bool },
+    /// A kept texture the card's budget dropped, copied into a slab of the
+    /// PC's memory (`ram`): per subresource of `from`, its footprint in
+    /// `buffer`; `recorded` takes the number of the submission that
+    /// records it.
+    Park {
+        from: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        recorded: ram::Recorded,
+    },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -711,6 +727,9 @@ fn op_copies(op: &Op) -> u64 {
         Op::Upload { copies, .. } => copies.len() as u64,
         Op::Copy { subresources, .. } => subresources.len() as u64,
         Op::Shows { .. } => 0,
+        // Bounded by the ring's own frame bound (`ram`): parks do not
+        // take the uploads' share of the frame's copies.
+        Op::Park { .. } => 0,
     }
 }
 
@@ -959,6 +978,17 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    // Not on the card: parked in the PC's memory, the new texture is copied
+    // from there ahead of the change's exchange.
+    let restore = match (found, name, &hosted) {
+        (false, Some(name), Some(hosted)) => store.ram.take(name, &r.key, hosted),
+        _ => None,
+    };
+    let restored = restore.is_some();
+    let found = found || restored;
+    if let Some(op) = restore {
+        OPS.lock().unwrap_or_else(|e| e.into_inner()).append([op]);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -983,6 +1013,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         name,
         found,
         found_hashes,
+        restored,
         hashes: Hashes::new(),
     });
 }
@@ -1843,6 +1874,18 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    if c.restored {
+        // Every level from its first, copied from the PC's memory: shown,
+        // and the store's as a texture read whole.
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        let indexed = c.name.filter(|&name| store.enter(name, r.key, &hosted, None));
+        if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
+            store.release(old_name, old);
+        }
+        r.shown = Some((c.first, shape, hosted));
+        (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, true, None);
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -2059,6 +2102,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Kept textures dropped, parked in the PC's memory.
+    ram: ram::Ram,
 }
 
 impl Store {
@@ -2317,6 +2362,9 @@ impl Store {
         self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if let Some(op) = self.ram.park(name, s.key, &s.hosted, frame) {
+            OPS.lock().unwrap_or_else(|e| e.into_inner()).append([op]);
+        }
         if as_free {
             record_drop(&mut self.going, crate::host::started(), frame, s.bytes);
         }
@@ -4545,6 +4593,13 @@ pub(crate) fn line(frames: f64) {
                 "mip kept textures: names not found this interval, kept ones dropped for the card's memory, \
                  dropped ones asked for again (read, detiled and copied again) by how long after, and kept ones \
                  found again");
+        }
+        let [parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb] = ram::window();
+        if parked | skipped | restored | forgotten | not_yet != 0 {
+            tracing::info!(parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb,
+                "mip kept textures in the PC's memory: dropped ones parked there (skipped past the frame's bound), \
+                 asked for again and copied back instead of read, forgotten as the ring went round, asked for \
+                 before their park had run; the ring's size");
         }
     }
     #[cfg(feature = "diagnostics")]
