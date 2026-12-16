@@ -122,6 +122,10 @@ static RESTORED: AtomicU64 = AtomicU64::new(0);
 static RESTORED_KIB: AtomicU64 = AtomicU64::new(0);
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 static NOT_YET: AtomicU64 = AtomicU64::new(0);
+/// Parks given up for want of a slab: the PC had no more than [`KEEP_FREE`] free (Test 47, 16 GB
+/// with the title running: none was ever made), and the PC's free memory, MB, when last looked.
+static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+static PC_FREE_MB: AtomicU64 = AtomicU64::new(0);
 static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The slabs' buffers, for `Host::mips_send` to know a restore's source.
 static SLABS: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
@@ -135,8 +139,9 @@ pub(crate) fn is_slab(buffer: &ID3D12Resource) -> bool {
 
 /// The window's counts: parked, parked MB, skipped past the frame's bound,
 /// restored, restored MB, forgotten (a slab entered again), asked before
-/// the park's submission finished, the ring's MB.
-pub(crate) fn window() -> [u64; 8] {
+/// the park's submission finished, the ring's MB, given up for want of a
+/// slab, and the PC's free memory (MB) when a slab was last looked for.
+pub(crate) fn window() -> [u64; 10] {
     [
         PARKED.swap(0, Relaxed),
         PARKED_KIB.swap(0, Relaxed) >> 10,
@@ -146,6 +151,8 @@ pub(crate) fn window() -> [u64; 8] {
         FORGOTTEN.swap(0, Relaxed),
         NOT_YET.swap(0, Relaxed),
         SLAB_BYTES.load(Relaxed) >> 20,
+        NO_ROOM.swap(0, Relaxed),
+        PC_FREE_MB.load(Relaxed),
     ]
 }
 
@@ -271,6 +278,7 @@ impl Ram {
         if new && !self.make_slab() {
             // No slab more: go round the ones there are.
             if self.slabs.is_empty() {
+                NO_ROOM.fetch_add(1, Relaxed);
                 return None;
             }
             (at, _, again) = place((self.slabs.len() - 1, SLAB), self.slabs.len(), self.slabs.len(), len)?;
@@ -326,7 +334,11 @@ fn pc_has_room() -> bool {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut s) } != 0) && s.ullAvailPhys >= KEEP_FREE + SLAB
+    let known = unsafe { GlobalMemoryStatusEx(&mut s) } != 0;
+    if known {
+        PC_FREE_MB.store(s.ullAvailPhys >> 20, Relaxed);
+    }
+    known && s.ullAvailPhys >= KEEP_FREE + SLAB
 }
 
 #[cfg(test)]

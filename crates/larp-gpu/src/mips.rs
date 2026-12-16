@@ -4594,12 +4594,15 @@ pub(crate) fn line(frames: f64) {
                  dropped ones asked for again (read, detiled and copied again) by how long after, and kept ones \
                  found again");
         }
-        let [parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb] = ram::window();
-        if parked | skipped | restored | forgotten | not_yet != 0 {
-            tracing::info!(parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb,
+        let [parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb, no_pc_room, pc_free_mb] =
+            ram::window();
+        if parked | skipped | restored | forgotten | not_yet | no_pc_room != 0 {
+            tracing::info!(parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb, no_pc_room,
+                pc_free_mb,
                 "mip kept textures in the PC's memory: dropped ones parked there (skipped past the frame's bound), \
                  asked for again and copied back instead of read, forgotten as the ring went round, asked for \
-                 before their park had run; the ring's size");
+                 before their park had run; the ring's size; given up with no ring for want of the PC's free \
+                 memory, and that memory when last looked");
         }
     }
     #[cfg(feature = "diagnostics")]
