@@ -9146,9 +9146,13 @@ impl<'a> Lower<'a> {
             //   `base >= 0x8000_fff0 > 0x7fff_ffc0`, where every dword clamps
             //   identically past every host buffer. Likewise 8-byte alignment for
             //   2-dword chunks.
+            // Programs of `by_hash::ALIGNED_READS` take this alone, without `max_shift`:
+            // `shifted`'s compare and select give the same offset as its maximum.
+            let listed = super::by_hash::current_lowering().aligned_reads
+                && host_uses_wave32() && super::shader_opt() & super::bitcode::opt::FOLD != 0;
             let profiled = count > 1
-                && self.max_shift
-                && (light_select(hash) || scene_pass(hash) || city_probe(hash));
+                && (listed
+                    || self.max_shift && (light_select(hash) || scene_pass(hash) || city_probe(hash)));
             let const_vec = profiled
                 && (shift.is_none() || !exterior_word_offsets(hash) || direct)
                 && self.s.m.int_value(addr).is_some_and(|base| {
@@ -9156,7 +9160,7 @@ impl<'a> Lower<'a> {
                         .checked_add(4 * (count - 1))
                         .is_some_and(|end| end <= 0x7fff_ffb4)
                 });
-            let dyn_max_w = if !const_vec && profiled && exterior_word_offsets(hash) && self.s.m.int_value(addr).is_none() {
+            let dyn_max_w = if !const_vec && profiled && (listed || exterior_word_offsets(hash)) && self.s.m.int_value(addr).is_none() {
                 match self.s.m.low_zero_bits(addr, 4) {
                     4.. => 4u32,
                     3 => 2u32,

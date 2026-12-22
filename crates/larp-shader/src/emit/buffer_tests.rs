@@ -1251,6 +1251,39 @@ mod gpu {
         assert_eq!(compile(0, true) != compile(key, true), fold);
     }
 
+    /// `by_hash::ALIGNED_READS`: a load of four dwords at a run-time offset that is a multiple
+    /// of 16 becomes one load on a host of 32-lane waves, of 8 two; one of 4 stays as it was,
+    /// and so does every one on a host of 64-lane waves and in a program not listed.
+    #[test]
+    fn aligned_reads_merge_only_proven_offsets_on_wave32() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let compile = |shift: u32, listed: bool, wave32: bool| {
+            let _lowering = enter_lowering(Lowering { aligned_reads: listed, ..Lowering::default() });
+            let old = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            // The table's read-only view at dword 480 in s[12:15]; s16 = s0 << shift;
+            // s_buffer_load_dwordx4 s[20:23], s[12:15], s16; its last word is stored.
+            let mut body = s_load_dwordx4(12, 4).to_vec();
+            body[1] |= 480 * 4;
+            body.push(0x8000_0000 | 0x1E << 23 | 16 << 16 | (128 + shift) << 8);
+            body.extend([0x3D << 26 | 0x0A << 18 | 20 << 6 | 6, 16 << 25]);
+            body.push(vop1(1, 0, sgpr(23)));
+            let view = Some((480, ResourceType::Srv));
+            let (cs, ops) = super::super::shader::recording(|| {
+                build_cs_full(&body, false, [1, 1, 1], false, false, view, |_| {})
+            });
+            lower::TEST_HOST_WAVE32.set(old);
+            (cs.dxil, ops.iter().filter(|o| *o == "rawBufferLoad.f32").count())
+        };
+        let fold = super::super::shader_opt() & super::super::bitcode::opt::FOLD != 0;
+        for (shift, fewer) in [(4, 3), (3, 2), (2, 0)] {
+            assert_eq!(compile(shift, false, false), compile(shift, true, false), "wave64, shift {shift}");
+            let (plain, merged) = (compile(shift, false, true), compile(shift, true, true));
+            assert_eq!(plain.1 - merged.1, if fold { fewer } else { 0 }, "wave32, shift {shift}");
+            assert_eq!(plain.0 == merged.0, !fold || fewer == 0, "wave32, shift {shift}");
+        }
+    }
+
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.

@@ -176,8 +176,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     if (wide <= x || high <= y) return;      // 0x54-0x6c
 
     uint bit = 1u << (((y << 3u) & 24u) | (x & 7u));   // 0x78-0x90
-    Texture2D<float4> in_mask = ResourceDescriptorHeap[min(tbl_b(0x20u), NULL_SLOT)];
-    if ((asuint(in_mask.Load(int3(int(x >> 3u), int(y >> 2u), 0)).x) & bit) == 0u) return;   // 0x9c-0xb0
+    // B+0x20 is an R32_UINT bit mask. Load the word with its SRV type.
+    Texture2D<uint> in_mask = ResourceDescriptorHeap[min(tbl_b(0x20u), NULL_SLOT)];
+    if ((in_mask.Load(int3(int(x >> 3u), int(y >> 2u), 0)) & bit) == 0u) return;   // 0x9c-0xb0
 
     Raw scale = raw(tbl_b(0x0u));
     Raw grid = raw(tbl_a(0x1e0u));
