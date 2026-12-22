@@ -9,7 +9,7 @@ $plan = @(& (Join-Path $PSScriptRoot 'package-release.ps1') -DryRun -RuntimePath
 $entries = @($plan | Where-Object { $_ -notlike 'Dry run:*' })
 $allowed = @('VERSION', 'bin/vespera.exe', 'vespera-launcher.exe', 'README.md', 'README.es.md', 'CREDITS.md', 'CREDITS_LARP_DILIH.md',
     'LICENSE', 'controls.ini', 'notices/D3D12MA-LICENSE.txt', 'notices/D3D12MA-NOTICES.txt',
-    'notices/NIS-LICENSE.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
+    'notices/NIS-LICENSE.txt', 'notices/Sora-OFL.txt', '1-Select-Game-Folder.bat', 'cache/', 'data/', 'logs/', 'screenshots/')
 # The libraries the package carries, so that no one has to find them elsewhere, and their licenses.
 $allowed += 'bin/D3D12/D3D12Core.dll', 'bin/dlss/nvngx_dlss.dll', 'bin/dlss/nvngx_dlssg.dll',
     'bin/streamline/nvngx_dlssg.dll', 'bin/streamline/sl.common.dll', 'bin/streamline/sl.dlss_g.dll',

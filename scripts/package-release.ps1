@@ -55,6 +55,7 @@ $files = [ordered]@{
     'notices/D3D12MA-LICENSE.txt' = Join-Path $repo 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'notices/D3D12MA-NOTICES.txt' = Join-Path $repo 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'notices/NIS-LICENSE.txt' = Join-Path $repo 'crates\larp-gpu\src\nis\LICENSE.txt'
+    'notices/Sora-OFL.txt' = Join-Path $repo 'assets\fonts\Sora-OFL.txt'
 }
 $profiles = @(
     '1-Select-Game-Folder.bat',

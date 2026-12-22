@@ -21,7 +21,9 @@ Vespera es una compilación portable de la capa de compatibilidad LarpCity v1.2.
 | Cambiar de emisora | Mantén **Q** al volante. **Tab** o rueda arriba seleccionan la anterior. **E** o rueda abajo seleccionan la siguiente con el sentido de rueda predeterminado. |
 | Confirmar y manipular los sticks | **Enter** confirma. **I/J/K/L** mueven el stick derecho. En cámara directa, **Alt + ratón** también lo mueve. Los botones laterales **Mouse4/Mouse5** permiten arrastrar los sticks izquierdo y derecho. |
 | Guardar una foto | **F12** o **Impr Pant**. Tras escribir el PNG aparece la confirmación. **Abrir capturas** en el launcher abre `screenshots/`, con una subcarpeta `YYYY-MM-DD_HH-MM-SS/` por sesión con capturas. |
-| Cambiar tema o salir | En **F10 → Pantalla → Menú** puedes elegir **Vespera (Vice Noir)**. Para cerrar, guarda tu progreso, selecciona **Salir del juego** y confirma una segunda vez. |
+| Ver el rendimiento | **F9** muestra los FPS y los tiempos en un panel translúcido. |
+| Cambiar ajustes durante la partida | **F10** abre un panel a la derecha y deja el juego a la vista. En **Pantalla → Menú** eliges su tema. Un ajuste que reinicia los gráficos te avisa y espera a que lo confirmes. |
+| Salir | Guarda tu progreso y pulsa **Alt+F4** o elige **Salir del juego** en **F10**. Puedes seguir jugando, reiniciar el juego, volver al launcher o cerrar todo. |
 
 **Puenteo o robo de un auto.** Si aparece `[WASD] + (R)`, **(R)** representa el stick derecho. Mantén **Alt** y mueve el ratón en cámara directa, mantén **Mouse5** y arrastra, o usa **I/J/K/L** (arriba, izquierda, abajo y derecha). Mientras accionas ese stick al volante, **WASD** pasa automáticamente a controlar el stick izquierdo en 360°: combina dos teclas para marcar una diagonal. Al soltar el stick derecho se recupera la conducción habitual. Si una escena requiere el esquema a pie, **F5** lo activa manualmente y otra pulsación restaura la conducción. **F7** alterna la cámara en primera persona.
 

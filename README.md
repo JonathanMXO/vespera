@@ -36,7 +36,9 @@ Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED
 | Change radio station | Hold **Q** while driving. **Tab** or scroll up selects the previous one. **E** or scroll down selects the next one with the default wheel direction. |
 | Confirm and move the sticks | **Enter** confirms. **I/J/K/L** move the right stick. In direct camera, **Alt + mouse** moves it too. The **Mouse4/Mouse5** side buttons drag the left and right sticks. |
 | Take a screenshot | **F12** or **Print Screen**. A confirmation appears once the PNG is written. **Open screenshots** in the launcher opens `screenshots/`, with one `YYYY-MM-DD_HH-MM-SS/` subfolder per session. |
-| Change theme or quit | In **F10 → Display → Menu** you can choose **Vespera (Vice Noir)**. To close, save your progress, select **Quit Game** and confirm a second time. |
+| See the performance | **F9** shows the FPS and frame times in a see-through panel. |
+| Change settings while playing | **F10** opens a panel on the right and leaves the game in view. **Display → Menu** sets its theme. A setting that restarts the graphics says so and waits for you to confirm it. |
+| Leave | Save your progress and press **Alt+F4**, or pick **Quit Game** in **F10**. You can keep playing, restart the game, go back to the launcher or close everything. |
 
 **Hot-wiring or stealing a car.** When `[WASD] + (R)` appears, **(R)** is the right stick. Hold **Alt** and move the mouse in direct camera, hold **Mouse5** and drag, or use **I/J/K/L** (up, left, down, right). While you work that stick at the wheel, **WASD** switches automatically to the left stick in 360°: combine two keys for a diagonal. Releasing the right stick returns to normal driving. If a scene needs the on-foot scheme, **F5** turns it on manually and pressing it again restores driving. **F7** toggles first-person camera.
 

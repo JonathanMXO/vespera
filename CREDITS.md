@@ -22,9 +22,11 @@ El fondo costero Vice Noir de `launcher/backdrop.jpg` es una ilustración origin
 
 El logotipo de Vespera (`assets/vespera.ico` y `assets/vespera-logo.png`, una «V» con estrella sobre un anillo neón) es una ilustración original creada para este proyecto. Es el icono de `vespera-launcher.exe` y de la ventana del juego, y tampoco contiene arte de GAME TITLE.
 
+Las vistas de la bahía (`launcher/art/`: amanecer, atardecer y noche, con las luces encendidas y apagadas, y las palmeras) se crearon para Vespera con ayuda de un generador de imágenes. Las usan el launcher y la pantalla de carga. No contienen archivos, capturas ni arte de GAME TITLE.
+
 ## Componentes integrados
 
-Los avisos de D3D12 Memory Allocator (AMD, MIT) y NVIDIA Image Scaling (NVIDIA, MIT) acompañan al paquete en `notices/`. También se reconoce AMD FidelityFX CAS (MIT). Los avisos de copyright y licencias de cada componente se conservan con sus fuentes.
+Los avisos de D3D12 Memory Allocator (AMD, MIT) y NVIDIA Image Scaling (NVIDIA, MIT) acompañan al paquete en `notices/`, igual que la licencia de la letra **[Sora](https://github.com/sora-xor/sora-font)** (SIL Open Font License 1.1). El launcher, los paneles y la pantalla de carga usan un solo peso de Sora, renombrado «Vespera Sora» en `assets/fonts/` y `launcher/fonts/`. También se reconoce AMD FidelityFX CAS (MIT). Los avisos de copyright y licencias de cada componente se conservan con sus fuentes.
 
 ## Bibliotecas de ejecución
 
