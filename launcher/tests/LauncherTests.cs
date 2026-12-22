@@ -737,17 +737,7 @@ namespace Larp
             }
             // No RTX: FSR.
             Same("a delay does not prove compilation", LaunchProgress.Waiting(91.9), "Esperando la ventana del juego · 91 s");
-            // The start's card: its tips turn every few seconds, each with its English text.
-            Same("first tip", LaunchProgress.TipAt(0).ToString(), "0");
-            Same("tip after its time", LaunchProgress.TipAt(LaunchProgress.TipSeconds).ToString(), "1");
-            Same("tips come round", LaunchProgress.TipAt(LaunchProgress.TipSeconds * LaunchProgress.Tips.Length).ToString(), "0");
-            {
-                string was = L.Code;
-                L.Code = "en";
-                foreach (string tip in LaunchProgress.Tips)
-                    if (L.T(tip) == tip) Same("tip in English", tip, "an English text");
-                L.Code = was;
-            }
+            NightTests.Check(Same);
             Check("NVIDIA GeForce GTX 1080 Ti", 11, 32, 12, 1440, "resolution=2560x1440 upscaler=fsr upscaler_mode=balanced framegen=off fps=60");
             Check(null, 0, 16, 8, 0, "resolution=1920x1080 framegen=off fps=30");
 
@@ -823,12 +813,36 @@ namespace Larp
                 finally { try { Directory.Delete(link); Directory.Delete(root, true); } catch (Exception) { } }
             }
             Same("banner rests after a minute without input", Panorama.Rests(59999).ToString() + Panorama.Rests(60000).ToString(), "FalseTrue");
-            Same("banner frame rate", (1000 / Panorama.FrameMs).ToString(), "10");
+            Same("banner frame rate", (1000 / Panorama.FrameMs).ToString(), "20");
             Same("banner still in high contrast", Panorama.Moves(true, false, true, true, false, true, true).ToString(), "False");
-            Same("glint starts at the left", Panorama.Glint(0).ToString(), "0");
-            Same("glint ends at the right", (Panorama.Glint(Panorama.Travel - 1e-9) > 0.999).ToString(), "True");
-            Same("glint rests", Panorama.Glint(Panorama.Travel + 1).ToString(), "-1");
-            Same("glint repeats", Panorama.Glint(Panorama.Cycle + 1).ToString(), Panorama.Glint(1).ToString());
+            Same("the sky follows the hour", string.Join(",", Array.ConvertAll(new[] { 4, 5, 15, 16, 19, 20 }, h => Night.Sky(h))), "noche,alba,alba,tarde,tarde,noche");
+            Same("the city lights with the hours", Night.Share(0) + " " + (Night.Share(48) == .48) + " " + Night.Share(250), "0 True 1");
+            {
+                // The history: a session read from its log once, grown if it went on, kept when play.log is emptied.
+                string root = Path.Combine(Path.GetTempPath(), "vespera-played-" + Guid.NewGuid().ToString("N")), logs = Path.Combine(root, "logs"), kept = Path.Combine(root, "data", "playtime.txt"), play = Path.Combine(logs, "play.log");
+                Directory.CreateDirectory(logs);
+                Func<string, string, string> run = (a, b) => "\u001b[2m2026-12-20T" + a + ".1Z\u001b[0m start\n" + string.Concat(System.Linq.Enumerable.Repeat("x 20.0 fps, 50.0 ms/frame\n", 20000)) + "2026-12-20T" + b + ".9Z end\n";
+                try
+                {
+                    Same("no history yet", PlayHistory.Load(kept).Count.ToString(), "0");
+                    File.WriteAllText(play, run("10:00:00", "10:30:00"));
+                    var h = PlayHistory.Load(kept);
+                    Same("session read", h.Read(logs, null) + " " + h.Count + " " + h.Last.Seconds + " " + (h.Last.Fps == 20), "True 1 1800 True");
+                    Same("history saved", h.Save(kept) + " " + PlayHistory.Load(kept).Last.Seconds, "True 1800");
+                    Same("read again: nothing new", PlayHistory.Load(kept).Read(logs, null).ToString(), "False");
+                    File.WriteAllText(play, run("10:00:00", "11:00:00"));
+                    h = PlayHistory.Load(kept); h.Read(logs, null);
+                    Same("the same session went on", h.Count + " " + h.Last.Seconds, "1 3600");
+                    h.Save(kept);
+                    File.WriteAllText(play, run("23:00:00", "23:00:20"));
+                    h = PlayHistory.Load(kept);
+                    Same("a start of seconds is no session, the log's loss no loss", h.Read(logs, null) + " " + h.Count + " " + h.Hours, "False 1 1");
+                    File.WriteAllText(kept, "rubbish\n2026-12-20T10:00:00\t-5\t1\t1\n2026-12-20T10:00:00\t60\t18.4\t3\n");
+                    Same("bad lines left out", PlayHistory.Load(kept).Count + " " + PlayHistory.Load(kept).Last.Shots, "1 3");
+                }
+                finally { foreach (string f in new[] { play, kept }) File.Delete(f); Directory.Delete(logs); Directory.Delete(Path.GetDirectoryName(kept)); Directory.Delete(root); }
+                Same("spans", HomeCard.Span(20) + " " + HomeCard.Span(762) + " " + HomeCard.Span(3840), "1 min 13 min 1 h 04 min");
+            }
             using (var still = new Panorama())
             {
                 still.Animate(true, false, true, true, true);
@@ -936,6 +950,7 @@ namespace Larp
             {
                 VesperaPackage(opts, dir);
                 Updates(dir);
+                MaintenanceTests.Check(dir,Same);
                 {
                     Store original = Stored("audio_lock", "off", "keyboard_driving", "off", "prompts", "pad", "fps", "40");
                     string file = Path.Combine(Store.Dir, "launcher.ini");

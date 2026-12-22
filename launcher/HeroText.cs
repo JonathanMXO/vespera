@@ -152,27 +152,27 @@ namespace Larp
             Theme.PaintBehind(g, this);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            float s = Theme.S(1);
             if (!title)
             {
-                Neon.Line(g, Text, Theme.Lead, Theme.Mix(Theme.Text, Theme.Dim, 0.25), Theme.Accent, 2 * s, Height / 2f, Width - s);
+                TextRenderer.DrawText(g,Text,Theme.Strong,ClientRectangle,Theme.Dim,Night.Line);
                 return;
             }
-            // The kicker: a glowing diamond and the state in spaced capitals, in the state's colour.
-            float cy = 9 * s;
-            Color ink = SystemInformation.HighContrast ? Theme.Text : tone;
-            if (!SystemInformation.HighContrast)
-                using (SolidBrush halo = new SolidBrush(Color.FromArgb(48, ink)))
-                    g.FillEllipse(halo, 2 * s, cy - 6 * s, 12 * s, 12 * s);
-            Neon.Diamond(g, ink, 8 * s, cy, 8 * s);
-            // (The brand is the window's wordmark: the kicker names only the state.)
-            if (kicker.Length > 0)
+            int small = Math.Min(Theme.S(27), Height/3), dot = Theme.S(7);
+            using (var b = new SolidBrush(tone)) g.FillEllipse(b,1,(small-dot)/2,dot,dot);
+            TextRenderer.DrawText(g,kicker,Theme.Strong,new Rectangle(Theme.S(16),0,Width-Theme.S(16),small),tone,Night.Line);
+            var r = new Rectangle(0,small,Width,Height-small);
+            float em = Math.Min(Theme.S(56),r.Height*.7f);
+            if (em < 3 || Text.Length == 0) return;
+            // A transient size follows the window. Do not intern every drag position.
+            using (var sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var ink = new SolidBrush(Theme.Text))
             {
-                string state = Theme.Spaced(kicker.ToUpperInvariant());
-                Size ks = TextRenderer.MeasureText(g, state, Theme.Tag, new Size(4000, 400), TextFormatFlags.NoPadding);
-                TextRenderer.DrawText(g, state, Theme.Tag, new Point((int)(20 * s), (int)(cy - ks.Height / 2f)), ink, TextFormatFlags.NoPadding);
+                sf.FormatFlags |= StringFormatFlags.NoWrap;
+                float wide;
+                using (var trial = Theme.Make(Theme.BrandBold,em)) wide = g.MeasureString(Text,trial,int.MaxValue,sf).Width;
+                using (var font = Theme.Make(Theme.BrandBold,wide > Width-4 ? em*(Width-4)/wide : em))
+                    g.DrawString(Text,font,ink,-em*.03f,r.Top + (r.Height-g.MeasureString(Text,font,int.MaxValue,sf).Height)*.5f,sf);
             }
-            Neon.Title(g, Text, Theme.Display, 3 * s, 29 * s, Width - 10 * s, true);
         }
     }
 }

@@ -25,6 +25,7 @@ namespace Larp
         public ProfileDialog(Store current, Opt[] options, bool personal = false, bool sixGB = false)
         {
             AutoScaleMode = AutoScaleMode.None;
+            BackColor = Theme.Back;
             Text = L.T("Comparar perfiles");
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -62,10 +63,17 @@ namespace Larp
             remove.SetBounds(578,432,154,36);
             Controls.AddRange(new Control[] { name,label,save,remove });
             var description = Theme.Label("", Theme.Body, Theme.Text);
-            description.Location = new Point(380, 25);
+            description.AutoSize = false;
+            description.AutoEllipsis = true;
+            description.TextAlign = ContentAlignment.MiddleRight;
+            description.ForeColor = Theme.AccentSoft;
+            description.SetBounds(374, 18, 358, 36);
             var rows = new ListView { View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.Nonclickable,
                 ForeColor = Theme.Text, BackColor = Theme.Panel, Font = Theme.Body, AccessibleName = Text };
             rows.SetBounds(24, 70, 708, 332);
+            rows.HideSelection = false;
+            rows.ShowItemToolTips = true;
+            rows.HandleCreated += delegate { Theme.DarkScroll(rows); };
             rows.BorderStyle = BorderStyle.None;
             rows.OwnerDraw = !SystemInformation.HighContrast;
             rows.DrawColumnHeader += delegate(object sender, DrawListViewColumnHeaderEventArgs e)

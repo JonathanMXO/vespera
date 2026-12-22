@@ -5,8 +5,7 @@
 // project's private key, which is kept outside the repository. The launcher reads the latest release's two small
 // files and trusts the text only when the signature is the project's (the public key below): then the ZIP's name,
 // size and SHA-256 come from it. The ZIP, from the same release, is checked against them and unpacked into
-// .update\staging beside the launcher (no entry may leave that folder); then a copy of the launcher, run from the
-// temporary folder, waits for this one to close, puts the files in place and opens the new launcher.
+// a fresh operation beneath .update. The helper in that same operation waits for this one to close, puts the files in place and opens the new launcher.
 // launcher.ini, cache\, data\, logs\ and screenshots\ are never touched; an edited controls.ini stays and the
 // package's comes beside it as controls.ini.new.
 using System;
@@ -28,9 +27,10 @@ namespace Larp
     {
         public string Version, Tag, Zip, Sha256, Notes;
         public long Size;
+        internal byte[] Description, Signature;
     }
 
-    static class Updater
+    static partial class Updater
     {
         // Where releases are read: GitHub, or a folder in the tests (file:// URLs work the same way).
         public static string Base = "https://github.com/JonathanMXO/vespera/releases";
@@ -41,8 +41,8 @@ namespace Larp
         public static string PublicKey = "<RSAKeyValue><Modulus>0tZMBXjRuponVss06iiNQToDXs015qk6gOL8kY0D0Y45ESIqQib/5SzkJKoUmiOU0HUAl711xEg1eg2erwBJ+quutzQgVLg3Oq9Bi73oqSKYhpOKE82QnjaFSWQEGubHwaEKiYXEguYzhk94eqLMW2EeHOwJKCnN/jIea5l+NDL76+nUW6/8uHAzADUohEuxtDU4WMChSptKG8SdQ/sSbRN2dabIBVB9ojrvUjCcVYAxXEdhY1PD+P9shSHlXk0DG8pU+zBuT00N7o/2k6eDdflWjnkjpjnbU+z1mN3qmf7DHYZwFMO+uy0QkLaM1ePAU5dJwXIY/CzQ8PvaiPLJPmcrJuWAjml9jiihg7fe7e+cId0azOVZZhOgVvwaaonk99VCtlTkWf/tupRbHpmgA3c+sPst9MRLLVA2N6YvqweH+oMIL/uVDUcrH67yyOs0PDUrwSw8fEeC+o3rVK9kI5tQiAKUnAY5YvR0G1PgkXl+h+KNjkFJBXsPVXRYnKIJ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
 
         // Files of the package folder an update never replaces.
-        static readonly string[] Kept = { "launcher.ini" };
-        static readonly string[] KeptFolders = { "cache", "data", "logs", "screenshots", ".update" };
+        static readonly string[] Kept = { "launcher.ini", "options.ini", "settings.ini", "backdrop.jpg", "backdrop.png", "controls.ini.new" };
+        static readonly string[] KeptFolders = { "cache", "data", "logs", "screenshots", "profiles", "saves", "captures", ".update", ".git" };
         const long MostZip = 2L << 30, MostText = 64 << 10;
 
         // The installed version: the package's VERSION file ("0" without one).
@@ -149,113 +149,32 @@ namespace Larp
             if (!Signed(text, signature, PublicKey)) throw new InvalidDataException("the update's signature is not the project's");
             Release r = Parse(Encoding.UTF8.GetString(text));
             if (r == null) throw new InvalidDataException("the update's description is not readable");
+            r.Description = text;
+            r.Signature = signature;
             return Compare(r.Version, installed) > 0 ? r : null;
         }
 
         // The release's ZIP in root\.update, checked against its size and SHA-256; its path.
         public static string Download(Release r, string root, Action<long, long> progress)
         {
+            Require(root,DownloadBytes(r.Size));
             byte[] zip = Get(Base + "/download/" + r.Tag + "/" + r.Zip, r.Size, progress);
             if (zip.Length != r.Size) throw new InvalidDataException("the download's size is not the release's");
             string sha;
             using (SHA256 h = SHA256.Create()) sha = BitConverter.ToString(h.ComputeHash(zip)).Replace("-", "").ToLowerInvariant();
             if (sha != r.Sha256) throw new InvalidDataException("the download's SHA-256 is not the release's");
-            string dir = Directory.CreateDirectory(Path.Combine(root, ".update")).FullName;
-            string path = Path.Combine(dir, r.Zip);
-            File.WriteAllBytes(path, zip);
-            return path;
-        }
-
-        public static string Staging(string root) { return Path.Combine(Path.Combine(Path.GetFullPath(root), ".update"), "staging"); }
-
-        // The ZIP unpacked into root\.update\staging (emptied first); no entry may land outside it.
-        public static string Unpack(string zip, string root)
-        {
-            string staging = Staging(root);
-            if (Directory.Exists(staging)) Directory.Delete(staging, true);
-            Directory.CreateDirectory(staging);
-            string inside = staging + Path.DirectorySeparatorChar;
-            using (ZipArchive a = ZipFile.OpenRead(zip))
-                foreach (ZipArchiveEntry e in a.Entries)
-                {
-                    string to = Path.GetFullPath(Path.Combine(staging, e.FullName));
-                    if (!to.StartsWith(inside, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("an entry leaves the update's folder: " + e.FullName);
-                    if (e.Name.Length == 0) { Directory.CreateDirectory(to); continue; }
-                    Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    e.ExtractToFile(to, true);
-                }
-            if (!File.Exists(Path.Combine(staging, "vespera-launcher.exe"))) throw new InvalidDataException("the update holds no launcher");
-            return staging;
-        }
-
-        // Starts a copy of this launcher from the temporary folder, which applies the update once this process
-        // (`pid`) has ended. The caller closes the launcher next.
-        public static void Begin(string root)
-        {
-            string self = Application.ExecutablePath;
-            string copy = Path.Combine(Path.GetTempPath(), "vespera-update-" + Guid.NewGuid().ToString("N") + ".exe");
-            File.Copy(self, copy);
-            Process.Start(new ProcessStartInfo(copy, "--apply-update \"" + Path.GetFullPath(root) + "\" " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+            return SaveDownload(r,root,zip);
         }
 
         // Whether `relative` (a path inside the package) is one an update leaves alone.
         public static bool Keeps(string relative)
         {
+            if (relative.EndsWith(".bak",StringComparison.OrdinalIgnoreCase) ||
+                relative.EndsWith(".log",StringComparison.OrdinalIgnoreCase)) return true;
             string first = relative.Split(new char[] { '\\', '/' }, 2)[0];
             foreach (string f in KeptFolders) if (string.Equals(first, f, StringComparison.OrdinalIgnoreCase)) return true;
             foreach (string k in Kept) if (string.Equals(relative, k, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
-        }
-
-        // The update's files over the package in `root`, once the launcher `pid` has ended; then the new launcher
-        // is opened. Returns what went wrong, or null.
-        public static string Apply(string root, int pid)
-        {
-            root = Path.GetFullPath(root);
-            string staging = Staging(root);
-            try { using (Process p = Process.GetProcessById(pid)) p.WaitForExit(60000); }
-            catch (ArgumentException) { }   // already ended
-            // The copies earlier updates ran from (this one is in use and stays).
-            foreach (string old in Directory.GetFiles(Path.GetTempPath(), "vespera-update-*.exe"))
-                try { File.Delete(old); } catch (Exception) { }
-            if (!File.Exists(Path.Combine(staging, "vespera-launcher.exe"))) return "the update's files are missing";
-            StringBuilder log = new StringBuilder();
-            try
-            {
-                foreach (string file in Directory.GetFiles(staging, "*", SearchOption.AllDirectories))
-                {
-                    string relative = file.Substring(staging.Length + 1);
-                    if (Keeps(relative)) continue;
-                    string to = Path.Combine(root, relative);
-                    if (string.Equals(relative, "controls.ini", StringComparison.OrdinalIgnoreCase) && File.Exists(to) &&
-                        !SameBytes(file, to)) to += ".new";
-                    Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    for (int tries = 0; ; tries++)
-                    {
-                        try { File.Copy(file, to, true); break; }
-                        catch (IOException) { if (tries >= 20) throw; Thread.Sleep(500); }
-                    }
-                    log.AppendLine(relative);
-                }
-                Directory.Delete(Path.Combine(root, ".update"), true);
-            }
-            catch (Exception e) { return e.Message; }
-            finally
-            {
-                try { Directory.CreateDirectory(Path.Combine(root, "logs")); File.WriteAllText(Path.Combine(Path.Combine(root, "logs"), "update.log"), log.ToString()); }
-                catch (Exception) { }
-            }
-            Process.Start(new ProcessStartInfo(Path.Combine(root, "vespera-launcher.exe")) { UseShellExecute = false, WorkingDirectory = root });
-            return null;
-        }
-
-        static bool SameBytes(string a, string b)
-        {
-            FileInfo x = new FileInfo(a), y = new FileInfo(b);
-            if (x.Length != y.Length) return false;
-            byte[] p = File.ReadAllBytes(a), q = File.ReadAllBytes(b);
-            for (int n = 0; n < p.Length; n++) if (p[n] != q[n]) return false;
-            return true;
         }
     }
 }

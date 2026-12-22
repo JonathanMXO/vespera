@@ -741,7 +741,7 @@ namespace Larp
             {
                 int index = i;
                 var b = (FlatButton)Theme.Button(L.T(deviceNames[i]), i == 0 ? (Action<Graphics, Rectangle, Color>)KeyboardMark : Theme.GamepadMark);
-                b.Navigation = true; b.NavIcon = -1; b.Brand = ActionGrid.DeviceInk(i);
+                b.Navigation = true; b.NavIcon = -2; b.Brand = ActionGrid.DeviceInk(i);
                 b.SetBounds(x, 92, deviceW[i], 40);
                 x += deviceW[i] + 10;
                 b.Click += delegate { SetDevice(index); grid.Focus(); };

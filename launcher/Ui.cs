@@ -50,6 +50,19 @@ namespace Larp
         DateTime written = DateTime.MinValue;
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
+        // Take a value snapshot on the UI thread. Resolve folders on the worker.
+        internal Store Snapshot()
+        {
+            var copy = new Store();
+            foreach (var item in values) copy.values.Add(item.Key,item.Value);
+            return copy;
+        }
+        internal static Store MaintenanceSettings()
+        {
+            var current = new Store();
+            if (!Evidence.Gone(File_) && !Read(current.values)) throw new IOException(L.T("No se pudo verificar la instalación."));
+            return current;
+        }
         public static Store Load()
         {
             Store s = new Store();
@@ -254,7 +267,7 @@ namespace Larp
             Font font;
             if (!fonts.TryGetValue(key, out font))
             {
-                font = new Font(name, points * Dpi / 72f, FontStyle.Regular, GraphicsUnit.Pixel);
+                font = Theme.Make(name, points * Dpi / 72f);
                 fonts.Add(key, font);
                 metrics[font] = key;
             }
@@ -289,6 +302,39 @@ namespace Larp
 
     class ScaledForm : Form
     {
+        internal readonly Night City = new Night();
+        internal void Recompose()
+        {
+            City.Dispose();
+            Invalidate(true);
+        }
+        protected override void OnResizeBegin(EventArgs e)
+        {
+            City.Dragging = true;
+            City.Dispose();
+            base.OnResizeBegin(e);
+        }
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            City.Dragging = false;
+            base.OnResizeEnd(e);
+            Recompose();
+        }
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible && City != null) City.Dispose();
+        }
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (City != null && WindowState == FormWindowState.Minimized) { City.Dispose(); GC.Collect(); }
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) City.Dispose();
+            base.Dispose(disposing);
+        }
         bool fitted, adjusting;
         float windowDpi;
         readonly Dictionary<Control, Rectangle> design = new Dictionary<Control, Rectangle>();
@@ -337,7 +383,9 @@ namespace Larp
             }
             finally { ResumeLayout(true); adjusting = false; }
             OnSizeChanged(EventArgs.Empty);
-            Invalidate(true);
+            foreach (Control child in Controls)
+                if (child is LaunchProgress && child.Visible) ((LaunchProgress)child).Reflow();
+            Recompose();
         }
 
         public ScaledForm()
@@ -372,8 +420,7 @@ namespace Larp
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             if (ClientRectangle.Width < 2 || ClientRectangle.Height < 2) { base.OnPaintBackground(e); return; }
-            if (this is MainForm) e.Graphics.Clear(Theme.Back);
-            else Theme.PaintFormBackdrop(e.Graphics, this, Point.Empty);
+            Theme.PaintFormBackdrop(e.Graphics, this, Point.Empty);
         }
     }
 
@@ -383,19 +430,20 @@ namespace Larp
     // amber to coral for what is chosen or to press, warm white text.
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(18, 18, 26);            // night slate
+        public static readonly Color Back = Color.FromArgb(10, 10, 22);            // night slate
         public static readonly Color BackGlow = Color.FromArgb(36, 26, 36);      // a warm veil from the top
-        public static readonly Color Surface = Color.FromArgb(27, 28, 36);       // dark glass cards
+        public static readonly Color Surface = Color.FromArgb(23, 23, 36);       // dark glass cards
         public static readonly Color Panel = Color.FromArgb(35, 34, 46);         // fields and lists
         public static readonly Color Raised = Color.FromArgb(45, 42, 58);        // secondary buttons
-        public static readonly Color Border = Color.FromArgb(56, 50, 70);        // a fine hairline
-        public static readonly Color BorderHot = Color.FromArgb(230, 169, 107);  // amber hover edge
-        public static readonly Color Text = Color.FromArgb(250, 243, 234);       // warm white
-        public static readonly Color Dim = Color.FromArgb(199, 184, 196);
+        public static readonly Color Border = Color.FromArgb(62, 60, 78);        // a fine hairline
+        public static readonly Color BorderHot = Color.FromArgb(255, 188, 141);  // amber hover edge
+        public static readonly Color Text = Color.FromArgb(255, 248, 241);       // warm white
+        public static readonly Color Dim = Color.FromArgb(208, 202, 216);
         public static readonly Color Faint = Color.FromArgb(138, 126, 148);
-        public static readonly Color Accent = Color.FromArgb(230, 169, 107);     // amber
-        public static readonly Color AccentPurple = Color.FromArgb(220, 130, 108);// coral (the accent's second colour)
-        public static readonly Color AccentSoft = Color.FromArgb(238, 186, 140); // soft amber headings
+        public static readonly Color Accent = Color.FromArgb(255, 188, 141);     // amber
+        public static readonly Color AccentPurple = Color.FromArgb(255, 151, 144);// coral (the accent's second colour)
+        public static readonly Color AccentSoft = Color.FromArgb(255, 202, 171); // soft amber headings
+        public static readonly Color Violet = Color.FromArgb(187,164,248);
         public static readonly Color Sea = Color.FromArgb(92, 164, 181);         // petrol blue, for facts beside the warm
         public static readonly Color OnAccent = Color.FromArgb(22, 20, 29);      // dark ink on amber and coral
         public static readonly Color Good = Color.FromArgb(84, 222, 160);        // done, recommended
@@ -406,7 +454,7 @@ namespace Larp
             if (!SystemInformation.HighContrast) return;
             Back = BackGlow = Surface = Panel = Raised = SystemColors.Window;
             Border = BorderHot = Text = Dim = Faint = AccentSoft = Good = Caution = SystemColors.WindowText;
-            Accent = AccentPurple = Sea = SystemColors.Highlight;
+            Accent = AccentPurple = Violet = Sea = SystemColors.Highlight;
             OnAccent = SystemColors.HighlightText;
         }
 
@@ -419,26 +467,51 @@ namespace Larp
             return AccentSoft;
         }
 
-        // The launcher's own type: Bahnschrift (Windows 10 and 11), condensed and sporty, for names, titles and buttons;
-        // Segoe UI for the longer texts, which read better in it. Where Bahnschrift is missing, Segoe UI.
+        // Keep the native text metrics shared by dialogs and the main shell.
         public static readonly string SignatureFace = Face("Segoe Script","Segoe Print","Segoe UI");
         public static readonly string InterfaceFace = Face("Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI");
         static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
-        public static readonly string BrandFace = Face("Bahnschrift", "Segoe UI");
-        public static readonly string BrandBold = Face("Bahnschrift SemiBold", "Segoe UI Semibold", "Segoe UI");
-        public static readonly string BrandLight = Face("Bahnschrift SemiLight", "Segoe UI Semilight", "Segoe UI");
+        // Sora (SIL Open Font License, launcher\fonts), for titles, figures and buttons: in the program, never installed.
+        static System.Drawing.Text.PrivateFontCollection own;
+        [DllImport("gdi32.dll")] static extern IntPtr AddFontMemResourceEx(IntPtr data, int size, IntPtr reserved, out uint count);
+        static readonly string Sora = LoadSora();
+        static string LoadSora()
+        {
+            try
+            {
+                MemoryStream ms = Resource("vespera.sora.ttf");
+                if (ms == null || SystemInformation.HighContrast) return null;
+                byte[] bytes = ms.ToArray();
+                IntPtr at = Marshal.AllocCoTaskMem(bytes.Length);   // GDI+ reads it for as long as the program runs
+                Marshal.Copy(bytes, 0, at, bytes.Length);
+                var faces = new System.Drawing.Text.PrivateFontCollection();
+                faces.AddMemoryFont(at, bytes.Length);
+                uint n;
+                if (AddFontMemResourceEx(at, bytes.Length, IntPtr.Zero, out n) == IntPtr.Zero || n == 0 ||
+                    faces.Families.Length == 0 || !faces.Families[0].IsStyleAvailable(FontStyle.Regular)) return null;
+                own = faces;
+                return faces.Families[0].Name;
+            }
+            catch (Exception) { return null; }
+        }
+        public static Font Make(string name, float pixels)
+        {
+            return Sora != null && name == Sora ? new Font(own.Families[0], pixels, FontStyle.Regular, GraphicsUnit.Pixel) :
+                new Font(name, pixels, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+        public static readonly string BrandFace = InterfaceFace;
+        public static readonly string BrandBold = Sora ?? Semibold;
+        public static readonly string BrandLight = InterfaceFace;
         public static Font Body { get { return Scaling.Font("Segoe UI", 9.5f); } }
-        // A setting's name, and what is picked in it (and the secondary buttons): Bahnschrift, like the titles,
-        // so names and values read apart from the longer help texts left in Segoe UI.
-        public static Font FieldLabel { get { return Scaling.Font(BrandLight, BrandLight == "Bahnschrift SemiLight" ? 10.5f : 9.5f); } }
-        public static Font Value { get { return Scaling.Font(BrandFace, BrandFace == "Bahnschrift" ? 10f : 9.5f); } }
+        public static Font FieldLabel { get { return Scaling.Font(BrandLight, 9.5f); } }
+        public static Font Value { get { return Scaling.Font(BrandFace, 9.5f); } }
         public static Font Small { get { return Scaling.Font("Segoe UI", 8.5f); } }
         public static Font Help { get { return Scaling.Font("Segoe UI", 9f); } }
-        public static Font Strong { get { return Scaling.Font(BrandBold, BrandBold == "Bahnschrift SemiBold" ? 11.5f : 10.5f); } }
-        public static Font Caption { get { return Scaling.Font(BrandBold, BrandBold == "Bahnschrift SemiBold" ? 8.5f : 8f); } }
-        public static Font Head { get { return Scaling.Font(BrandBold, 17f); } }
-        public static Font Display { get { return Scaling.Font(BrandBold, 22f); } }
-        public static Font Tag { get { return Scaling.Font(BrandBold, 8.5f); } }
+        public static Font Strong { get { return Scaling.Font(BrandBold, Sora != null ? 9.5f : 10.5f); } }
+        public static Font Caption { get { return Scaling.Font(BrandBold, Sora != null ? 7.5f : 8f); } }
+        public static Font Head { get { return Scaling.Font(BrandBold, Sora != null ? 15.5f : 17f); } }
+        public static Font Display { get { return Scaling.Font(BrandBold, Sora != null ? 20f : 22f); } }
+        public static Font Tag { get { return Scaling.Font(BrandBold, Sora != null ? 7.5f : 8.5f); } }
         public static Font Lead { get { return Scaling.Font(BrandLight, 9.5f); } }
         public static Font Mono { get { return Scaling.Font(Face("Cascadia Mono", "Consolas"), 9f); } }
 
@@ -474,6 +547,12 @@ namespace Larp
         static Image backdrop;
         static bool backdropLoaded;
 
+        // Whether the player put a backdrop of their own next to the launcher.
+        public static bool OwnBackdrop()
+        {
+            return File.Exists(Path.Combine(Store.Dir, "backdrop.jpg")) || File.Exists(Path.Combine(Store.Dir, "backdrop.png"));
+        }
+
         // Custom backdrop.jpg/png next to the launcher wins; otherwise the embedded Vice Noir art.
         public static Image Backdrop()
         {
@@ -498,45 +577,11 @@ namespace Larp
             return backdrop;
         }
 
-        // Paints the form's full Vice Noir backdrop (art + readability veil + top neon ribbon),
-        // shifted by `offset` so rounded child controls and translucent cards blend seamlessly.
         public static void PaintFormBackdrop(Graphics g, Form form, Point offset)
         {
-            if (SystemInformation.HighContrast) { g.Clear(SystemColors.Window); return; }
-            Rectangle r = form != null ? form.ClientRectangle : new Rectangle(0, 0, 900, 620);
-            if (r.Width < 2 || r.Height < 2) return;
-            GraphicsState saved = g.Save();
-            if (!offset.IsEmpty) g.TranslateTransform(-offset.X, -offset.Y);
-            Image art = Backdrop();
-            if (art != null)
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                double scale = Math.Max((double)r.Width / art.Width, (double)r.Height / art.Height);
-                int dw = (int)Math.Ceiling(art.Width * scale);
-                int dh = (int)Math.Ceiling(art.Height * scale);
-                // Anchor slightly toward the top-right so the neon skyline and palms frame the header.
-                int dx = (r.Width - dw) / 2;
-                int dy = Math.Min(0, (r.Height - dh) / 3);
-                g.DrawImage(art, new Rectangle(dx, dy, dw, dh));
-                // Light graduated veil so the neon skyline and palms shine clearly through the glass cards.
-                using (LinearGradientBrush veil = new LinearGradientBrush(r,
-                    Color.FromArgb(30, 10, 6, 18), Color.FromArgb(148, 8, 6, 12), 90f))
-                    g.FillRectangle(veil, r);
-                // Soft left vignette for crisp text readability.
-                using (LinearGradientBrush side = new LinearGradientBrush(r,
-                    Color.FromArgb(62, 9, 7, 14), Color.FromArgb(0, 9, 7, 14), 0f))
-                    g.FillRectangle(side, r);
-            }
-            else
-            {
-                using (LinearGradientBrush bg = new LinearGradientBrush(r, Back, BackGlow, 35f))
-                    g.FillRectangle(bg, r);
-            }
-            int ribbonH = Math.Max(3, S(3));
-            Rectangle ribbon = new Rectangle(0, 0, r.Width, ribbonH);
-            using (LinearGradientBrush rb = new LinearGradientBrush(ribbon, Accent, AccentPurple, 0f))
-                g.FillRectangle(rb, ribbon);
-            g.Restore(saved);
+            var owner = form as ScaledForm;
+            if (owner == null) { g.Clear(Back); return; }
+            owner.City.Draw(g,form,offset,false);
         }
 
         // Location of `c` in `form`'s client coordinates.
@@ -567,10 +612,17 @@ namespace Larp
             bool inSection = false;
             for (Control p = c.Parent; p != null && p != f; p = p.Parent)
                 if (p is Section) { inSection = true; break; }
-            // Scrolling surfaces move relative to the screen. Never copy a screen-aligned
-            // photograph into their children, even when a hover invalidates just one row.
-            if (inSection) g.Clear(Surface);
-            else if (c is Section || c is GlassScroll || f is MainForm) g.Clear(Back);
+            // A moving scroll sheet must not carry pixels of a stationary city.
+            bool sheet = false;
+            for (Control p = c; p != null && p != f; p = p.Parent)
+                if (p is ImageDeck || (p is GlassScroll && ((GlassScroll)p).Moves)) { sheet = true; break; }
+            var owner = f as ScaledForm;
+            if (c.Parent is LaunchProgress && owner != null) owner.City.Draw(g,owner,OffsetInForm(c,f),true);
+            else if (c.Parent is StoragePane && owner != null && c.Parent.Parent != null &&
+                c.Parent.Height <= c.Parent.Parent.ClientSize.Height)
+                owner.City.Draw(g,owner,OffsetInForm(c,f),true);
+            else if (sheet) g.Clear(inSection ? Surface : Back);
+            else if (inSection && owner != null) owner.City.Draw(g,owner,OffsetInForm(c,f),true);
             else PaintFormBackdrop(g, f, OffsetInForm(c, f));
             // The row under the mouse: its band, behind the row's label and control.
             for (Control p = c; p != null && p != f; p = p.Parent)
@@ -630,7 +682,7 @@ namespace Larp
         }
 
         // A resource built into the program by scripts\build-launcher.ps1, copied out (null if it is missing).
-        static MemoryStream Resource(string name)
+        internal static MemoryStream Resource(string name)
         {
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
             {
@@ -654,6 +706,7 @@ namespace Larp
             backdropLoaded = logoLoaded = false;
             // Drop the reusable drawing surface too. This does not invalidate a window.
             BufferedGraphicsManager.Current.Invalidate();
+            GC.Collect();   // the layers are large: given back at once, before the game needs the room
         }
 
         // The Vespera mark (assets\vespera-logo.png), drawn into `r`; nothing when it is missing.
@@ -987,7 +1040,7 @@ namespace Larp
         {
             int enabled;
             // A bounded accent reveal on explicit navigation. Never subscribe to a clock.
-            transition = interactive && selected && !SelectedTab && !SystemInformation.HighContrast &&
+            transition = !Night.Paused && interactive && selected && !SelectedTab && !SystemInformation.HighContrast &&
                 QueryMotion(0x1042,0,out enabled,0) && enabled != 0 ? 8 : 0;
             SelectedTab = selected;
             started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -995,8 +1048,8 @@ namespace Larp
         readonly ButtonKind kind;
         bool hover, down;
         float heat { get { return hover && Enabled ? 1f : 0f; } }
-        internal static readonly Color PlayFrom = Color.FromArgb(236, 176, 112);
-        internal static readonly Color PlayTo = Color.FromArgb(220, 130, 108);
+        internal static readonly Color PlayFrom = Color.FromArgb(255, 205, 144);
+        internal static readonly Color PlayTo = Color.FromArgb(255, 151, 144);
         public bool PlayMark;   // a play triangle before the text
         public Color Brand = Color.Empty;   // a primary button in this colour instead of the accent (a channel's link)
         public Action<Graphics, Rectangle, Color> Mark;   // drawn before the text, in the text's colour
@@ -1030,7 +1083,6 @@ namespace Larp
                 return;
             }
             Graphics g = e.Graphics;
-            Color behind = Theme.Behind(Parent);
             Theme.PaintBehind(g, this);
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
             if (Navigation && Width > 10 && Height > 5)
@@ -1057,7 +1109,7 @@ namespace Larp
                 if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(box,-3,-3),Theme.Text,Theme.Back);
                 return;
             }
-            int radius = Theme.S(kind == ButtonKind.Primary ? 8 : 6);
+            int radius = Theme.S(Parent is Panorama ? 15 : 10);
             Color ink;
             if (!Enabled)
             {
@@ -1065,7 +1117,7 @@ namespace Larp
                 Theme.FillRound(g, box, radius, fill, Color.Empty);
                 ink = Theme.Dim;
             }
-            else if (kind == ButtonKind.Primary && (PlayMark || !(Parent is Panorama)))
+            else if (kind == ButtonKind.Primary)
             {
                 Color from = Brand.IsEmpty ? Theme.Accent : Theme.Mix(Brand, Color.White, 0.10), to = Brand.IsEmpty ? Theme.AccentPurple : Theme.Mix(Brand, Color.Black, 0.22);
                 if (PlayMark) { from = PlayFrom; to = PlayTo; }
@@ -1084,7 +1136,7 @@ namespace Larp
                 g.SmoothingMode = was;
                 ink = Theme.OnAccent;
             }
-            else if (kind == ButtonKind.Secondary || kind == ButtonKind.Primary)
+            else if (kind == ButtonKind.Secondary)
             {
                 Color fill = down ? Color.FromArgb(225, Theme.Panel) : Color.FromArgb(205 + (int)(25 * heat), Theme.Mix(Theme.Raised, Theme.AccentPurple, 0.24 * heat));
                 Color edge = Color.FromArgb(180 + (int)(75 * heat), Theme.Mix(Theme.Border, Theme.BorderHot, heat));
@@ -1103,6 +1155,7 @@ namespace Larp
             TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             Size text = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), flags);
             int mark = PlayMark ? Theme.S(11) : Mark != null ? Theme.S(16) : 0, gap = PlayMark ? Theme.S(9) : Mark != null ? Theme.S(8) : 0;
+            if (!PlayMark && Width < text.Width + mark + gap + Theme.S(12)) mark = gap = 0;
             int left = Math.Max(Theme.S(6), (Width - mark - gap - text.Width) / 2);
             // With a line under it, the text sits higher and the line is centred under the whole button.
             int under = 0, textTop = 0, textHeight = Height;
@@ -1112,7 +1165,7 @@ namespace Larp
                 textHeight = text.Height;
                 textTop = (int)(Height * 0.40f) - textHeight / 2;
             }
-            if (Mark != null)
+            if (Mark != null && mark > 0)
             {
                 SmoothingMode was = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1135,348 +1188,41 @@ namespace Larp
         }
     }
 
-    // The head of a window in the launcher's own type: the title in Bahnschrift SemiBold, widely spaced, in a
-    // white-to-pink gradient over a soft neon glow; "by" and the author on a chip in the accent's gradient; the
-    // line under it with its first part in spaced capitals and neon diamonds between the parts.
+    // Keep native labels available to assistive technology in every dialog.
     class Wordmark : Control
     {
-        readonly string title, author, under;
-
-        public Wordmark(string title, string author, string under)
-        {
-            this.title = title; this.author = author; this.under = under ?? "";
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-            TabStop = false;
-            Text = title;
-            AccessibleName = author == null ? title : title + " " + L.F("por {0}", author);
-        }
-
-        // `text` as a path from (x, y), each letter `track` pixels after the last; returns where it ends.
-        static float AddSpaced(GraphicsPath path, Graphics g, string text, Font font, float x, float y, float track)
-        {
-            float em = font.SizeInPoints * g.DpiY / 72f;
-            using (StringFormat f = (StringFormat)StringFormat.GenericTypographic.Clone())
-            {
-                f.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
-                foreach (char c in text)
-                {
-                    string s = c.ToString();
-                    path.AddString(s, font.FontFamily, (int)font.Style, em, new PointF(x, y), f);
-                    x += g.MeasureString(s, font, PointF.Empty, f).Width + track;
-                }
-            }
-            return x - track;
-        }
-
-        // A scalable signature drawn from the installed script face. The baseline flourish
-        // and star belong to the wordmark and never create independent hit targets.
         internal static int SignatureSpace(float left, int width)
         {
             return Math.Max(0,Math.Min(Theme.S(151),width-(int)Math.Ceiling(left)-Theme.S(4)));
         }
 
-        static void Sign(Graphics g,string name,float left,float cy,int width)
+        readonly string title, author, under;
+        public Wordmark(string title, string author, string under)
         {
-            int room=SignatureSpace(left,width);
-            if (room<Theme.S(88)) return;
-            float s=Scaling.Dpi/96f;
-            using (var face=new FontFamily(Theme.SignatureFace))
-            using (var path=new GraphicsPath())
-            {
-                FontStyle style=face.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
-                path.AddString(name,face,(int)style,19*s,PointF.Empty,StringFormat.GenericTypographic);
-                RectangleF r=path.GetBounds();
-                if (r.Width<=0 || r.Height<=0) return;
-                float k=Math.Min((room-20*s)/r.Width,20*s/r.Height);
-                float x=left+13*s,y=cy-r.Height*k/2-s,w=r.Width*k;
-                using (var t=new Matrix(k,0,0,k,x-r.X*k,y-r.Y*k)) path.Transform(t);
-                using (var pen=new Pen(Theme.Border,Math.Max(1,s)))
-                    g.DrawLine(pen,left,cy-9*s,left,cy+9*s);
-                Color tint=SystemInformation.HighContrast ? Theme.Text : Color.FromArgb(240,190,150);
-                using (var brush=new LinearGradientBrush(new RectangleF(x,y,w,22*s),Theme.Text,tint,6f))
-                    g.FillPath(brush,path);
-                float ay=cy+11*s;
-                using (var pen=new Pen(SystemInformation.HighContrast ? Theme.Text : Theme.Accent,s))
-                    g.DrawBezier(pen,x+w*.18f,ay+2*s,x+w*.52f,ay-3*s,x+w*.84f,ay,x+w,ay-3*s);
-                float sx=x+w+3*s,sy=ay-4*s;
-                using(var brush=new SolidBrush(tint))
-                    g.FillPolygon(brush,new PointF[] {new PointF(sx,sy-4*s),new PointF(sx+s,sy-s),new PointF(sx+4*s,sy),
-                        new PointF(sx+s,sy+s),new PointF(sx,sy+4*s),new PointF(sx-s,sy+s),new PointF(sx-4*s,sy),new PointF(sx-s,sy-s)});
-            }
+            this.title = title; this.author = author; this.under = under ?? "";
+            DoubleBuffered = ResizeRedraw = true;
+            TabStop = false;
+            Text = title;
+            AccessibleRole = AccessibleRole.StaticText;
+            AccessibleName = author == null ? title : title + " " + L.F("por {0}",author);
+            AccessibleDescription = this.under;
         }
-
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            Theme.PaintBehind(g, this);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            float pad = Theme.S(4), top = Theme.S(4);
-            float end;
-            using (GraphicsPath words = new GraphicsPath())
+            Theme.PaintBehind(e.Graphics,this);
+            if (Parent is MainForm)
             {
-                end = AddSpaced(words, g, title, Theme.Display, pad, top, Theme.S(3));
-                RectangleF box = words.GetBounds();
-                foreach (int w in new int[] { 7, 3 })
-                    using (Pen glow = new Pen(Color.FromArgb(w == 12 ? 14 : w == 7 ? 24 : 40, Theme.Accent), Theme.S(w)))
-                    {
-                        glow.LineJoin = LineJoin.Round;
-                        g.DrawPath(glow, words);
-                    }
-                using (LinearGradientBrush fill = new LinearGradientBrush(new RectangleF(box.X, box.Y - 1, Math.Max(1, box.Width), box.Height + 2),
-                    Color.White, Color.FromArgb(191, 196, 221), 90f))
-                    g.FillPath(fill, words);
-                if (author != null)
-                {
-                    Sign(g,author,end+Theme.S(13),box.Top+box.Height*0.53f,Width);
-                }
+                TextRenderer.DrawText(e.Graphics,"V E S P E R A",Theme.Strong,ClientRectangle,Theme.Text,Night.Line);
+                return;
             }
-            if (under.Length == 0) return;
-            // The line under it: "VICE NOIR ◆ Optimised for 6 GB of VRAM ◆ ..." (one part: as it is, dim).
-            string[] parts = under.Split(new string[] { " · " }, StringSplitOptions.RemoveEmptyEntries);
-            float lx = pad + Theme.S(1), ly = Theme.S(40);
-            using (SolidBrush soft = new SolidBrush(Theme.AccentSoft))
-            using (SolidBrush dim = new SolidBrush(Theme.Dim))
-            using (SolidBrush neon = new SolidBrush(Theme.Accent))
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    bool lead = i == 0 && parts.Length > 1;
-                    string text = lead ? Theme.Spaced(parts[i].ToUpperInvariant()) : parts[i];
-                    Font font = lead ? Theme.Tag : Theme.Lead;
-                    SizeF size = g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic);
-                    float y = ly + (Theme.S(16) - size.Height) / 2;
-                    g.DrawString(text, font, lead ? soft : dim, lx, y, StringFormat.GenericTypographic);
-                    lx += size.Width;
-                    if (i == parts.Length - 1) break;
-                    float d = Theme.S(5), cx = lx + Theme.S(7), cy = ly + Theme.S(8);
-                    g.FillPolygon(neon, new PointF[] { new PointF(cx, cy - d / 2), new PointF(cx + d / 2, cy), new PointF(cx, cy + d / 2), new PointF(cx - d / 2, cy) });
-                    lx = cx + Theme.S(7);
-                }
+            int h = Height * 3/5;
+            string caption = author == null || SignatureSpace(TextRenderer.MeasureText(title,Theme.Head).Width,Width) < Theme.S(118) ? title : title + "   ·   " + L.F("por {0}",author);
+            TextRenderer.DrawText(e.Graphics,caption,Theme.Head,new Rectangle(0,0,Width,h),Theme.Text,Night.Line);
+            TextRenderer.DrawText(e.Graphics,under,Theme.Body,new Rectangle(0,h,Width,Height-h),Theme.Dim,Night.Line);
         }
     }
 
     enum Tone { Info, Good, Warn }
-
-    // The engine has not reported a stage or total. Use only elapsed time and window creation.
-    // While the game's window is awaited (some ten seconds), a card: the mark in an orbit of two neon
-    // arcs, the time waited, a light that runs along a line, and the keys of the layer in turn. Its own
-    // clock (FrameMs) runs only while the card shows in a window that is not minimized, with Windows'
-    // animations on and no high contrast, and repaints the card alone; it stops when the game's window
-    // appears (the card is hidden), so nothing of it runs while the game plays.
-    class LaunchProgress : Control
-    {
-        double elapsed;
-        readonly Button showLog = Theme.Button(L.T("Ver registro"), false);
-        public string LogPath;
-        readonly Timer motion = new Timer();
-        readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
-        public const int FrameMs = 66;   // 15 frames a second, for the ten seconds or so the card shows
-        public const double TipSeconds = 4;
-        internal static readonly string[] Tips =
-        {
-            "F10 · Ajustes de Vespera durante la partida", "F9 · Panel de rendimiento", "F12 · Captura en la carpeta de la sesión",
-            "F8 · Autocentrado de cámara al conducir", "Sal desde F10 para guardar la caché de pipelines"
-        };
-
-        // The game's wait screen's evening (larp-hle settings/look/wait.rs): a dark slate card, amber to
-        // coral, warm light. High contrast keeps the system's colours.
-        static readonly bool Plain = SystemInformation.HighContrast;
-        static readonly Color CardFill = Plain ? Theme.Surface : Color.FromArgb(27, 28, 36);
-        static readonly Color Amber = Plain ? Theme.Accent : Color.FromArgb(230, 169, 107);
-        static readonly Color Coral = Plain ? Theme.AccentPurple : Color.FromArgb(200, 109, 99);
-        static readonly Color Glow = Plain ? Theme.AccentPurple : Color.FromArgb(224, 161, 106);
-        static readonly Color Ink = Plain ? Theme.Text : Color.FromArgb(250, 243, 234);
-        static readonly Color InkDim = Plain ? Theme.Dim : Color.FromArgb(199, 184, 196);
-        static readonly Color Track = Plain ? Theme.Border : Color.FromArgb(58, 52, 70);
-        static readonly Color DotOff = Plain ? Theme.Border : Color.FromArgb(74, 67, 88);
-
-        [DllImport("user32.dll")]
-        static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
-        bool animate;
-
-        public LaunchProgress()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            TabStop = false;
-            AccessibleName = L.T("Iniciando Vespera");
-            showLog.Visible = false;
-            showLog.Click += delegate
-            {
-                if (!File.Exists(LogPath)) return;
-                try { System.Diagnostics.Process.Start("notepad.exe", "\"" + LogPath + "\""); }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, AccessibleName); }
-            };
-            Controls.Add(showLog);
-            motion.Interval = FrameMs;
-            motion.Tick += delegate
-            {
-                Form f = FindForm();
-                if (!Visible || f == null || f.WindowState == FormWindowState.Minimized) { motion.Stop(); return; }
-                Invalidate(Card());
-            };
-        }
-
-        // The window's picture under the card with its veil, painted once for the size shown: each frame
-        // copies its part instead of scaling the backdrop again. Let go when the card hides.
-        Bitmap under;
-
-        void Release() { if (under != null) { under.Dispose(); under = null; } }
-        protected override void Dispose(bool disposing) { if (disposing) { motion.Dispose(); Release(); } base.Dispose(disposing); }
-        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (!Visible) { motion.Stop(); Release(); } }
-        protected override void OnSizeChanged(EventArgs e) { Release(); base.OnSizeChanged(e); }
-
-        Bitmap Under()
-        {
-            if (under != null || Width <= 0 || Height <= 0) return under;
-            under = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-            using (Graphics g = Graphics.FromImage(under))
-            {
-                Form f = FindForm();
-                if (f != null) Theme.PaintFormBackdrop(g, f, Theme.OffsetInForm(this, f));
-                using (SolidBrush veil = new SolidBrush(Color.FromArgb(205, Theme.Back)))
-                    g.FillRectangle(veil, ClientRectangle);
-            }
-            return under;
-        }
-
-        internal static string Waiting(double seconds)
-        {
-            return L.F("Esperando la ventana del juego · {0} s", (int)Math.Max(0, seconds));
-        }
-
-        // The tip shown after `seconds`.
-        internal static int TipAt(double seconds)
-        {
-            return (int)(Math.Max(0, seconds) / TipSeconds) % Tips.Length;
-        }
-
-        public void Advance(double seconds)
-        {
-            if (seconds == 0)
-            {
-                int enabled;
-                animate = !SystemInformation.HighContrast && SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
-                clock.Reset();
-                clock.Start();
-            }
-            elapsed = seconds;
-            Rectangle card = Card();
-            showLog.Visible = seconds >= 8 && !string.IsNullOrEmpty(LogPath);
-            showLog.SetBounds(card.X + (card.Width - Theme.S(150)) / 2, card.Bottom - Theme.S(44), Theme.S(150), Theme.S(30));
-            if (animate && Visible && !motion.Enabled) motion.Start();
-            if (seconds == 0) Invalidate(); else Invalidate(card);
-        }
-
-        Rectangle Card()
-        {
-            int w = Math.Min(Width - Theme.S(48), Theme.S(600)), h = Theme.S(348);
-            return new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
-        }
-
-        static float Ease(double p) { return (float)(0.5 - 0.5 * Math.Cos(Math.PI * p)); }
-
-        // An arc of the orbit, its glow under it.
-        static void Arc(Graphics g, RectangleF ring, float start, float sweep, Color c)
-        {
-            foreach (int[] layer in new int[][] { new int[] { 9, 34 }, new int[] { 5, 70 }, new int[] { 3, 255 } })
-                using (Pen p = new Pen(Color.FromArgb(layer[1], c), Theme.S(layer[0])))
-                {
-                    p.StartCap = p.EndCap = LineCap.Round;
-                    g.DrawArc(p, ring, start, sweep);
-                }
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            Bitmap back = Under();
-            if (back != null) g.DrawImage(back, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            Rectangle card = Card();
-            int w = card.Width;
-            double t = animate ? clock.Elapsed.TotalSeconds : 0;
-
-            // The card: dark glass, an edge from amber to coral, a line of light along its top.
-            int radius = Theme.S(16);
-            Theme.FillRound(g, card, radius, Color.FromArgb(238, CardFill), Color.Empty);
-            using (GraphicsPath edge = Theme.Round(card, radius))
-            using (LinearGradientBrush b = new LinearGradientBrush(card, Amber, Coral, 0f))
-            using (Pen p = new Pen(b, Math.Max(1, Theme.S(1))))
-                g.DrawPath(p, edge);
-            using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(card.X, card.Y, w, 2), Color.FromArgb(0, Amber), Amber, 0f))
-            {
-                ColorBlend blend = new ColorBlend(3);
-                blend.Colors = new Color[] { Color.FromArgb(0, Coral), Amber, Color.FromArgb(0, Coral) };
-                blend.Positions = new float[] { 0f, 0.5f, 1f };
-                b.InterpolationColors = blend;
-                g.FillRectangle(b, card.X + radius, card.Y, w - 2 * radius, Math.Max(1, Theme.S(2)));
-            }
-
-            // The mark in its orbit.
-            float cx = card.X + w / 2f, cy = card.Y + Theme.S(78), r = Theme.S(46);
-            RectangleF ring = new RectangleF(cx - r, cy - r, 2 * r, 2 * r);
-            // A glow behind it that breathes.
-            using (GraphicsPath halo = new GraphicsPath())
-            {
-                float hr = r * 1.9f;
-                halo.AddEllipse(cx - hr, cy - hr, 2 * hr, 2 * hr);
-                using (PathGradientBrush b = new PathGradientBrush(halo))
-                {
-                    b.CenterColor = Color.FromArgb((int)(52 + 22 * Math.Sin(t * 2.4)), Glow);
-                    b.SurroundColors = new Color[] { Color.FromArgb(0, Glow) };
-                    g.FillPath(b, halo);
-                }
-            }
-            using (Pen track = new Pen(Color.FromArgb(60, Coral), Math.Max(1, Theme.S(2))))
-                g.DrawEllipse(track, ring);
-            float spin = (float)(t * 210 % 360);
-            Arc(g, ring, spin - 90, 78, Amber);
-            Arc(g, ring, 90 - (float)(t * 140 % 360), 46, Coral);
-            int logo = Theme.S(56);
-            Theme.Logo(g, new Rectangle((int)(cx - logo / 2f), (int)(cy - logo / 2f), logo, logo));
-
-            TextRenderer.DrawText(g, AccessibleName, Theme.Head,
-                new Rectangle(card.X, card.Y + Theme.S(136), w, Theme.S(40)), Ink, TextFormatFlags.HorizontalCenter);
-            TextRenderer.DrawText(g, Waiting(elapsed), Theme.Help,
-                new Rectangle(card.X, card.Y + Theme.S(178), w, Theme.S(24)), InkDim, TextFormatFlags.HorizontalCenter);
-
-            // A light that runs along the line, eased at its ends (still in the middle without motion).
-            int inset = Theme.S(64);
-            float x0 = card.Left + inset, x1 = card.Right - inset, ly = card.Top + Theme.S(222);
-            using (Pen line = new Pen(Track, Math.Max(1, Theme.S(2))))
-                g.DrawLine(line, x0, ly, x1, ly);
-            float tail = Theme.S(110);
-            float head = x0 + Ease(animate ? t / 1.7 % 1.0 : 0.5) * (x1 - x0 + tail);
-            float from = Math.Max(x0, head - tail), to = Math.Min(x1, head);
-            if (to - from > 1)
-                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(head - tail - 1, ly - 3, tail + 2, 6),
-                    Color.FromArgb(0, Coral), Amber, 0f))
-                    g.FillRectangle(b, from, ly - Math.Max(1, Theme.S(1)), to - from, Math.Max(2, Theme.S(3)));
-            if (head > x0 && head < x1)
-                using (SolidBrush dot = new SolidBrush(Ink))
-                    g.FillEllipse(dot, head - Theme.S(3), ly - Theme.S(3), Theme.S(6), Theme.S(6));
-
-            // The keys of the layer in turn, with a dot for each.
-            int at = TipAt(animate ? t : elapsed);
-            string label = Theme.Spaced(L.T("CONSEJO"));
-            string tip = L.T(Tips[at]);
-            Size ls = TextRenderer.MeasureText(g, label, Theme.Tag, Size.Empty, TextFormatFlags.NoPadding);
-            Size ts = TextRenderer.MeasureText(g, tip, Theme.Help, Size.Empty, TextFormatFlags.NoPadding);
-            int gap = Theme.S(10), tx = card.X + (w - ls.Width - gap - ts.Width) / 2, ty = card.Y + Theme.S(250);
-            TextRenderer.DrawText(g, label, Theme.Tag, new Rectangle(tx, ty + (ts.Height - ls.Height) / 2, ls.Width + 2, ls.Height), Amber, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, tip, Theme.Help, new Rectangle(tx + ls.Width + gap, ty, Math.Min(ts.Width + 2, w - Theme.S(24)), ts.Height), Ink,
-                TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            float dy = card.Y + Theme.S(284), step = Theme.S(12);
-            for (int n = 0; n < Tips.Length; n++)
-            {
-                float dx = cx + (n - (Tips.Length - 1) / 2f) * step, d = Theme.S(n == at ? 6 : 4);
-                using (SolidBrush b = new SolidBrush(n == at ? Amber : DotOff))
-                    g.FillEllipse(b, dx - d / 2, dy - d / 2, d, d);
-            }
-        }
-    }
 
     // Facts as pills that wrap on lines, each in the colour of its tone (this PC in the help card).
     class Chips : Control
@@ -1708,11 +1454,10 @@ namespace Larp
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            Color behind = Theme.Behind(Parent);
             Theme.PaintBehind(g, this);
             bool lit = Enabled && (hover || Focused || DroppedDown);
             Color fill = !Enabled ? Color.FromArgb(140, Theme.Panel) : hover ? Color.FromArgb(225, Theme.Mix(Theme.Panel, Theme.AccentPurple, 0.16)) : Color.FromArgb(205, Theme.Panel);
-            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Color.FromArgb(180, Theme.Border);
+            Color edge = !Enabled ? Theme.Mix(Theme.Behind(Parent), Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Color.FromArgb(180, Theme.Border);
             Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), fill, edge);
             int arrow = Theme.S(28);
             if (SelectedIndex >= 0)
@@ -1907,10 +1652,9 @@ namespace Larp
                 return;
             }
             Graphics g = e.Graphics;
-            Color behind = Theme.Behind(Parent);
             Theme.PaintBehind(g, this);
             Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Enabled ? Color.FromArgb(200, Theme.Panel) : Color.FromArgb(135, Theme.Panel),
-                !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Color.FromArgb(180, Theme.Border));
+                !Enabled ? Theme.Mix(Theme.Behind(Parent), Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Color.FromArgb(180, Theme.Border));
             const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             int n = Row.Values.Length;
             for (int i = 0; i < n; i++)
@@ -2119,7 +1863,10 @@ namespace Larp
             Theme.PaintBehind(g, this);
             Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
             Color edge = Color.FromArgb(155, Theme.Border);
-            Theme.FillRound(g, box, Theme.S(10), Theme.Surface, edge);
+            if (Parent != null && (Parent.Parent is ImageDeck || (Parent is GlassScroll && ((GlassScroll)Parent).Moves)) &&
+                (!(this is StoragePane) || Height > Parent.ClientSize.Height))
+                Theme.FillRound(g,box,Theme.S(16),Theme.Surface,edge);
+            else Night.Glass(g,this,box,Theme.S(18));
             // Subtle top inner glass specular sheen.
             int inset = Theme.S(10);
             if (Width > 2 * inset + 4)
@@ -2154,6 +1901,9 @@ namespace Larp
             AutoScroll = true;
             HandleCreated += delegate { Theme.DarkScroll(this); };
         }
+
+        // Whether its contents scroll: if not, the evening shows through.
+        internal bool Moves { get { return VerticalScroll.Visible || HorizontalScroll.Visible; } }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {

@@ -22,57 +22,20 @@ namespace Larp
 
         public static void Paint(Graphics g,FlatButton tab,Rectangle box,int index,bool hover,bool down,bool active)
         {
-            bool special = index == 4;
-            // -1: a button of the footer, with its own mark and colour.
-            Color brand = tab.Brand;
-            Color accent = index >= 0 && index < ink.Length ? ink[index] : brand.IsEmpty ? ink[3] : brand;
-            Color stroke = active || hover ? accent : special ? Theme.Mix(Theme.Border,accent,.50) : Theme.Border;
-            var state=g.Save();
-            g.SmoothingMode=SmoothingMode.AntiAlias;
-            var tint=Theme.Mix(Theme.Surface,accent,active ? .27 : hover ? .17 : special ? .12 : .035);
-            if (down) tint=Theme.Mix(tint,Theme.Back,.33);
-            using (var path=Theme.Round(new Rectangle(box.X+1,box.Y+1,box.Width-2,box.Height-2),S(special ? 14 : 9)))
-            using (var wash=new LinearGradientBrush(box,tint,Theme.Mix(Theme.Surface,accent,active ? .09 : .02),23f))
-            using (var rim=new Pen(stroke,1f))
+            Color ink = !tab.Enabled ? Theme.Faint : active ? Theme.AccentSoft :
+                hover ? Theme.Text : Theme.Dim;
+            if (down || hover)
+                Theme.FillRound(g,box,S(10),Color.FromArgb(down ? 145 : 86,Theme.Raised),Color.Empty);
+            if (index == -2 && tab.Mark != null && box.Width > S(120))
             {
-                g.FillPath(wash,path);
-                g.DrawPath(rim,path);
+                tab.Mark(g,new Rectangle(S(8), (box.Height-S(19))/2,S(19),S(19)),tab.Brand);
+                box.X += S(25);
+                box.Width -= S(25);
             }
-            int icon=index<0 && tab.Mark==null ? 0 : S(special ? 19 : 21);
-            int gap=icon==0 ? 0 : S(8), reserve=special ? S(16):0;
-            Font face=Theme.Strong;
-            int w = Measure(g,tab.Text,face);
-            if (w+icon+gap+reserve+S(12)>box.Width)
-            { face=Theme.Body; w=Measure(g,tab.Text,face); if (icon>0) { icon=S(16); gap=S(4); } }
-            if (w+icon+gap+reserve+S(4)>box.Width) { icon=0; gap=0; }
-            int x=Math.Max(S(4),(box.Width-w-icon-gap-reserve)/2);
-            int middle=box.Height/2+(down ? S(1) : 0);
-            if (icon>0)
-            {
-                Rectangle mark = new Rectangle(x,middle-icon/2,icon,icon);
-                if (index < 0 && tab.Mark != null) { mark.Inflate(-S(2),-S(2)); tab.Mark(g,mark,tab.Enabled ? accent : Theme.Faint); }
-                else if (index >= 0) Glyph(g,mark,index,tab.Enabled ? accent : Theme.Faint);
-            }
-            int left=x+icon+gap;
-            TextRenderer.DrawText(g,tab.Text,face,new Rectangle(left,middle-box.Height/2,Math.Max(1,box.Width-left-reserve),box.Height),
-                !tab.Enabled ? Theme.Faint : active || hover || special ? Theme.Text : Color.FromArgb(218,211,236),
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
-            if (special)
-            {
-                int mx=box.Right-S(16),s=S(4),dy=active ? -S(2) : S(2);
-                using (var pen=new Pen(accent,Math.Max(1,S(1))))
-                    g.DrawLines(pen,new[] {new Point(mx-s,middle+dy),new Point(mx,middle-dy),new Point(mx+s,middle+dy)});
-            }
-            g.Restore(state);
+            var font = index == -1 || index == 4 ? Theme.Body : Theme.Strong;
+            TextRenderer.DrawText(g,tab.Text,font,box,ink,Night.Line | TextFormatFlags.HorizontalCenter);
         }
 
-        static int Measure(Graphics g,string text,Font font)
-        {
-            return TextRenderer.MeasureText(g,text,font,new Size(9999,9999),
-                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
-        }
-
-        // Paths in a 24-unit box, aligned and scaled together at the current DPI.
         static void Glyph(Graphics g,Rectangle rect,int index,Color tone)
         {
             var state=g.Save();

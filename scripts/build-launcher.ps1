@@ -15,6 +15,8 @@ $res = @("-win32icon:$icon", "-resource:$icon,vespera.icon.ico", "-resource:$log
 $res += "-win32manifest:$(Join-Path $repo 'launcher\app.manifest')"
 $backdrop = Join-Path $repo 'launcher\backdrop.jpg'
 if (Test-Path -LiteralPath $backdrop) { $res += "-resource:$backdrop,vespera.backdrop.jpg" }
+foreach ($f in Get-ChildItem -LiteralPath (Join-Path $repo 'launcher\art') -File) { $res += "-resource:$($f.FullName),vespera.$($f.Name)" }
+$res += "-resource:$(Join-Path $repo 'launcher\fonts\VesperaSora.ttf'),vespera.sora.ttf"
 & $csc -nologo -codepage:65001 -target:winexe -platform:x64 -optimize+ "-out:$exe" @res -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:Accessibility.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"

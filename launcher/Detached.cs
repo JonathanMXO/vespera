@@ -63,7 +63,9 @@ namespace Larp
             // StringToHGlobalUni supplies the second terminating NUL.
             SecurityAttributes security = new SecurityAttributes { Size = Marshal.SizeOf(typeof(SecurityAttributes)), Inherit = 1 };
             using (SafeFileHandle input = CreateFile("NUL", 0x80000000, 3, ref security, 3, 0, IntPtr.Zero))
-            using (FileStream output = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read | FileShare.Inheritable))
+            using (GuardedFile.Pin(Path.GetDirectoryName(GuardedFile.Local(logPath)),false))
+            using (SafeFileHandle handle = CreateFile(logPath,0x40000080,1,ref security,4,0x00200000,IntPtr.Zero))
+            using (FileStream output = GuardedFile.SessionOutput(logPath,handle))
             {
                 if (input.IsInvalid) throw new Win32Exception();
                 StartupInfo startup = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)), Flags = useStdHandles,

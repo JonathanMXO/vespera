@@ -41,6 +41,13 @@ namespace Larp
             return GlobalMemoryStatusEx(m) ? m.Total / 1073741824.0 : 0;
         }
 
+        // RAM free now, in GB (0: not told).
+        public static double FreeGB()
+        {
+            MemoryStatus m = new MemoryStatus();
+            return GlobalMemoryStatusEx(m) ? m.Avail / 1073741824.0 : 0;
+        }
+
         // The card with the most memory of its own: its name and GB, from its driver's registry key (null: none found).
         public static string Card(out double gb)
         {
@@ -1215,7 +1222,7 @@ namespace Larp
 
         Process game;
         StreamWriter log;
-        string logPath = "";
+        string logPath = "", logIdentity;
         IntPtr window = IntPtr.Zero;
         DateTime windowSeen;
         bool placed;
@@ -1315,7 +1322,7 @@ namespace Larp
                 try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
                 catch (Exception e) { status.Say(L.T("No se pudo abrir la carpeta de registros: ") + e.Message, Tone.Warn); }
             };
-            EventHandler sayLogs = delegate { help.Set(L.T("Abrir registros"), L.T("Abre los registros de Vespera. Si el launcher se cierra al jugar, consulta play.log. Si permanece abierto, guarda un archivo por sesión y conserva los últimos ocho.")); };
+            EventHandler sayLogs = delegate { help.Set(L.T("Abrir registros"), L.T("Al cerrar el launcher, consulta play.log. Si permanece abierto, se conservan hasta ocho registros verificados y 256 MiB, salvo los dos últimos y los fallos.")); };
             logs.Enter += sayLogs;
             logs.MouseEnter += sayLogs;
             string captureShortcut = L.T("F12 / ImprPant: captura PNG");
@@ -1440,10 +1447,7 @@ namespace Larp
             update.Click += delegate
             {
                 if (release == null || game != null || GameRuns()) return;
-                string notes = L.F("Nueva versión: Vespera {0}", release.Version) + "\n\n" + release.Notes +
-                    "\n\n" + L.T("¿Continuar a la instalación?");
-                if (MessageBox.Show(this, notes, update.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                    Install();
+                Install();
             };
             status.Width = check.Left - status.Left - 12;
             ToolTip whole = new ToolTip();
@@ -1462,8 +1466,10 @@ namespace Larp
                 if (game == null && !progressCloses) WindowPlacement.Remember(this, store);
             };
             watch.Interval = 250;
+            FormClosed += delegate { upkeep.Cancel(); upkeep.Dispose(); };
             watch.Tick += delegate { Watch(); };
-            FormClosed += delegate { StopChecking(); };
+            FormClosed += delegate { StopChecking(); progressWatch.Stop(); progressTime.Stop(); };
+            Disposed += delegate { progressWatch.Dispose(); watch.Dispose(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 // larp writes to this launcher's pipe: the launcher stays (hidden) until the game ends.
@@ -1537,11 +1543,26 @@ namespace Larp
             if (fg != null && fg != "off") parts.Add(L.F("generación {0}", fg));
             parts.Add(L.F("Base {0} FPS", fps));
             play.AccessibleDescription = string.Join(" · ", parts.ToArray());
-            ((FlatButton)play).Sub = play.AccessibleDescription;
+            ((FlatButton)play).Sub = null;   // The current output and reconstruction are above Play.
         }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
-        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+        CancellationTokenSource upkeep = new CancellationTokenSource();
+        void InterruptUpkeep()
+        {
+            var previous = upkeep;
+            upkeep = new CancellationTokenSource();
+            previous.Cancel();
+            previous.Dispose();
+        }
+        internal void FinishUpdate(string operation,int pid)
+        {
+            var stop = upkeep.Token;
+            string active = PackageRoot();
+            Shown += delegate { ThreadPool.QueueUserWorkItem(delegate { Updater.Finish(active,operation,pid,stop); }); };
+        }
+
+        void Busy(bool on) { if (on) InterruptUpkeep(); play.Enabled = advanced.Enabled = preset.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
 
         HomeView home;
         void RefreshHome()
@@ -1557,7 +1578,7 @@ namespace Larp
             play.EnabledChanged += delegate { home.SetBusy(!play.Enabled); };
             Load += delegate { AutoScroll = false; AutoScrollMinSize = Size.Empty; home.Arrange(); };
             SizeChanged += delegate { if (WindowState != FormWindowState.Minimized) home.Arrange(); };
-            ClientSize = new Size(1000, 708);
+            ClientSize = new Size(1200, 720);
         }
 
         // A channel's button: opens its page in the browser; its line in the help card.
@@ -1580,6 +1601,7 @@ namespace Larp
         {
             string runtime = Settings.LarpExe();
             if (runtime == null) { status.Say(L.T("No se encontró el ejecutable de Vespera."), Tone.Warn); return; }
+            var token = upkeep.Token;
             b.Enabled = false;
             status.Text = L.T("Preparando los registros…");
             string version = Updater.Installed(PackageRoot());
@@ -1594,6 +1616,9 @@ namespace Larp
                         string output = p.StandardOutput.ReadToEnd();
                         p.WaitForExit();
                         zip = Report.Zip(output);
+                        if (p.ExitCode == 0 && zip != null && File.Exists(zip) &&
+                            File.GetCreationTimeUtc(zip) >= p.StartTime.ToUniversalTime())
+                            History.Completed(PackageRoot(),zip,null,token);
                         if (zip == null || !File.Exists(zip)) { error = "zip-logs " + p.ExitCode; zip = null; }
                     }
                     double vram;
@@ -1669,14 +1694,14 @@ namespace Larp
         }
 
         // Whether larp runs now, from this launcher or not (a run started by a launcher that closed on Play).
-        static bool GameRuns()
+        internal static bool GameRuns()
         {
             foreach (string name in new string[] { "vespera", "larp" })
-                foreach (Process p in Process.GetProcessesByName(name))
-                {
-                    p.Dispose();
-                    return true;
-                }
+            {
+                var running = Process.GetProcessesByName(name);
+                foreach (Process p in running) p.Dispose();
+                if (running.Length > 0) return true;
+            }
             return false;
         }
 
@@ -1687,11 +1712,25 @@ namespace Larp
             Release r = release;
             if (r == null) return;
             if (game != null || precompiling != null || GameRuns()) { status.Say(L.T("Cierra el juego antes de actualizar."), Tone.Warn); return; }
+            string room;
+            try
+            {
+                long free = Updater.Available(PackageRoot()), need = Updater.DownloadBytes(r.Size);
+                room = L.F("Libres {0}. Descarga con reserva {1}. Se verificará el espacio para extraer y recuperar antes de instalar.",
+                    Inventory.Amount(free),Inventory.Amount(need));
+                if (free < need || !Inventory.Allowed(PackageRoot(),"update"))
+                {
+                    status.Say(free < need ? room : L.T("No se pudo verificar la instalación."), Tone.Warn);
+                    return;
+                }
+            }
+            catch (Exception e) { status.Say(e.Message,Tone.Warn); return; }
             if (MessageBox.Show(this, L.F("¿Instalar Vespera {0}?\n\n{1}\n\nSe descargan unos {2:0} MB. Tus ajustes, partidas, caché y registros se conservan. El launcher se cerrará y volverá a abrirse.",
-                    r.Version, r.Notes, r.Size / 1048576.0), L.T("Actualización"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    r.Version, r.Notes, r.Size / 1048576.0) + "\n\n" + room, L.T("Actualización"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             if (!store.Save() || (store.PendingIni && !TryPush())) return;
             Busy(true);
             string root = PackageRoot();
+            string stage = null;
             long shown = -1;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -1706,8 +1745,7 @@ namespace Larp
                         BeginInvoke((MethodInvoker)delegate { status.Text = L.F("Descargando {0}: {1:0} de {2:0} MB...", r.Version, got / 1048576.0, (length > 0 ? length : r.Size) / 1048576.0); });
                     });
                     BeginInvoke((MethodInvoker)delegate { status.Text = L.F("Comprobando e instalando {0}...", r.Version); });
-                    Updater.Unpack(zip, root);
-                    File.Delete(zip);
+                    stage = Updater.Unpack(zip, root);
                 }
                 catch (Exception e) { error = e.Message; }
                 try
@@ -1716,7 +1754,7 @@ namespace Larp
                     {
                         if (error == null)
                         {
-                            try { Updater.Begin(root); Close(); return; }
+                            try { Updater.Begin(root,stage); Close(); return; }
                             catch (Exception e) { error = e.Message; }
                         }
                         Busy(false);
@@ -1859,6 +1897,7 @@ namespace Larp
         void Play()
         {
             if (game != null || precompiling != null || !play.Enabled) return;
+            InterruptUpkeep();
             StopChecking();
             WindowPlacement.Remember(this, store);
             store.Save();
@@ -1889,18 +1928,31 @@ namespace Larp
                     ShowProgress(pid, true);
                     return;
                 }
-                // The last 8 logs are kept.
-                string[] old = Directory.GetFiles(Store.LogDir, "larp-*.log");
-                Array.Sort(old, StringComparer.Ordinal);
-                for (int n = 0; n < old.Length - 7; n++) { try { File.Delete(old[n]); } catch (IOException) { } }
-                logPath = Path.Combine(Store.LogDir, "larp-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
-                log = new StreamWriter(logPath, false, new UTF8Encoding(false));
+                // Never truncate a same-second run or rotate on the Play path.
+                logIdentity = null;
+                using (GuardedFile.Pin(Store.LogDir,false))
+                {
+                    DateTime now = DateTime.Now;
+                    for (int attempt=0;;attempt++)
+                    {
+                        string stamp = now.AddSeconds(attempt).ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture);
+                        logPath = Path.Combine(Store.LogDir,"larp-"+stamp+".log");
+                        try
+                        {
+                            log = new StreamWriter(new FileStream(logPath,FileMode.CreateNew,FileAccess.Write,FileShare.Read),new UTF8Encoding(false));
+                            break;
+                        }
+                        catch (IOException) { if (attempt >= 8 || !File.Exists(logPath)) throw; }
+                    }
+                    using (var identity = GuardedFile.Inspect(logPath)) logIdentity = identity.Id;
+                }
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; display=" + Settings.Value(store, opts, "display") + " " + Settings.Value(store, opts, "window") + "; " + string.Join(" ", parts.ToArray()));
                 log.WriteLine("> " + Path.GetFileName(larp) + " " + arguments);
+                left = 0;
                 Process p2 = new Process();
                 ProcessStartInfo i = Start(larp, arguments, env);
                 i.CreateNoWindow = true;
@@ -1911,6 +1963,8 @@ namespace Larp
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
+                    int to = LeftFor(e.Data);
+                    if (to != 0) left = to;
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };
                 p2.OutputDataReceived += on;
@@ -1941,7 +1995,7 @@ namespace Larp
 
         LaunchProgress progress;
         readonly System.Windows.Forms.Timer progressWatch = new System.Windows.Forms.Timer();
-        DateTime progressFrom;
+        readonly Stopwatch progressTime = new Stopwatch();
         // The engine's window came 14 to 22 s after Play in Tests 42-44 (the device's making, 9 to 11 s, and the
         // title's loading): closing at 10 s left nothing on screen for the rest. A window that never comes still
         // closes the launcher at this cap; an engine that ends, at once.
@@ -1962,7 +2016,8 @@ namespace Larp
             Taskbar.Activity(Handle, true);
             progress.Visible = true;
             progress.BringToFront();
-            progressFrom = DateTime.Now;
+            progress.Reflow();
+            progressTime.Restart();
             progressWatch.Stop();
             progressWatch.Interval = 120;   // the game's window seen within an eighth of a second; stops with it
             progressWatch.Tick -= OnProgressTick;
@@ -1978,7 +2033,7 @@ namespace Larp
 
         void OnProgressTick(object sender, EventArgs e)
         {
-            double since = (DateTime.Now - progressFrom).TotalSeconds;
+            double since = progressTime.Elapsed.TotalSeconds;
             bool gone = false, shown = false;
             try
             {
@@ -1994,16 +2049,27 @@ namespace Larp
             {
                 progressWatch.Stop();
                 Taskbar.Activity(Handle, false);
+                progressTime.Stop();
+                progress.Visible = false;
                 if (progressCloses) Close();
-                else progress.Visible = false;
             }
             else if (Visible && WindowState != FormWindowState.Minimized) progress.Advance(since);
+        }
+
+        // How the player left, said by the game in its last lines (`extra.rs`): 1 closes the launcher too,
+        // 2 brings it back in front, 0 leaves it where it is.
+        volatile int left;
+
+        internal static int LeftFor(string line)
+        {
+            return line == "vespera: left for the desktop" ? 1 : line == "vespera: left for the launcher" ? 2 : 0;
         }
 
         void Ended(string text, Tone tone)
         {
             watch.Stop();
             progressWatch.Stop();
+            progressTime.Stop();
             if (progress != null) { Taskbar.Activity(Handle, false); progress.Visible = false; }
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
@@ -2019,10 +2085,13 @@ namespace Larp
             status.Say(text, tone);
             if (autoMinimized && WindowState == FormWindowState.Minimized)
             {
-                if (Form.ActiveForm != null) WindowState = priorState;
+                if (Form.ActiveForm != null || left == 2) WindowState = priorState;
                 else Instance.Signal(Handle);
             }
             autoMinimized = false;
+            if (left == 2) Activate();
+            if (left == 1) Close();
+            left = 0;
         }
 
         SessionResult session;
@@ -2076,10 +2145,18 @@ namespace Larp
             if (game.HasExited)
             {
                 game.WaitForExit(); // Drain both redirected streams before closing the log.
-                int code = 0;
+                int code = -1;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
                 if (!quitting) session = new SessionResult(logPath, code);
+                string completed = logPath, identity = logIdentity, active = PackageRoot();
+                var stop = upkeep.Token;
                 Ended("", code == 0 ? Tone.Info : Tone.Warn);
+                if (!quitting && code == 0 && identity != null)
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        History.Completed(active,completed,identity,stop);
+                        History.Rotate(active,completed,stop);
+                    });
                 return;
             }
             if (window == IntPtr.Zero)
@@ -2351,7 +2428,7 @@ namespace Larp
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            // A copy in the temporary folder that puts an update in place (Updater.Begin), before the one-launcher
+            // A copy in the operation folder that puts an update in place (Updater.Begin), before the one-launcher
             // check: the launcher it replaces may still be closing.
             if (args.Length == 3 && args[0] == "--apply-update")
             {
@@ -2374,17 +2451,24 @@ namespace Larp
                     Setup.Run();
                     L.Code = L.For(Store.Load().Get("language", ""));
                 }
-                Application.Run(new MainForm());
+                var main = new MainForm();
+                int pid;
+                if (args.Length == 3 && args[0] == "--finish-update" && int.TryParse(args[2],out pid))
+                    main.FinishUpdate(args[1],pid);
+                Application.Run(main);
             }
         }
 
         static void ApplyUpdate(string root, string pid)
         {
             int id;
+            string helper = Application.ExecutablePath;
+            if (!GuardedFile.Package(root) || !Evidence.InOperation(root,Path.GetDirectoryName(helper)) ||
+                Path.GetFileName(helper) != "apply.exe") return;
+            Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR",root);
             string error = int.TryParse(pid, out id) ? Updater.Apply(root, id) : "bad process id";
             if (error == null) return;
-            // The package's own settings (this copy runs from the temporary folder): its language for the message.
-            if (Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR") == null) Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", root);
+            // The package's own settings (this copy runs from the operation folder): its language for the message.
             L.Code = L.For(Store.Load().Get("language", ""));
             MessageBox.Show(L.F("La actualización no se instaló: {0}", error), "Vespera Launcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             // The launcher as it is, so the player is not left without one.
