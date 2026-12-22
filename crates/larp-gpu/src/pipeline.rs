@@ -531,8 +531,9 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
-    /// Whether a list has bound it yet (its shaders are logged then).
-    bound: std::sync::atomic::AtomicBool,
+    /// First explicit bind on this wrapper. The old flag occupied the
+    /// same aligned slot on x64. Zero is unbound, MAX is untimed.
+    bound: std::sync::atomic::AtomicU64,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     host: Arc<make::Pending>,
@@ -560,7 +561,11 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // Only the first bind logs. Repeated binds need no atomic write.
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.bound.load(Relaxed) != 0 { return; }
+    let stamp = p.host.bind_stamp();
+    if p.bound.compare_exchange(0, stamp, Relaxed, Relaxed).is_err() {
         return;
     }
     let frame = crate::frame::current();
@@ -573,10 +578,34 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    try_host_pipeline(this).ok()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PipelineMiss {
+    Unset,
+    Pending,
+    // The terminal result can also be an intentionally excluded shader.
+    Unavailable,
+}
+
+/// Return the outcome of the original lookup. A worker can finish between
+/// a missed dispatch and any later inspection of the pending pipeline.
+pub(crate) fn try_host_pipeline<'a>(this: This) -> Result<&'a host::HostPipeline, PipelineMiss> {
     if this.is_null() {
-        return None;
+        return Err(PipelineMiss::Unset);
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    make::ready(&p.host, Some(&p.bound))
+}
+
+/// Match the title's single compute shader without asking for a host
+/// pipeline or translation. No shader reference escapes the title call.
+pub(crate) fn compute_index(this: This, programs: &[&str]) -> Option<usize> {
+    if this.is_null() { return None }
+    let [shader] = pipeline(this).shaders.as_slice() else { return None };
+    if shader.stage != "compute" { return None }
+    programs.iter().position(|&hash| hash == shader.hash.as_str())
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -589,7 +618,13 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    // Binding the base is not a request for the quad variant.
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), None).ok()
+}
+
+// Threads inside wait_for, including callers building their own PSO.
+pub(crate) fn blocking_calls() -> u64 {
+    make::blocking_calls()
 }
 
 /// Host pipelines queued and not made yet.
@@ -731,7 +766,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Arc<host::GraphicsState>>,
-    mut record: created::Record,
+    record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -743,10 +778,7 @@ fn hand_out(
     let host = if builder || shaders.is_empty() {
         Arc::new(host)
     } else {
-        for s in &shaders {
-            record.shader(s);
-        }
-        created::note(host.key(), &record, &shaders);
+        created::note(host.key(), record, &shaders);
         make::created(host)
     };
     let quad = OnceLock::new();
@@ -757,7 +789,7 @@ fn hand_out(
         quad,
         builder,
         shaders,
-        bound: std::sync::atomic::AtomicBool::new(false),
+        bound: std::sync::atomic::AtomicU64::new(0),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

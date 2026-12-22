@@ -507,6 +507,13 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let_go(ready);
 }
 
+/// The ended views and sets that wait for a list, and the live lists (for
+/// `crate::poolheap`, which names what holds a heap let go).
+pub(crate) fn waiting() -> [usize; 2] {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    [order.ended.len(), order.live.len()]
+}
+
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
@@ -821,6 +828,9 @@ pub(crate) struct Kept {
     /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
     /// answers no more.
     met: AtomicBool,
+    // Creation evidence belongs to this exact staging allocation. Never
+    // look it up by heap index (recycled) or by handle (republished).
+    mip_srv: Option<super::host::MipSrv>,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -1400,6 +1410,25 @@ impl Taken {
         }
     }
 
+    // The outer None rejects null and framed slots. The inner None
+    // still permits a publication observation, without an SRV level.
+    pub(crate) fn timing_srv(&self) -> Option<Option<super::host::MipSrv>> {
+        let Shows::Kept(k) = &self.shows else { return None };
+        let kept = live_ref(*k);
+        kept.staged.resource.as_ref()?;
+        Some(kept.mip_srv)
+    }
+
+    // Only a kept slot exposes the actual resource retained at creation.
+    // Compare it in place, without recording or retaining its address.
+    pub(crate) fn timing_resource(&self, resource: &ID3D12Resource) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).staged.resource.as_ref().is_some_and(|r|
+                windows::core::Interface::as_raw(r) == windows::core::Interface::as_raw(resource)),
+            Shows::Framed(_) => false,
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1472,6 +1501,31 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
         MIP => take_entry(r, true),
         _ => Got::Gone,
     }
+}
+
+// Decode a retained table record, without consulting mutable title memory.
+// Only the live carried mip fast path. No fallback, creation or LRU touch.
+pub(crate) fn timing_mip(raw: [u64; 4], live: &Live) -> Option<Taken> {
+    if live.serial() == 0 { return None; }
+    let [tag, i, generation, a, b, c, d, e] = std::array::from_fn(|j| {
+        (raw[j / 2] >> (32 * (j % 2))) as u32
+    });
+    if tag != super::VIEW_TAG || generation >> KIND_SHIFT != MIP { return None; }
+    let r = Record { i, generation, carried: [a, b, c, d, e] };
+    let (slot, epoch) = carried_entry(&r)?;
+    let entry = PLACED_TABLE.made(slot)?;
+    let kept = kept_answering(entry, entry.key.load(Acquire), epoch, Some(u64::from(generation) << 32 | u64::from(i)))?;
+    Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+#[test]
+fn timing_probe_rejects_inactive_lists_and_missing_receipts() {
+    assert!(timing_mip([0; 4], &Live(0)).is_none());
+    let mut live = Live::default();
+    live.begin();
+    assert!(timing_mip([0; 4], &live).is_none());
+    let raw = [u64::from(super::VIEW_TAG), u64::from(MIP << KIND_SHIFT), 0, 0];
+    assert!(timing_mip(raw, &live).is_none());
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
@@ -1845,7 +1899,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let mut mip_srv = None;
+    let resource = match super::host::make_with_srv(&view, at, Some(&mut mip_srv)) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
@@ -1926,6 +1981,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         range,
         stamp,
         met: AtomicBool::new(false),
+        mip_srv,
         resolved,
         texture,
         used: AtomicU64::new(0),

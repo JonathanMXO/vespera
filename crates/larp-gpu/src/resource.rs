@@ -1125,6 +1125,7 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) float_probe: u8,
+    pub(crate) observation_id: u64,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -1568,7 +1569,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, probe)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, probe)) = host_texture(&r.desc, layout, clear, &r.host.casts, at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1899,6 +1900,18 @@ impl HostTexture {
         (token.finish(), self.bytes)
     }
 
+    pub(crate) fn trace_placement(&self) -> &'static str {
+        if self.pool.is_some() { "pool_texture" }
+        else if self.rest.is_some() { "managed_texture" }
+        else { "title_texture" }
+    }
+
+    pub(crate) fn is_gather_surface(&self) -> bool {
+        crate::residency::gather_surface(
+            self.pool.is_none() && self.rest.is_none(), self.shape, self.flags, self.bytes,
+        )
+    }
+
     /// Only title copies with neither a pool holder nor a layer-owned rest
     /// state are committed here. Streamed mips and depth twins have a rest.
     pub(crate) fn hint_atlas(&self) -> (&'static str, u64) {
@@ -1927,7 +1940,9 @@ impl HostTexture {
         let bytes = host_bytes(desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         HostTexture {
+            observation_id: if crate::cardzones::times() { NEXT.fetch_add(1, Relaxed) } else { 0 },
             float_probe: 0,
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
@@ -2255,13 +2270,9 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
-/// family it is castable to (`crate::formatviews::casts_for`; `title`: the
-/// title's own castable list, none for a texture that is never castable: one
-/// made for views placed in memory). A title texture's is made through
-/// `ID3D12Device10` in host layout `state` (the title's barriers name it,
-/// `crate::barriers`), with that list where the host casts, and without it
-/// (and none) where it does not or refuses it; one made for views placed in
-/// memory is the layer's own, placed in a heap in legacy state `state`.
+/// family it is castable to (`crate::formatviews::casts_for`). Made through
+/// `ID3D12Device10` in host layout `state`, retrying without casts on refusal.
+/// For views placed in memory see [`placed_host_texture`].
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
@@ -2269,7 +2280,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-    title: Option<&[u32]>,
+    title: &[u32],
     at: usize,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, u8)> {
     // (The description it is made with: [`host_desc`].)
@@ -2300,9 +2311,7 @@ fn host_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    // For `crate::host::note_texture`: a title's texture object, or one made
-    // for a texture the title placed in memory itself.
-    let what = if title.is_some() { "texture" } else { "placed texture" };
+    let what = "texture";
     let name = |t: &ID3D12Resource, castable: bool| {
         crate::host::name(t, || {
             format!(
@@ -2314,17 +2323,6 @@ fn host_texture(
                 if castable { " castable" } else { "" }
             )
         });
-    };
-    // A texture the title placed ([`placed_host_texture`]): a piece of a
-    // heap that stays (`crate::texheap`), not a committed texture of its
-    // own, which the title's streaming would make by the thousand a second.
-    let Some(title) = title else {
-        let _zone = larp_tracy::zone!("host texture: placed in a heap");
-        let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
-        name(&texture, false);
-        crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), 0));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -3074,25 +3072,42 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
-pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+/// Keep the original depth/UAV diagnostic bit until the actual creation attempt.
+pub(crate) fn placed_host_desc(
+    desc: &[u32; 14],
+) -> Option<(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, bool)> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
+    let depth_unordered = d.flags & (2 | 4) == (2 | 4);
     let d = host_desc(&d);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
-    Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
+    let desc = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
+    Some((desc, depth_unordered))
 }
 
-/// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// Reuse the exact host description already used to plan the copies. No cast
+/// list or alias-pool lookup on this legacy COPY_DEST path.
+pub(crate) fn placed_host_texture(
+    host: &crate::host::Host,
+    d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    depth_unordered: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, bool)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
     const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    if depth_unordered {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _zone = larp_tracy::zone!("host texture: placed in a heap");
+    let flags = d.Flags.0 as u32;
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(flags, crate::host::texture_state(COPY_DEST)) as i32);
+    let (texture, bytes, small) = crate::texheap::texture(host, d, state)?;
+    crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.Width, d.Height, d.Format.0 as u32, flags));
+    crate::host::note_texture("placed texture", &texture);
+    Some((texture, bytes, small))
 }
 
 /// Textures the title placed in its own memory and views without a

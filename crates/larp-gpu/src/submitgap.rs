@@ -77,10 +77,14 @@ const MAX_FRAMES: usize = 12;
 /// Maximum entries shown per list in the per-window log line.
 const TOP_PLACES: usize = 8;
 /// A gap this long has every other thread of the process sampled once
-/// ([`census`]): the submitting thread mostly waits in a lock of the title's
-/// (`+0x569f0`, a semaphore taken unit by unit, from `+0x6254`), 466-517 ms
-/// in Tests 44 and 45, and whoever holds that lock is on another thread.
-const CENSUS_AT_MS: u64 = 250;
+/// ([`census`]): at 250 ms most >100 ms submit-gap stalls (100-249 ms) were
+/// missed or sampled after resuming, so start at [`GAP_THRESHOLD_MS`] with a
+/// per-window cap ([`CENSUS_LIMIT`]) and deferred module resolution.
+const CENSUS_AT_MS: u64 = GAP_THRESHOLD_MS;
+/// Maximum full-process censuses logged per reporting window.
+const CENSUS_LIMIT: u64 = 4;
+/// Censuses attempted in the current reporting window.
+static CENSUS_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 /// Threads sampled in one census at most.
 const CENSUS_MAX_THREADS: usize = 512;
 /// Title frames kept of the submitting thread's chain in a census.
@@ -269,7 +273,7 @@ fn now_ns() -> u64 {
 
 /// Guard returned by [`on_execute`]; refreshes `LAST_SUBMIT_NS` on exit when
 /// `LARP_CARD_TIMES` is active.
-pub(crate) struct SubmitGuard(bool);
+pub(crate) struct SubmitGuard(bool, u64);
 
 /// Marks the start of a title `ExecuteCommandLists` call.
 ///
@@ -278,10 +282,10 @@ pub(crate) struct SubmitGuard(bool);
 #[inline]
 pub(crate) fn on_execute(graphics: bool) -> SubmitGuard {
     if !crate::cardzones::times() {
-        return SubmitGuard(false);
+        return SubmitGuard(false, 0);
     }
-    let tracked = record_submit(graphics);
-    SubmitGuard(tracked)
+    let start = record_submit(graphics);
+    SubmitGuard(start != 0, start)
 }
 
 impl Drop for SubmitGuard {
@@ -297,10 +301,19 @@ impl Drop for SubmitGuard {
         if prev != 0 && now.saturating_sub(prev) >= GAP_THRESHOLD_NS {
             SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
+        // Wall span only. A gap between calls has no matching long guard.
+        let span_us = now.saturating_sub(self.1) / 1_000;
+        if span_us >= 100_000 {
+            let end_us = crate::host::now_us();
+            let begin_us = end_us.saturating_sub(span_us);
+            tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
+                begin_us, end_us, span_us, "long tracked execute span");
+        }
     }
 }
 
-fn record_submit(graphics: bool) -> bool {
+// now_ns() reserves zero for an untracked call.
+fn record_submit(graphics: bool) -> u64 {
     // SAFETY: plain OS query.
     let tid = unsafe { GetCurrentThreadId() };
     let tracked = if graphics {
@@ -313,12 +326,13 @@ fn record_submit(graphics: bool) -> bool {
         }
     };
     if !tracked {
-        return false;
+        return 0;
     }
-    LAST_SUBMIT_NS.store(now_ns(), Ordering::Relaxed);
+    let start = now_ns();
+    LAST_SUBMIT_NS.store(start, Ordering::Relaxed);
     SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
     WATCHER.call_once(spawn_watcher);
-    true
+    start
 }
 
 fn spawn_watcher() {
@@ -594,6 +608,11 @@ fn census_due(done_seq: u64, seq: u64, gap_ns: u64) -> bool {
     done_seq != seq && gap_ns >= CENSUS_AT_MS * 1_000_000
 }
 
+/// Whether a census is both due and within the per-window cap.
+fn census_allowed(done_seq: u64, seq: u64, gap_ns: u64, attempts: u64) -> bool {
+    census_due(done_seq, seq, gap_ns) && attempts < CENSUS_LIMIT
+}
+
 /// The ids of this process's threads but `skip`, at most
 /// [`CENSUS_MAX_THREADS`].
 fn other_threads(skip: &[u32]) -> Vec<u32> {
@@ -629,11 +648,15 @@ fn other_threads(skip: &[u32]) -> Vec<u32> {
 
 /// Samples the submitting thread (`submitting`, open) and every other thread
 /// but the watcher, one at a time: each is suspended only while its context
-/// and stack are copied ([`sample_thread_into`]); nothing is resolved or
-/// locked until it runs again.
+/// and stack are copied ([`sample_thread_into`]); module resolution happens
+/// strictly after all thread snapshots are captured (with a per-census module
+/// cache) so capture time stays short and the snapshot reflects one instant.
 fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms: u64) {
-    let resolve =
-        |pcs: &[usize]| -> Vec<FrameLoc> { pcs.iter().map(|&pc| resolve_address(pc)).collect() };
+    // The census can outlast the gap. Date the sample before walking threads.
+    let sampled_ns = now_ns();
+    let sampled_us = crate::host::now_us();
+    let observed_tid = SUBMIT_TID.load(Ordering::Relaxed);
+    let sampled_seq = SUBMIT_SEQ.load(Ordering::Relaxed);
     // Before walking the threads: a fence can retire during the census.
     let frame = crate::frame::current();
     let started = crate::host::started();
@@ -642,12 +665,12 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
     // The semaphore first, as near the gap's state as can be.
     let semaphore = RenderSemaphore::find();
     let words = semaphore.map(RenderSemaphore::words);
-    let waiter = if sample_thread_into(submitting, scratch) {
-        resolve(&scratch.frames)
+    let waiter_pcs = if sample_thread_into(submitting, scratch) {
+        scratch.frames.clone()
     } else {
         Vec::new()
     };
-    let mut others = Vec::new();
+    let mut raw_others: Vec<Vec<usize>> = Vec::new();
     let mut holding = Vec::new();
     for tid in other_threads(skip) {
         // SAFETY: opens a thread of our own process for sampling.
@@ -666,9 +689,31 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
         unsafe { CloseHandle(h) };
         if sampled {
             holding.push(semaphore.is_some_and(|s| s.holds(&scratch.frames)));
-            others.push(resolve(&scratch.frames));
+            raw_others.push(scratch.frames.clone());
         }
     }
+    let capture_us = now_ns().saturating_sub(sampled_ns) / 1_000;
+    let after_frame = crate::frame::current();
+    let after_started = crate::host::started();
+    let after_finished = crate::host::finished();
+    let after_pending = crate::framewaits::pending_at_gap();
+    let after_seq = SUBMIT_SEQ.load(Ordering::Relaxed);
+    let stable = after_seq == sampled_seq && after_frame == frame;
+
+    // Resolve addresses only after all threads are captured, caching each
+    // loaded module's basename once per census.
+    let mut modules: HashMap<usize, (ModuleKind, String)> = HashMap::new();
+    let mut resolve = |pcs: &[usize]| -> Vec<FrameLoc> {
+        pcs.iter()
+            .map(|&pc| resolve_address_cached(pc, &mut modules))
+            .collect()
+    };
+    let waiter = resolve(&waiter_pcs);
+    let waiter_chain: Vec<String> = title_chain(&waiter)
+        .iter()
+        .map(FrameLoc::format_short)
+        .collect();
+    let others: Vec<Vec<FrameLoc>> = raw_others.iter().map(|pcs| resolve(pcs)).collect();
     let threads: Vec<(Standing, Vec<FrameLoc>, bool)> = others
         .iter()
         .zip(&holding)
@@ -679,7 +724,11 @@ fn census(submitting: HANDLE, skip: &[u32], scratch: &mut SampleScratch, gap_ms:
         Err(why) => format!("not read ({why})"),
     });
     tracing::info!(
-        frame, started, finished, ?pending,
+        frame, started, finished, ?pending, sampled_seq, sampled_us, observed_tid,
+        capture_us, stable,
+        census_us = now_ns().saturating_sub(sampled_ns) / 1_000,
+        after_frame, after_started, after_finished, ?after_pending, after_seq,
+        ?waiter_chain,
         "submit-gap queue sample at {gap_ms} ms (pending signals, oldest fence, value, age ms; None if busy)"
     );
     tracing::info!("{}", format_census_detail(gap_ms, said, &threads));
@@ -769,6 +818,18 @@ fn format_report(frames: f64, stats: &WindowStats) -> Option<String> {
 pub(crate) fn report(frames: f64) {
     if !crate::cardzones::times() {
         return;
+    }
+    let attempts = FIRST_ATTEMPTS.swap(0, Ordering::Relaxed);
+    if attempts > FIRST_LIMIT {
+        tracing::info!(attempts, omitted = attempts - FIRST_LIMIT, "submit gap first sample limit");
+    }
+    let census_attempts = CENSUS_ATTEMPTS.swap(0, Ordering::Relaxed);
+    if census_attempts > CENSUS_LIMIT {
+        tracing::info!(
+            attempts = census_attempts,
+            omitted = census_attempts - CENSUS_LIMIT,
+            "submit-gap census limit"
+        );
     }
     let taken = {
         let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -879,6 +940,52 @@ fn resolve_address(address: usize) -> FrameLoc {
             name
         },
         offset,
+    }
+}
+
+/// Resolves an instruction address using a per-census cache of module basenames
+/// (`base -> (ModuleKind, display_name)`), avoiding repeated
+/// `GetModuleFileNameW` calls across all sampled stacks. Must ONLY be called
+/// after `ResumeThread`.
+fn resolve_address_cached(
+    address: usize,
+    cache: &mut HashMap<usize, (ModuleKind, String)>,
+) -> FrameLoc {
+    let mut module: HMODULE = null_mut();
+    // SAFETY: queries the loaded module containing `address`; no ref taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return FrameLoc {
+            kind: ModuleKind::Other,
+            module: String::new(),
+            offset: address,
+        };
+    }
+    let base = module as usize;
+    let (kind, shown) = cache.entry(base).or_insert_with(|| {
+        let mut path = [0u16; 260];
+        // SAFETY: `module` is a live loaded module handle and `path` is sized.
+        let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        let full = String::from_utf16_lossy(&path[..len.min(path.len())]);
+        let name = full.rsplit('\\').next().unwrap_or(&full).to_owned();
+        let kind = classify_module(base, &name, own_module_base());
+        let shown = if kind == ModuleKind::Title {
+            String::new()
+        } else {
+            name
+        };
+        (kind, shown)
+    });
+    FrameLoc {
+        kind: *kind,
+        module: shown.clone(),
+        offset: address.saturating_sub(base),
     }
 }
 
@@ -1163,6 +1270,52 @@ impl Drop for ThreadHandle {
     }
 }
 
+// The 250 ms census misses shorter submit stalls. Date the first existing
+// stack attempt per gap against the same clock as the peak present interval.
+// No extra suspensions. Detect a submit or thread handoff during the sample.
+static FIRST_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+const FIRST_LIMIT: u64 = 4;
+
+fn same_gap(a: (u64, u32, u64), b: (u64, u32, u64)) -> bool {
+    a == b && a.1 != 0 && a.2 != 0
+}
+
+struct Early {
+    frame: u64,
+    us: u64,
+    started: u64,
+    finished: u64,
+    pending: Option<(usize, u64, u64)>,
+    making: u64,
+    blocking: u64,
+}
+
+impl Early {
+    fn read() -> Self {
+        Self {
+            frame: crate::frame::current(),
+            us: crate::host::now_us(),
+            started: crate::host::started(),
+            finished: crate::host::finished(),
+            pending: crate::framewaits::pending_at_gap().map(|(n, _, value, age)| (n, value, age)),
+            making: crate::pipeline::host_counts()[2],
+            blocking: crate::pipeline::blocking_calls(),
+        }
+    }
+
+    fn report(self, key: (u64, u32, u64), gap_ns: u64, stack: Option<&[FrameLoc]>) {
+        let end_us = crate::host::now_us();
+        let after = (SUBMIT_SEQ.load(Ordering::Relaxed), SUBMIT_TID.load(Ordering::Relaxed),
+            LAST_SUBMIT_NS.load(Ordering::Relaxed));
+        let stable = same_gap(key, after) && self.frame == crate::frame::current();
+        let chain = stack.map(|frames| title_chain(frames).iter().map(FrameLoc::format_short).collect::<Vec<_>>());
+        tracing::info!(frame = self.frame, sampled_us = self.us, end_us,
+            seq = key.0, tid = key.1, gap_us = gap_ns / 1000, stable, started = self.started,
+            finished = self.finished, pending = ?self.pending, making = self.making,
+            blocking = self.blocking, ?chain, "submit gap first sample");
+    }
+}
+
 fn watcher_loop() {
     // SAFETY: plain OS query.
     let my_tid = unsafe { GetCurrentThreadId() };
@@ -1181,17 +1334,14 @@ fn watcher_loop() {
             continue;
         }
         let gap_ns = now_ns().saturating_sub(last_ns);
-        if census_due(census_seq, seq, gap_ns)
-            && let Some(handle) = target.get_or_open(tid)
-        {
-            census_seq = seq;
-            census(handle, &[my_tid, tid], &mut scratch, gap_ns / 1_000_000);
-        }
         let Some(first_in_gap) = budget.should_sample(seq, gap_ns) else {
             std::thread::sleep(WATCH_POLL);
             continue;
         };
+        let early = (first_in_gap && FIRST_ATTEMPTS.fetch_add(1, Ordering::Relaxed) < FIRST_LIMIT)
+            .then(Early::read);
         let Some(handle) = target.get_or_open(tid) else {
+            if let Some(e) = early { e.report((seq, tid, last_ns), gap_ns, None); }
             std::thread::sleep(WATCH_POLL);
             continue;
         };
@@ -1200,12 +1350,28 @@ fn watcher_loop() {
             for &pc in &scratch.frames {
                 resolved.push(resolve_address(pc));
             }
+            if let Some(e) = early { e.report((seq, tid, last_ns), gap_ns, Some(&resolved)); }
             let gap_ms = gap_ns / 1_000_000;
             // Lock acquired strictly after `ResumeThread`.
             let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get_or_insert_with(WindowStats::default)
                 .record_sample(first_in_gap, gap_ms, &resolved);
+        } else if let Some(e) = early {
+            e.report((seq, tid, last_ns), gap_ns, None);
+        }
+        if census_due(census_seq, seq, gap_ns) {
+            let prev_census = census_seq;
+            census_seq = seq;
+            if SUBMIT_SEQ.load(Ordering::Relaxed) == seq {
+                let prior = CENSUS_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                if census_allowed(prev_census, seq, gap_ns, prior) {
+                    let age_ms = now_ns().saturating_sub(last_ns) / 1_000_000;
+                    census(handle, &[my_tid, tid], &mut scratch, age_ms);
+                    // Re-read the sequence and age before attributing another stack.
+                    continue;
+                }
+            }
         }
         std::thread::sleep(SAMPLE_INTERVAL);
     }
@@ -1327,6 +1493,16 @@ mod tests {
     #[test]
     fn empty_window_emits_nothing() {
         assert!(format_report(60.0, &WindowStats::default()).is_none());
+    }
+
+    #[test]
+    fn first_sample_rejects_a_changed_submit_thread_sequence_or_exit_stamp() {
+        let key = (10, 4548, 11);
+        assert!(same_gap(key, key));
+        for other in [(11, 4548, 11), (10, 22, 11), (10, 4548, 12)] {
+            assert!(!same_gap(key, other));
+        }
+        assert!(!same_gap((0, 0, 0), (0, 0, 0)));
     }
 
     #[test]
@@ -1615,5 +1791,27 @@ mod tests {
         let idle_at = line.find("waiting +0x221c3c2 en la imagen del título: +0x221c3c2 <- +0x237d8 (2)");
         assert!(holds.is_some() && idle_at.is_some() && holds < idle_at, "{line}");
         assert!(format_census_detail(300, None, &[]).contains("semaphore not read; 0 other threads"));
+    }
+
+    #[test]
+    fn census_starts_at_100ms_and_respects_window_limit() {
+        let at = GAP_THRESHOLD_NS;
+        assert_eq!(CENSUS_AT_MS, GAP_THRESHOLD_MS);
+        assert!(!census_allowed(0, 7, at - 1, 0));
+        assert!(census_allowed(0, 7, at, 0));
+        assert!(census_allowed(0, 7, at, CENSUS_LIMIT - 1));
+        assert!(!census_allowed(0, 7, at, CENSUS_LIMIT));
+        assert!(!census_allowed(7, 7, at * 2, 0));
+    }
+
+    #[test]
+    fn cached_module_resolution_matches_uncached_and_reuses_entry() {
+        let addr = own_module_base as *const () as usize;
+        let expected = resolve_address(addr);
+        let mut cache = HashMap::new();
+        assert_eq!(resolve_address_cached(addr, &mut cache), expected);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(resolve_address_cached(addr, &mut cache), expected);
+        assert_eq!(cache.len(), 1);
     }
 }

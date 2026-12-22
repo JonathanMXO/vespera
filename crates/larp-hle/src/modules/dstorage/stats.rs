@@ -66,11 +66,23 @@ mod on {
     /// When a request or status entry was submitted (none kept when the
     /// counts are not: [`super::enabled`]).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(pub(super) Option<Instant>);
+    pub(crate) struct Stamp(pub(super) Option<Instant>, u32, u32);
+
+    // Per-submit context, not time spent by a specific read or queue.
+    static LANDING: AtomicU64 = AtomicU64::new(0);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(super::enabled().then(Instant::now))
+            if super::enabled() {
+                Stamp(Some(Instant::now()), 0, LANDING.load(Relaxed) as u32)
+            } else {
+                Stamp(None, 0, 0)
+            }
+        }
+
+        pub(crate) fn for_read(self, ahead: usize) -> Self {
+            if self.0.is_none() { return self }
+            Stamp(self.0, ahead.min(u32::MAX as usize) as u32, self.2)
         }
     }
 
@@ -107,16 +119,48 @@ mod on {
     static DEPTH: AtomicU64 = AtomicU64::new(0);
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
-    static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    // One lock per worker start covers the sample and its interval anchor.
+    static QUEUE_US: Mutex<(Option<Instant>, Vec<u32>)> = Mutex::new((None, Vec::new()));
     // Keep the publication frame alongside the duration. Matching a gap
     // to an unrelated maximum from the same five-second window is misleading.
-    static STATUS_US: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
-    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    // A status published by finish() can identify the last read it waited
+    // for. A status flushed by Submit itself has no such read.
+    type Peak = (u32, u64, u64, Option<Tail>);
+    #[derive(Default)]
+    struct StatusWindow {
+        durations: Vec<u32>,
+        slowest: Option<Peak>,
+        longest_land: Option<Peak>,
+    }
+    static STATUS_US: Mutex<StatusWindow> = Mutex::new(StatusWindow {
+        durations: Vec::new(), slowest: None, longest_land: None,
+    });
+
+    #[derive(Clone, Copy, Default)]
+    struct Tail {
+        request_seq: u64,
+        lane: u64,
+        class: usize,
+        read_age_us: u64,
+        ahead: u32,
+        landing: u32,
+        start_frame: u64,
+        finish_frame: u64,
+        // Last phase boundary, before accounting and reacquiring the scheduler.
+        finished_at: Option<Instant>,
+        publish_gap_us: u64,
+        queue_us: u32,
+        bytes: u32,
+        phases_us: [u32; PHASES],
+        same_submit: bool,
+    }
+
 
     thread_local! {
         /// The phase this worker is in and since when, and the nanoseconds
         /// charged to each phase of its request so far.
         static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
+        static RETIRING: Cell<Tail> = Cell::new(Tail::default());
         static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
     }
 
@@ -139,9 +183,12 @@ mod on {
         if !super::enabled() {
             return f();
         }
+        let landing = matches!(phase, Phase::Land);
+        if landing { LANDING.fetch_add(1, Relaxed); }
         let outer = boundary(Some(phase));
         let result = f();
         boundary(outer);
+        if landing { LANDING.fetch_sub(1, Relaxed); }
         result
     }
 
@@ -150,14 +197,15 @@ mod on {
         let Some(queued) = queued.0 else {
             return;
         };
-        push(&QUEUE_US, queued.elapsed().as_micros());
-        SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
-    }
-
-    fn push(list: &Mutex<Vec<u32>>, us: u128) {
-        list.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(us.min(u128::from(u32::MAX)) as u32);
+        let us = queued.elapsed().as_micros();
+        RETIRING.set(Tail {
+            start_frame: larp_gpu::frame::current(),
+            queue_us: us.min(u128::from(u32::MAX)) as u32,
+            ..Tail::default()
+        });
+        let mut queue = QUEUE_US.lock().unwrap_or_else(|e| e.into_inner());
+        queue.0.get_or_insert_with(Instant::now);
+        queue.1.push(us.min(u128::from(u32::MAX)) as u32);
     }
 
     /// A worker has run `request`.
@@ -167,6 +215,13 @@ mod on {
         }
         boundary(None);
         let spent = SPENT.replace([0; PHASES]);
+        RETIRING.set(Tail {
+            finish_frame: larp_gpu::frame::current(),
+            finished_at: NOW.get().1,
+            bytes: request.destination_size,
+            phases_us: spent.map(|ns| (ns / 1_000).min(u64::from(u32::MAX)) as u32),
+            ..RETIRING.get()
+        });
         let options = request.options;
         let bc = ((options & BCPACK) >> 1) as usize;
         let kind = match (options & ZLIB != 0, bc) {
@@ -197,11 +252,42 @@ mod on {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn status_written(submitted: Stamp) {
+        published(submitted, 0, None);
+    }
+
+    pub(crate) fn published(submitted: Stamp, status_seq: u64, retiring: Option<(u64, Stamp, u64, usize)>) {
         if let Some(at) = submitted.0 {
-            let us = at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+            let published = Instant::now();
+            let us = published.saturating_duration_since(at).as_micros().min(u128::from(u32::MAX)) as u32;
             let frame = larp_gpu::frame::current();
-            STATUS_US.lock().unwrap_or_else(|e| e.into_inner()).push((us, frame));
+            let tail = retiring.and_then(|(request_seq, stamp, lane, class)| stamp.0.map(|start| {
+                let mut t = RETIRING.get();
+                t.request_seq = request_seq;
+                t.lane = lane;
+                t.class = class;
+                t.ahead = stamp.1;
+                t.landing = stamp.2;
+                t.read_age_us = published.saturating_duration_since(start).as_micros() as u64;
+                t.same_submit = start == at;
+                if let Some(end) = t.finished_at.take() {
+                    t.publish_gap_us = published.saturating_duration_since(end).as_micros() as u64;
+                }
+                t
+            }));
+            let mut window = STATUS_US.lock().unwrap_or_else(|e| e.into_inner());
+            window.durations.push(us);
+            let peak = (us, frame, status_seq, tail);
+            if window.slowest.is_none_or(|p| us >= p.0) {
+                window.slowest = Some(peak);
+            }
+            let land = |t: Tail| t.phases_us[Phase::Land as usize];
+            if let Some(t) = tail && land(t) >= 100_000
+                && window.longest_land.and_then(|p| p.3).is_none_or(|old| land(t) > land(old))
+            {
+                window.longest_land = Some(peak);
+            }
         }
     }
 
@@ -256,17 +342,151 @@ mod on {
         }
     }
 
+    // The title polls entry zero. Follow one consecutive series per
+    // polling thread, keyed by the global status sequence, never an address.
+    #[derive(Default)]
+    pub(crate) struct Polls {
+        ticket: AtomicU64,
+        lane: AtomicU64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Series {
+        ticket: u64,
+        frame: u64,
+        start: Instant,
+        last_us: u64,
+        pending: u32,
+    }
+    thread_local! {
+        static SERIES: Cell<Option<Series>> = const { Cell::new(None) };
+    }
+
+    impl Polls {
+        pub(crate) fn reset(&self) {
+            self.ticket.store(0, std::sync::atomic::Ordering::Release);
+        }
+
+        pub(crate) fn submitted(&self, lane: u64, seq: u64) {
+            self.lane.store(lane, std::sync::atomic::Ordering::Release);
+            self.ticket.store(seq.wrapping_add(1), std::sync::atomic::Ordering::Release);
+        }
+
+        // A cancelled status will never publish. Another lane may already
+        // have submitted a newer use of this entry.
+        pub(crate) fn cancelled(&self, seq: u64) {
+            use std::sync::atomic::Ordering::AcqRel;
+            let _ = self.ticket.compare_exchange(seq.wrapping_add(1), 0, AcqRel, Relaxed);
+        }
+
+        pub(crate) fn observe(&self, entry: &std::sync::atomic::AtomicI32) -> i32 {
+            use std::sync::atomic::Ordering::Acquire;
+            let ticket = self.ticket.load(Acquire);
+            let result = entry.load(Acquire);
+            let lane = self.lane.load(Acquire);
+            let prior = SERIES.take().filter(|s| s.ticket == ticket);
+            if ticket == 0 || ticket != self.ticket.load(Acquire) { return result }
+            if result == super::super::E_PENDING {
+                let mut s = prior.unwrap_or_else(|| Series {
+                    ticket, frame: larp_gpu::frame::current(), start: Instant::now(), last_us: 0, pending: 0,
+                });
+                if s.pending != 0 { s.last_us = s.start.elapsed().as_micros() as u64; }
+                s.pending = s.pending.saturating_add(1);
+                SERIES.set(Some(s));
+            } else if let Some(s) = prior {
+                // A long pause between polls can outlast the actual wait.
+                // Never block a title thread for a sample.
+                let us = s.start.elapsed().as_micros() as u64;
+                if us >= 20_000 && let Ok(mut p) = FULL.try_lock()
+                    && p.poll.is_none_or(|old| us > old.0)
+                {
+                    p.poll = Some((us, larp_gpu::frame::current(), lane, s, result == super::super::S_OK));
+                }
+            }
+            result
+        }
+    }
+
+    // Enqueue pressure precedes Submit, so worker queue_us cannot
+    // measure it. Only full queues start a timer. No per-request log.
+    pub(crate) struct Producer {
+        lane: u64,
+        status: bool,
+        occupancy: [usize; 4],
+        start: Instant,
+        frame: u64,
+        pub(crate) waits: u32,
+        pub(crate) forced: bool,
+    }
+
+    #[derive(Default)]
+    struct Pressure {
+        completed: u64,
+        waited: u64,
+        forced: u64,
+        closed: u64,
+        peak: Option<(u64, u64, Producer, bool)>,
+        poll: Option<(u64, u64, u64, Series, bool)>,
+    }
+
+    static FULL: Mutex<Pressure> = Mutex::new(Pressure {
+        completed: 0, waited: 0, forced: 0, closed: 0, peak: None, poll: None,
+    });
+    static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+    impl Producer {
+        pub(crate) fn new(lane: u64, status: bool, occupancy: [usize; 4]) -> Self {
+            IN_FLIGHT.fetch_add(1, Relaxed);
+            Self { lane, status, occupancy, start: Instant::now(), frame: larp_gpu::frame::current(),
+                waits: 0, forced: false }
+        }
+
+        // Only after dropping the scheduler lock. Time includes rechecks
+        // and any automatic submission, not the first lock acquisition.
+        pub(crate) fn finish(self, closed: bool) {
+            let us = self.start.elapsed().as_micros() as u64;
+            let end = larp_gpu::frame::current();
+            let mut p = FULL.lock().unwrap_or_else(|e| e.into_inner());
+            IN_FLIGHT.fetch_sub(1, Relaxed);
+            p.completed += 1;
+            p.waited += u64::from(self.waits != 0);
+            p.forced += u64::from(self.forced);
+            p.closed += u64::from(closed);
+            if p.peak.as_ref().is_none_or(|peak| us >= peak.0) {
+                p.peak = Some((us, end, self, closed));
+            }
+        }
+    }
+
+    fn report_pressure() {
+        let mut guard = FULL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = std::mem::take(&mut *guard);
+        let live = IN_FLIGHT.load(Relaxed);
+        drop(guard);
+        if let Some((poll_us, frame, lane, s, ok)) = p.poll {
+            say(format_args!("dstorage poll peak: frame={frame} start_frame={} lane={lane} status_seq={} pending_polls={} last_pending_us={} poll_us={poll_us} ok={ok}",
+                s.frame, s.ticket - 1, s.pending, s.last_us));
+        }
+        if p.completed == 0 && live == 0 { return }
+        say(format_args!("dstorage producer: completed={} waited={} forced={} closed={} in_flight={live}",
+            p.completed, p.waited, p.forced, p.closed));
+        if let Some((us, frame, peak, closed)) = p.peak {
+            say(format_args!("dstorage producer peak: frame={frame} start_frame={} lane={} enqueue_us={us} status_entry={} occupancy={:?} waits={} forced={} closed={closed}",
+                peak.frame, peak.lane, peak.status, peak.occupancy, peak.waits, peak.forced));
+        }
+    }
+
     /// The lines, every five seconds while requests run. An interval
     /// starts at the first request after an idle one, else at the last
     /// report.
     pub(crate) fn report() {
-        let mut interval = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(since) = interval.take() else {
-            return;
-        };
+        report_pressure();
+        let mut interval = QUEUE_US.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(since) = interval.0.take() else { return };
+        let queue = std::mem::take(&mut interval.1);
         let requests: [u64; KINDS] = std::array::from_fn(|k| take(&REQUESTS[k]));
-        if requests.iter().sum::<u64>() > 0 {
-            *interval = Some(Instant::now());
+        if !queue.is_empty() || requests.iter().sum::<u64>() > 0 {
+            interval.0 = Some(Instant::now());
         }
         drop(interval);
         let seconds = since.elapsed().as_secs_f64();
@@ -328,18 +548,27 @@ mod on {
             served.join("; ")
         ));
         let (waiting, running) = super::super::depth_now();
-        let queue = std::mem::take(&mut *QUEUE_US.lock().unwrap_or_else(|e| e.into_inner()));
         let statuses = std::mem::take(&mut *STATUS_US.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(&(us, frame)) = statuses.iter().max_by_key(|s| s.0)
-            && us >= 100_000
-        {
+        if let Some((us, frame, status_seq, tail)) = statuses.slowest && us >= 100_000 {
             say(format_args!("dstorage slowest status: published at frame {frame}, {us} us since Submit"));
+            if let Some(tail) = tail {
+                say(format_args!("dstorage retiring read: frame={frame} status_us={us} same_submit_stamp={} bytes={} queue_us={} phases_us={:?} (read inflate unpack write store land) request_seq={} status_seq={status_seq} start_frame={} finish_frame={} publish_gap_us={} lane={} class={} read_age_us={} ahead={} landing={}",
+                    tail.same_submit, tail.bytes, tail.queue_us, tail.phases_us, tail.request_seq,
+                    tail.start_frame, tail.finish_frame, tail.publish_gap_us, tail.lane, tail.class, tail.read_age_us, tail.ahead, tail.landing));
+            }
+        }
+        if let Some((us, frame, status_seq, Some(t))) = statuses.longest_land
+            && !statuses.slowest.is_some_and(|p| p.2 == status_seq && p.0 >= 100_000)
+        {
+            say(format_args!("dstorage retiring land peak: frame={frame} status_us={us} request_seq={} status_seq={status_seq} same_submit_stamp={} bytes={} queue_us={} land_us={} start_frame={} finish_frame={} publish_gap_us={} lane={} class={} read_age_us={} ahead={} landing={}",
+                t.request_seq, t.same_submit, t.bytes, t.queue_us, t.phases_us[Phase::Land as usize],
+                t.start_frame, t.finish_frame, t.publish_gap_us, t.lane, t.class, t.read_age_us, t.ahead, t.landing));
         }
         say(format_args!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
              running, most waiting after a Submit {}; staging refusals {}",
             spread(queue),
-            spread(statuses.into_iter().map(|s| s.0).collect()),
+            spread(statuses.durations),
             take(&DEPTH),
             take(&REFUSED)
         ));

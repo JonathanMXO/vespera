@@ -213,7 +213,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -230,14 +230,17 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
+        if bytes == 0 || bytes == u64::MAX {
+            return None;
+        }
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -428,8 +431,8 @@ const MIP_HANDLE: usize = 3;
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
-    /// The title's description it is made from ([`Shape`]'s).
-    title: [u32; 14],
+    /// Source flags lost when normalizing the host description.
+    depth_unordered: bool,
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: once_cell::sync::OnceCell<Option<(ID3D12Resource, u64)>>,
@@ -503,15 +506,42 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+// shim.cpp returns the allocation query for the winning placement, including
+// the retry at default alignment after a failed 4 KiB placement. Keep the
+// original accounting query if the driver canonicalized *any* field.
+fn placed_bytes(
+    mut asked: D3D12_RESOURCE_DESC, actual: D3D12_RESOURCE_DESC, bytes: u64, small: bool,
+) -> Option<u64> {
+    if small {
+        asked.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    }
+    (asked == actual && bytes != 0 && bytes != u64::MAX).then_some(bytes)
+}
+
+#[test]
+fn placement_size_tracks_the_successful_alignment_and_full_description() {
+    let asked = D3D12_RESOURCE_DESC { Width: 32, ..Default::default() };
+    let small = D3D12_RESOURCE_DESC { Alignment: 4096, ..asked };
+    assert_eq!(placed_bytes(asked, small, 4096, true), Some(4096));
+    assert_eq!(placed_bytes(asked, asked, 65536, false), Some(65536));
+    assert_eq!(placed_bytes(asked, small, 65536, false), None);
+    assert_eq!(placed_bytes(asked, asked, 4096, true), None);
+    let other = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..small };
+    assert_eq!(placed_bytes(asked, other, 4096, true), None);
+    for size in [0, u64::MAX] {
+        assert_eq!(placed_bytes(asked, asked, size, false), None);
+    }
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
-        let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        let (desc, depth_unordered) = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
             desc,
-            title: shape.desc,
+            depth_unordered,
             made: once_cell::sync::OnceCell::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -571,31 +601,57 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.try_texture(by, false)
+        self.try_texture(by, false, || true)
+    }
+
+    /// Mark the instant this drain wins initialization. Another thread
+    /// may complete it while this one is entering or waiting on the cell.
+    pub(crate) fn drain_texture(&self, begin: impl FnOnce()) -> Option<&ID3D12Resource> {
+        self.try_texture(Maker::Drain, false, || {
+            begin();
+            true
+        })
     }
 
     /// Speculative placement must leave a failed allocation retryable.
     pub(crate) fn prepare(&self) -> bool {
-        self.try_texture(Maker::Thread, true).is_some()
+        self.try_texture(Maker::Thread, true, || true).is_some()
     }
 
-    fn try_texture(&self, by: Maker, speculative: bool) -> Option<&ID3D12Resource> {
+    /// True only if this caller actually placed the texture. A competing
+    /// initializer can win, or fail while we wait and leave a retry to us.
+    pub(crate) fn prepare_if(&self, current: impl FnOnce() -> bool) -> bool {
+        let mut started = false;
+        let texture = self.try_texture(Maker::Thread, true, || {
+            started = current();
+            started
+        });
+        started && texture.is_some()
+    }
+
+    fn try_texture(&self, by: Maker, speculative: bool, start: impl FnOnce() -> bool) -> Option<&ID3D12Resource> {
         self.made
             .get_or_try_init(|| {
+                if !start() {
+                    return Err(());
+                }
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host().ok_or(())?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, allocated, small)) =
+                    crate::resource::placed_host_texture(host, &self.desc, self.depth_unordered)
+                else {
                     if speculative {
                         return Err(());
                     }
                     NOT_MADE.fetch_add(1, Relaxed);
                     return Ok(None);
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                // SAFETY: the new resource and its device are live throughout.
+                let made = unsafe { texture.GetDesc() };
+                let bytes = placed_bytes(self.desc, made, allocated, small).unwrap_or_else(|| {
+                    // SAFETY: as above, using the actual descriptor on any difference.
+                    unsafe { host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes }
+                });
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -728,14 +784,38 @@ fn test40_mip_view_and_draw_are_independent_one_shots() {
 
 static AGE: [[AtomicU64; 7]; 3] = [const { [const { AtomicU64::new(0) }; 7] }; 3];
 
-fn observe_age(step: usize, frame: u64) {
+fn observe_age(step: usize, frame: u64) -> u64 {
     let age = crate::frame::current().saturating_sub(frame);
     let bucket = match age { 0 => 0, 1 => 1, 2..=4 => 2, 5..=15 => 3, 16..=60 => 4, _ => 5 };
     AGE[step][bucket].fetch_add(1, Relaxed);
     AGE[step][6].fetch_max(age, Relaxed);
+    age
+}
+
+// One admission-matched or delayed 2D view per reporting interval. Only scalar provenance,
+// never a resource hold. A busy registry defers the sample to the next report.
+struct LateView {
+    generation: Option<usize>,
+    frame: u64,
+    age: u64,
+    serial: u64,
+    address: u64,
+    slot: u64,
+    requested: u32,
+    first: u32,
+    base: u32,
+    held: u32,
+    host_first: u32,
+    for_draw: bool,
 }
 
 pub(crate) fn view_ages() {
+    let late = REGISTRY.try_lock().ok().and_then(|mut g| g.as_mut()?.late_view.take());
+    if let Some(v) = late {
+        tracing::info!(frame = v.frame, age = v.age, serial = v.serial, generation = ?v.generation, mip_handle = v.address,
+            slot = v.slot, requested = v.requested, first = v.first, base = v.base, held = v.held,
+            host_first = v.host_first, for_draw = v.for_draw, "delayed first mip view");
+    }
     for (step, stage) in ["published_after_wait", "first_view", "first_draw_remake"].into_iter().enumerate() {
         let [same, one, to4, to15, to60, later, peak] = AGE[step].each_ref().map(|c| c.swap(0, Relaxed));
         if same | one | to4 | to15 | to60 | later != 0 {
@@ -771,6 +851,11 @@ struct Entry {
 
 #[derive(Default)]
 struct Registry {
+    // Only exact receipts, independent of the lifetime of the watched
+    // range. A displaced receipt becomes unknown, never a handle-only hit.
+    late_publications: [Option<(u64, u64, usize)>; 16],
+    late_next: usize,
+    late_view: Option<LateView>,
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
@@ -903,6 +988,10 @@ struct Pending {
     frame: u64,
 }
 
+// Serialized by QUEUE. A detached Late is never admitted again. No
+// successful upload can occupy u64::MAX bytes (footprints are aligned).
+const CANCELLED_UPLOAD: u64 = u64::MAX;
+
 /// A queued upload's bytes. The title leaves the memory a view names as it
 /// is from the view's write to the memory's release (on the console the GPU
 /// reads it there at every draw), so the bytes need not be read inside the
@@ -911,6 +1000,9 @@ struct Pending {
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
 struct Late {
+    // Charge from admission through Reading and Read, or cancellation.
+    // Atomic because the reader and the queue share this Late through Arc.
+    charge: AtomicU64,
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
@@ -930,8 +1022,8 @@ enum Bytes {
     /// One thread is reading them.
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// not be detiled, no copy). The charge lives in Late from admission.
+    Read(Option<(ID3D12Resource, u64)>),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -939,7 +1031,7 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late { charge: AtomicU64::new(0), hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -980,7 +1072,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if settle(Bytes::Read(None)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -999,9 +1091,13 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            // Rechecked after allocation as well. A release can win
+            // while the texture or its upload buffer is being made.
+            |q| late.charge.load(Relaxed) != CANCELLED_UPLOAD
+                && (by_drain || q.bytes == 0 || f.total <= BOUND.saturating_sub(q.bytes)),
             |q, cut| {
                 if !by_drain {
+                    late.charge.store(f.total, Relaxed);
                     q.bytes += f.total;
                 }
                 cut
@@ -1010,19 +1106,24 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        settle(if by_drain { Bytes::Read(None) } else { Bytes::Waiting });
         return;
     };
+    // A slow displaced-buffer release can span cancellation. The
+    // releasing thread already returned the charge and woke the drain.
+    if late.charge.load(Relaxed) == CANCELLED_UPLOAD {
+        add(READ_RELEASED, 1);
+        return;
+    }
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        crate::texture::detile_into(&late.shape.layout, tiled, at, f.total, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset)))) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1110,6 +1211,7 @@ pub(crate) fn prepare_mips() {
 }
 
 struct Arena {
+    id: u64,
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
@@ -1129,6 +1231,14 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    // At most one fresh, already mapped race loser. Never recycle a
+    // buffer that has had a cut (even if the CPU queue is empty).
+    standby: Option<Arena>,
+    // Include creators that raced after a timeout. No memory is reserved here.
+    refilling: usize,
+    // One shared charge, including at most one delayed worker probe.
+    probed: bool,
+    bypass_charge: u64,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1139,8 +1249,12 @@ unsafe impl Send for Queue {}
 
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
+#[derive(Clone, Copy)]
 enum Want {
     Own(u64),
+    // A charged non-worker cut. Only this may fall back to creating an arena.
+    Bypass(u64),
+    Probe(u64),
     Arena,
 }
 
@@ -1154,24 +1268,156 @@ enum Made {
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
 
+// Discover the adapter while making the first arena, outside QUEUE.
+// A concurrent first allocation keeps the original path until known.
+static COMPACT_UPLOAD: OnceLock<bool> = OnceLock::new();
+static BYPASS_CALLS: AtomicU64 = AtomicU64::new(0);
+static BYPASS_FAILED: AtomicU64 = AtomicU64::new(0);
+static BYPASS_BYTES: AtomicU64 = AtomicU64::new(0);
+static BYPASS_US: AtomicU64 = AtomicU64::new(0);
+
+// A non-worker cannot wait on a refill. Reuse the existing overflow
+// allocator for at most 8 cuts and 8 MiB total per overlapping burst.
+// Charge even failed attempts so a slow worker cannot cause a retry storm.
+fn try_bypass(compact: bool, refilling: usize, len: u64, charge: &mut u64) -> bool {
+    if !compact || refilling == 0 || !(1..=OWN_UPLOAD).contains(&len) {
+        return false;
+    }
+    let cost = len.next_multiple_of(65536).max(1 << 20);
+    if cost > OWN_UPLOAD.saturating_sub(*charge) {
+        return false;
+    }
+    *charge += cost;
+    true
+}
+
+#[test]
+fn delayed_worker_probe_shares_the_burst_limit_and_resets_only_at_zero() {
+    let mut q = Queue::default();
+    assert!(!q.probe_piece(true, 1));
+    q.refilling = 1;
+    assert!(!q.probe_piece(false, 1));
+    assert!(!q.probe_piece(true, 0));
+    assert!(!q.probe_piece(true, (1 << 20) + 1));
+    assert!(q.probe_piece(true, 1 << 20));
+    q.refilling += 1;
+    assert!(!q.probe_piece(true, 1));
+    q.finish_refill();
+    assert!(!q.probe_piece(true, 1));
+    assert!(try_bypass(true, 1, 7 << 20, &mut q.bypass_charge));
+    assert!(!try_bypass(true, 1, 1, &mut q.bypass_charge));
+    q.finish_refill();
+    q.refilling = 1;
+    assert!(q.probe_piece(true, 512));
+    assert!(!q.retry_bypass(Want::Probe(512)));
+}
+
+#[test]
+fn contested_cuts_have_both_a_byte_and_a_call_bound() {
+    let mut charge = 0;
+    for (on, busy, n) in [(false, 2, 1), (true, 0, 1), (true, 1, 0), (true, 2, OWN_UPLOAD + 1)] {
+        assert!(!try_bypass(on, busy, n, &mut charge));
+    }
+    assert_eq!(charge, 0);
+    for _ in 0..8 { assert!(try_bypass(true, 2, 1, &mut charge)); }
+    assert!(!try_bypass(true, 2, 1, &mut charge));
+    charge = 0;
+    assert!(try_bypass(true, 1, OWN_UPLOAD - 1, &mut charge));
+    assert!(!try_bypass(true, 1, 1, &mut charge));
+    let mut q = Queue { refilling: 2, bypass_charge: charge, ..Queue::default() };
+    q.finish_refill();
+    assert_eq!(q.bypass_charge, OWN_UPLOAD);
+    q.finish_refill();
+    assert_eq!(q.bypass_charge, 0);
+}
+
+#[test]
+fn failed_bypass_can_start_one_normal_refill_without_refunding_the_burst() {
+    let mut q = Queue { refilling: 1, ..Queue::default() };
+    assert!(try_bypass(true, q.refilling, OWN_UPLOAD, &mut q.bypass_charge));
+    assert!(q.retry_bypass(Want::Bypass(OWN_UPLOAD)));
+    assert_eq!(q.refilling, 2);
+    assert!(!q.retry_bypass(Want::Arena));
+    assert!(!q.retry_bypass(Want::Own(1)));
+    assert!(!q.retry_bypass(Want::Own(OWN_UPLOAD + 1)));
+    q.finish_refill();
+    assert_eq!(q.refilling, 1);
+    assert!(!try_bypass(true, q.refilling, 1, &mut q.bypass_charge));
+    q.finish_refill();
+    assert_eq!((q.refilling, q.bypass_charge), (0, 0));
+
+    // The peer may have failed while the dedicated request was in flight.
+    assert!(q.retry_bypass(Want::Bypass(1)));
+    assert_eq!(q.refilling, 1);
+    q.finish_refill();
+    assert_eq!(q.refilling, 0);
+}
+
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
+fn make_upload(want: Want, id: u64) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+        Want::Probe(len) => {
+            let (buffer, data) = host.try_upload_piece(len)?;
+            Made::Own(buffer, data)
+        }
+        Want::Own(len) | Want::Bypass(len) => {
+            let (buffer, data) = if len <= OWN_UPLOAD {
+                host.overflow_upload(len)?
+            } else {
+                host.upload_buffer(crate::hostmem::Pool::Upload, len)?
+            };
             Made::Own(buffer, data)
         }
         Want::Arena => {
+            COMPACT_UPLOAD.get_or_init(|| {
+                cfg!(target_os = "windows") && !crate::host::on_wine() && host.is_discrete_nvidia()
+                    && ((5 << 30)..=crate::texheap::SMALL_CARD).contains(&host.adapter_memory())
+            });
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { id, buffer, data, used: 0 })
         }
     })
 }
 
 impl Queue {
+    fn fits_active(&self, aligned: u64) -> bool {
+        self.arena.as_ref().is_some_and(|a| a.used + aligned <= ARENA)
+    }
+
+    // Called under QUEUE after a failed allocation and a fresh may().
+    // An arena attempt cannot itself request another attempt.
+    fn retry_bypass(&mut self, want: Want) -> bool {
+        let Want::Bypass(len) = want else { return false };
+        if self.standby.is_some() || self.fits_active(len.next_multiple_of(PLACEMENT)) {
+            return false;
+        }
+        self.refilling += 1;
+        true
+    }
+
+    // Called under QUEUE after a single timed wait and a failed second cut.
+    // Keep the second refill ticket until the probe or normal arena completes.
+    fn probe_piece(&mut self, compact: bool, len: u64) -> bool {
+        if self.probed || self.refilling != 1 || len > 1 << 20
+            || !try_bypass(compact, self.refilling, len, &mut self.bypass_charge)
+        {
+            return false;
+        }
+        self.probed = true;
+        true
+    }
+
+    fn finish_refill(&mut self) {
+        self.refilling -= 1;
+        if self.refilling == 0 {
+            self.bypass_charge = 0;
+            self.probed = false;
+        }
+    }
+
     // Only the texture events belong to this submission. Keep object
     // uploads, the arena and the queue itself in place.
     fn detach_ready(&mut self) -> Option<(Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>, Vec<u64>)> {
@@ -1190,17 +1436,26 @@ impl Queue {
     /// current one only if that still lacks room. What is not used any more
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+    /// The third result identifies a promoted standby, or zero.
+    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>, u64), Want> {
+        if len > OWN_UPLOAD || matches!(&made, Some(Made::Own(..))) {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None, 0)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let mut promoted = 0;
+        let spare = if !self.fits_active(len) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                None if self.standby.is_some() => {
+                    let next = self.standby.take().ok_or(Want::Arena)?;
+                    promoted = next.id;
+                    STANDBY_ID.store(0, Relaxed);
+                    STANDBY_USED.fetch_add(1, Relaxed);
+                    self.arena.replace(next).map(Made::Arena)
+                }
                 _ => return Err(Want::Arena),
             }
         } else {
@@ -1210,7 +1465,7 @@ impl Queue {
         let at = a.used;
         a.used += len;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare, promoted))
     }
 }
 
@@ -1219,37 +1474,427 @@ impl Queue {
 /// lock whether to cut at all (`None` if not).
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
+/// dedicated buffer for size or contention) is made with the lock let go
 /// ([`make_upload`]), so that the drains are not held up by a creation;
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
+    cut_upload(len, may, then, false, None)
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct UploadSample {
+    pub bytes: u64,
+    pub new_bytes: u64,
+    pub lock_us: u64,
+    pub create_us: u64,
+    pub relock_us: u64,
+    pub release_us: u64,
+    pub unused_arena: bool,
+    pub retained_arena: bool,
+    pub request_seq: Option<u64>,
+    pub arena_id: u64,
+    pub promoted_id: u64,
+    pub released_id: u64,
+    pub create_at_us: u64,
+    pub release_at_us: u64,
+    pub refill_wait_us: u64,
+    pub refill_hit: bool,
+    pub refill_waited: bool,
+    pub failed: bool,
+    pub recovered: bool,
+}
+
+// IDs are local to the process and identify attempts, never addresses.
+static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
+static CREATED: AtomicU64 = AtomicU64::new(0);
+static CREATE_FAILED: AtomicU64 = AtomicU64::new(0);
+static DISCARDED: AtomicU64 = AtomicU64::new(0);
+static DENIED: AtomicU64 = AtomicU64::new(0);
+static STANDBY_ID: AtomicU64 = AtomicU64::new(0);
+static STANDBY_OTHER: AtomicU64 = AtomicU64::new(0);
+static DETAIL_COUNT: AtomicU64 = AtomicU64::new(0);
+static SLOW_COUNT: AtomicU64 = AtomicU64::new(0);
+// Sum of caller wall times, including parallel work. Index 1 is DirectStorage.
+static CREATE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RELEASE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STANDBY_SAVED: AtomicU64 = AtomicU64::new(0);
+static STANDBY_USED: AtomicU64 = AtomicU64::new(0);
+
+static PROBE_HITS: AtomicU64 = AtomicU64::new(0);
+static PROBE_MISSES: AtomicU64 = AtomicU64::new(0);
+static PROBE_US: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_CALLS: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_BYTES: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_FAILED: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_US: AtomicU64 = AtomicU64::new(0);
+
+static OVERFLOW_COMMIT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_overflow_commit() {
+    OVERFLOW_COMMIT_ATTEMPTS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn standby_counts() -> (u64, u64) {
+    let overflow_commit_attempts = OVERFLOW_COMMIT_ATTEMPTS.swap(0, Relaxed);
+    let bypass_calls = BYPASS_CALLS.swap(0, Relaxed);
+    let bypass_failed = BYPASS_FAILED.swap(0, Relaxed);
+    let bypass_bytes = BYPASS_BYTES.swap(0, Relaxed);
+    let bypass_us = BYPASS_US.swap(0, Relaxed);
+    let probe_hits = PROBE_HITS.swap(0, Relaxed);
+    let probe_misses = PROBE_MISSES.swap(0, Relaxed);
+    let probe_us = PROBE_US.swap(0, Relaxed);
+    let overflow_calls = OVERFLOW_CALLS.swap(0, Relaxed);
+    let overflow_bytes = OVERFLOW_BYTES.swap(0, Relaxed);
+    let overflow_failed = OVERFLOW_FAILED.swap(0, Relaxed);
+    let overflow_us = OVERFLOW_US.swap(0, Relaxed);
+    let saved = STANDBY_SAVED.swap(0, Relaxed);
+    let used = STANDBY_USED.swap(0, Relaxed);
+    let created = CREATED.swap(0, Relaxed);
+    let failed = CREATE_FAILED.swap(0, Relaxed);
+    let discarded = DISCARDED.swap(0, Relaxed);
+    let denied = DENIED.swap(0, Relaxed);
+    let other = STANDBY_OTHER.swap(0, Relaxed);
+    let retained_id = STANDBY_ID.load(Relaxed);
+    let suppressed = DETAIL_COUNT.swap(0, Relaxed).saturating_sub(8)
+        + SLOW_COUNT.swap(0, Relaxed).saturating_sub(8);
+    let [other_create_us, worker_create_us] = [0, 1].map(|i| CREATE_US[i].swap(0, Relaxed));
+    let [other_release_us, worker_release_us] = [0, 1].map(|i| RELEASE_US[i].swap(0, Relaxed));
+    if probe_hits | probe_misses | probe_us | bypass_calls | bypass_failed | bypass_bytes | bypass_us | overflow_commit_attempts
+        | overflow_calls | overflow_bytes | overflow_failed | overflow_us
+        | created | failed | discarded | denied | saved | used | other | suppressed
+        | other_create_us | worker_create_us | other_release_us | worker_release_us != 0
+    {
+        tracing::info!(frame = crate::frame::current(), sample_us = crate::host::now_us(),
+            created, failed, discarded, denied, saved, used, other, retained_id, suppressed,
+            other_create_us, worker_create_us, other_release_us, worker_release_us,
+            overflow_calls, overflow_bytes, overflow_failed, overflow_us, overflow_commit_attempts,
+            probe_hits, probe_misses, probe_us,
+            bypass_calls, bypass_failed, bypass_bytes, bypass_us, "mip arena totals");
+    }
+    (saved, used)
+}
+
+static REFILLED: std::sync::Condvar = std::sync::Condvar::new();
+
+// Declared before the queue guard so unwinding never takes QUEUE recursively.
+struct Refill(bool);
+
+impl Drop for Refill {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(q) = g.as_mut() {
+                q.finish_refill();
+            }
+            REFILLED.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Allocation {
+    id: u64,
+    at: u64,
+    us: u64,
+    outcome: &'static str,
+    demand: (u64, usize, u64),
+}
+
+// Called after dropping QUEUE. No extra timing or atomics on ordinary
+// cuts. A release here drops the queue reference, not necessarily the last.
+fn release_upload(spare: Option<Made>, promoted: u64, worker: bool, allocation: Option<Allocation>,
+                  sample: Option<&mut UploadSample>) {
+    if promoted != 0 && !worker {
+        STANDBY_OTHER.fetch_add(1, Relaxed);
+    }
+    let released_id = match &spare {
+        Some(Made::Arena(a)) => a.id,
+        _ => 0,
+    };
+    if released_id == 0 && allocation.is_none() && promoted == 0 {
+        return;
+    }
+    let timed = crate::cardzones::times();
+    let a = allocation.unwrap_or_default();
+    let discard = released_id != 0 && released_id == a.id;
+    if discard {
+        DISCARDED.fetch_add(1, Relaxed);
+    }
+    let (release_at_us, release_us) = if spare.is_some() && (timed || sample.is_some()) {
+        let at = crate::host::now_us();
+        drop(spare);
+        (at, crate::host::now_us().saturating_sub(at))
+    } else {
+        drop(spare);
+        (0, 0)
+    };
+    let request_seq = sample.as_ref().and_then(|s| s.request_seq);
+    if let Some(s) = sample {
+        s.arena_id = a.id;
+        s.promoted_id = promoted;
+        s.released_id = released_id;
+        s.unused_arena = discard;
+        s.release_at_us = release_at_us;
+        s.release_us = release_us;
+    }
+    if !timed {
+        return;
+    }
+    if a.id != 0 {
+        CREATE_US[worker as usize].fetch_add(a.us, Relaxed);
+    }
+    if released_id != 0 {
+        RELEASE_US[worker as usize].fetch_add(release_us, Relaxed);
+    }
+    let budget = if a.us.max(release_us) >= 100_000 { &SLOW_COUNT } else { &DETAIL_COUNT };
+    if (a.us >= 10_000 || release_us >= 10_000 || promoted != 0 || discard
+        || matches!(a.outcome, "saved" | "failed" | "denied"))
+        && budget.fetch_add(1, Relaxed) < 8
+    {
+        tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(), worker,
+            ?request_seq, arena_id = a.id, outcome = if a.id == 0 { "promoted" } else { a.outcome },
+            create_at_us = a.at, create_us = a.us, promoted_id = promoted, released_id, discard,
+            bytes_refills_charge = ?a.demand,
+            release_at_us, release_us, sample_us = crate::host::now_us(), "mip arena transfer");
+    }
+}
+
+fn cut_upload<R>(
+    len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R,
+    worker: bool, mut sample: Option<&mut UploadSample>,
+) -> Option<R> {
+    // Drop the displaced buffer after the guard even if then() unwinds.
+    let displaced;
+    let mut refill = Refill(false);
+    let started = sample.as_ref().map(|_| crate::host::now_us());
+    let mut demand = (0, 0, 0);
+    let mut want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(s), Some(at)) = (sample.as_deref_mut(), started) {
+            s.lock_us = crate::host::now_us().saturating_sub(at);
+            s.bytes = len;
+        }
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, spare, promoted)) => {
+                displaced = spare;
+                let r = then(q, cut);
+                drop(g);
+                if displaced.is_some() || promoted != 0 {
+                    release_upload(displaced, promoted, worker, None, sample);
+                }
+                return Some(r);
+            }
+            Err(Want::Arena) if worker && q.refilling != 0 => {
+                // Only DirectStorage peers, only once. Release QUEUE while
+                // waiting. A slow creator, failure, spurious wake or full
+                // arena must never make progress depend on that worker.
+                let at = sample.as_ref().map(|_| crate::host::now_us());
+                let (mut g, _) = REFILLED.wait_timeout(g, std::time::Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let (Some(s), Some(at)) = (sample.as_deref_mut(), at) {
+                    s.refill_waited = true;
+                    s.refill_wait_us = crate::host::now_us().saturating_sub(at);
+                }
+                let q = g.get_or_insert_with(Queue::default);
+                if !may(q) {
+                    return None;
+                }
+                if let Ok((cut, spare, promoted)) = q.cut(len, None) {
+                    if let Some(s) = sample.as_deref_mut() {
+                        s.refill_hit = true;
+                    }
+                    displaced = spare;
+                    let r = then(q, cut);
+                    drop(g);
+                    if displaced.is_some() || promoted != 0 {
+                        release_upload(displaced, promoted, worker, None, sample);
+                    }
+                    return Some(r);
+                }
+                // Two outstanding arenas already cover active and standby.
+                // After the single wait, let excess workers make progress
+                // with only their own bytes. They owe no refill notification.
+                if q.refilling >= 2 && len != 0 {
+                    Want::Own(len)
+                } else {
+                    demand = (len, q.refilling, q.bypass_charge);
+                    let probe = q.probe_piece(COMPACT_UPLOAD.get() == Some(&true), len);
+                    q.refilling += 1;
+                    refill.0 = true;
+                    if probe { Want::Probe(len) } else { Want::Arena }
+                }
+            }
+            Err(Want::Arena) if !worker && try_bypass(
+                COMPACT_UPLOAD.get() == Some(&true), q.refilling, len, &mut q.bypass_charge,
+            ) => Want::Bypass(len),
+            Err(want) => {
+                if matches!(want, Want::Arena) {
+                    demand = (len, q.refilling, q.bypass_charge);
+                    q.refilling += 1;
+                    refill.0 = true;
+                }
+                want
+            }
         }
     };
-    let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failed = false;
+    let (mut g, made, mut allocation) = loop {
+        let (made, mut allocation, ready) = allocate_upload(want, sample.as_deref_mut());
+        if let Some(a) = &mut allocation { a.demand = demand; }
+        failed |= made.is_none();
+        if let Some(s) = sample.as_deref_mut() {
+            s.failed = failed;
+        }
+        if failed && len > OWN_UPLOAD {
+            return None;
+        }
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(s), Some(at)) = (sample.as_deref_mut(), ready) {
+            s.relock_us = crate::host::now_us().saturating_sub(at);
+        }
+        let q = g.get_or_insert_with(Queue::default);
+        if refill.0 {
+            // Waiters cannot observe the queue until the cut below (or
+            // allocation failure) is final. Do not wait for spare release.
+            q.finish_refill();
+            refill.0 = false;
+            REFILLED.notify_all();
+        }
+        if !may(q) {
+            drop(g);
+            if made.is_some() && let Some(a) = &mut allocation {
+                DENIED.fetch_add(1, Relaxed);
+                a.outcome = "denied";
+            }
+            release_upload(made, 0, worker, allocation, sample);
+            return None;
+        }
+        // Prefer a concurrent refill. If neither arena is usable, restore
+        // the normal creation path once, without refunding the bypass.
+        if made.is_none() && q.retry_bypass(want) {
+            demand = (len, q.refilling - 1, q.bypass_charge);
+            refill.0 = true;
+            want = Want::Arena;
+            drop(g);
+            continue;
+        }
+        break (g, made, allocation);
+    };
     let q = g.get_or_insert_with(Queue::default);
-    if !may(q) {
+    // Only retain an allocation we know was never installed. In
+    // particular, used == 0 alone is not proof of provenance.
+    let redundant = worker && q.standby.is_none() && matches!(&made, Some(Made::Arena(_)))
+        && q.fits_active(len.next_multiple_of(PLACEMENT));
+    let Ok((cut, mut spare, promoted)) = q.cut(len, made) else {
         drop(g);
-        drop(made);
+        release_upload(None, 0, worker, allocation, sample);
         return None;
+    };
+    if redundant && let Some(Made::Arena(a)) = spare.take() {
+        STANDBY_ID.store(a.id, Relaxed);
+        q.standby = Some(a);
+        if let Some(info) = &mut allocation {
+            info.outcome = "saved";
+        }
+        STANDBY_SAVED.fetch_add(1, Relaxed);
+        if let Some(s) = sample.as_deref_mut() {
+            s.retained_arena = true;
+        }
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    if let Some(s) = sample.as_deref_mut() {
+        s.recovered = failed;
+    }
+    if let (Some(info), Some(Made::Arena(a))) = (&mut allocation, &spare) && info.id == a.id {
+        info.outcome = "discarded";
+    }
+    displaced = spare;
     let r = then(q, cut);
     drop(g);
-    drop(spare);
+    release_upload(displaced, promoted, worker, allocation, sample);
     Some(r)
+}
+
+// One attempt outside QUEUE. Creation and relock timings describe the
+// last attempt. The bypass totals include failures even after recovery.
+fn allocate_upload(
+    want: Want, mut sample: Option<&mut UploadSample>,
+) -> (Option<Made>, Option<Allocation>, Option<u64>) {
+    if matches!(want, Want::Probe(_)) {
+        let start = (sample.is_some() || crate::cardzones::times()).then(crate::host::now_us);
+        let piece = make_upload(want, 0);
+        let end = start.map(|at| {
+            let now = crate::host::now_us();
+            PROBE_US.fetch_add(now.saturating_sub(at), Relaxed);
+            now
+        });
+        if let Some(piece) = piece {
+            PROBE_HITS.fetch_add(1, Relaxed);
+            if let Some(s) = sample {
+                s.new_bytes = s.bytes;
+                s.create_at_us = start.unwrap_or(0);
+                s.create_us = end.unwrap_or(0).saturating_sub(s.create_at_us);
+            }
+            return (Some(piece), None, end);
+        }
+        PROBE_MISSES.fetch_add(1, Relaxed);
+        // No new wait or extra ticket. Normal fallback outside QUEUE.
+        return allocate_upload(Want::Arena, sample);
+    }
+    let shared = matches!(want, Want::Arena);
+    let len = match want { Want::Arena => ARENA, Want::Own(n) | Want::Bypass(n) | Want::Probe(n) => n };
+    let overflow = !shared && len <= OWN_UPLOAD;
+    let id = if shared { NEXT_ARENA.fetch_add(1, Relaxed) } else { 0 };
+    let create = sample.as_deref_mut().map(|s| {
+        s.new_bytes = len;
+        s.create_at_us = crate::host::now_us();
+        s.create_at_us
+    });
+    let create = create.or_else(|| ((shared || overflow) && crate::cardzones::times()).then(crate::host::now_us));
+    let made = make_upload(want, id);
+    let ready = create.map(|at| {
+        let end = crate::host::now_us();
+        if let Some(s) = sample.as_deref_mut() { s.create_us = end.saturating_sub(at); }
+        end
+    });
+    if overflow {
+        if matches!(want, Want::Bypass(_)) {
+            BYPASS_CALLS.fetch_add(1, Relaxed);
+            if made.is_none() {
+                BYPASS_FAILED.fetch_add(1, Relaxed);
+            }
+            BYPASS_BYTES.fetch_add(len, Relaxed);
+            if let Some((at, end)) = create.zip(ready) {
+                BYPASS_US.fetch_add(end.saturating_sub(at), Relaxed);
+            }
+        }
+        OVERFLOW_CALLS.fetch_add(1, Relaxed);
+        OVERFLOW_BYTES.fetch_add(len, Relaxed);
+        if made.is_none() {
+            OVERFLOW_FAILED.fetch_add(1, Relaxed);
+        }
+        if let Some((at, end)) = create.zip(ready) {
+            OVERFLOW_US.fetch_add(end.saturating_sub(at), Relaxed);
+        }
+    }
+    let allocation = shared.then(|| {
+        let (at, us) = create.zip(ready).map_or((0, 0), |(at, end)| (at, end.saturating_sub(at)));
+        let outcome = if made.is_some() {
+            CREATED.fetch_add(1, Relaxed);
+            "active"
+        } else {
+            CREATE_FAILED.fetch_add(1, Relaxed);
+            "failed"
+        };
+        Allocation { id, at, us, outcome, demand: (0, 0, 0) }
+    });
+    (made, allocation, ready)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -1403,12 +2048,54 @@ const WATCH_FRAMES: u64 = 8;
 const WATCH_MOST: usize = 256;
 
 /// The starts of the entries whose last read lacked levels ([`filled_watch`]).
-static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static LACKING: Mutex<IncompleteLevels> = Mutex::new(IncompleteLevels {
+    addresses: BTreeSet::new(),
+    after: None,
+});
+
+struct IncompleteLevels {
+    addresses: BTreeSet<u64>,
+    after: Option<u64>,
+}
+
+impl IncompleteLevels {
+    // A persistent prefix of incomplete uploads must not starve later
+    // addresses. Keep the same budget and order for a single batch.
+    fn batch(&mut self) -> Vec<u64> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if self.addresses.len() <= WATCH_MOST {
+            self.after = None;
+            return self.addresses.iter().copied().collect();
+        }
+        let batch: Vec<_> = match self.after {
+            Some(key) => self.addresses.range((Excluded(key), Unbounded))
+                .chain(self.addresses.range(..=key)).take(WATCH_MOST).copied().collect(),
+            None => self.addresses.iter().take(WATCH_MOST).copied().collect(),
+        };
+        self.after = batch.last().copied();
+        batch
+    }
+}
+
+#[test]
+fn incomplete_levels_revisit_the_tail_even_if_the_cursor_was_removed() {
+    let mut pending = IncompleteLevels { addresses: (0..=WATCH_MOST as u64).collect(), after: None };
+    pending.addresses.insert(u64::MAX);
+    let first = pending.batch();
+    assert_eq!(first.len(), WATCH_MOST);
+    pending.addresses.remove(first.last().unwrap());
+    let second = pending.batch();
+    assert_eq!(&second[..3], &[WATCH_MOST as u64, u64::MAX, 0]);
+    assert_eq!(second.into_iter().collect::<BTreeSet<_>>().len(), WATCH_MOST);
+    pending.addresses.remove(&u64::MAX);
+    assert_eq!(pending.batch(), pending.addresses.iter().copied().collect::<Vec<_>>());
+}
+
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+fn lacking() -> std::sync::MutexGuard<'static, IncompleteLevels> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1421,7 +2108,7 @@ fn filled_read(late: &Late, before: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
     let now = late.hosted.present.load(Relaxed);
     if now != held {
-        lacking().insert(late.address);
+        lacking().addresses.insert(late.address);
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
@@ -1455,7 +2142,7 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = lacking().batch();
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -1490,7 +2177,7 @@ fn filled_watch() {
     if !done.is_empty() {
         let mut l = lacking();
         for address in done {
-            l.remove(&address);
+            l.addresses.remove(&address);
         }
     }
 }
@@ -1832,6 +2519,99 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);
     with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
+}
+
+/// A matching publication, not evidence of a retained SRV's final words.
+/// base and held are title levels (host origin and first upload respectively).
+/// host_first is the adjusted host level, before any descriptor-specific fixes.
+/// ready is the producer flag, never a test for GPU completion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelMipSnapshot {
+    pub(crate) handle: u64,
+    pub(crate) serial: u64,
+    pub(crate) requested: u32,
+    pub(crate) host_first: u32,
+    pub(crate) base: u32,
+    pub(crate) held: u32,
+    pub(crate) ready: bool,
+    pub(crate) generation: Option<usize>,
+    pub(crate) published_frame: u64,
+    pub(crate) first_send: u64,
+    pub(crate) pending: usize,
+    pub(crate) levels: u32,
+}
+
+static PIXEL_BUSY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pixel_busy() -> u64 {
+    PIXEL_BUSY.swap(0, Relaxed)
+}
+
+/// Only after the pixel sampler selected a candidate. The closure compares
+/// the retained resource in place. It must not acquire locks or re-enter.
+pub(crate) fn pixel_mip_snapshot(
+    view: &crate::descriptor::View,
+    matches: impl FnOnce(&ID3D12Resource) -> bool,
+) -> Option<PixelMipSnapshot> {
+    if !crate::cardzones::times() { return None; }
+    pixel_publication(&REGISTRY, view, |hosted| hosted.made().is_some_and(matches))
+}
+
+fn pixel_publication(
+    registry: &Mutex<Option<Registry>>,
+    view: &View,
+    retained: impl FnOnce(&Hosted) -> bool,
+) -> Option<PixelMipSnapshot> {
+    let View::Placed(false, resource, desc) = view else { return None };
+    let handle = address(desc);
+    const TEXTURE_2D: u32 = 3;
+    if resource[0] != TEXTURE_2D || !matches!(desc[1], 4 | 5)
+        || !crate::mips::is_handle(handle) || handle == crate::mips::HANDLE
+    {
+        return None;
+    }
+    let key = crate::resource::placed_desc_key(resource);
+    let Ok(guard) = registry.try_lock() else {
+        PIXEL_BUSY.fetch_add(1, Relaxed);
+        return None;
+    };
+    let r = guard.as_ref()?;
+    let e = r.entries.get(&handle)?;
+    if e.key != key || e.kind != LEVELS || e.serial == 0 || e.hosted.kind != MIP_HANDLE
+        || !retained(&e.hosted)
+    {
+        return None;
+    }
+    // Handles never go through the placed-memory reader. NEVER_READ
+    // makes shown_from identical for either setting, without initializing
+    // filled_on or querying the device. Decline any other path.
+    let (base, held) = e.shape.levels();
+    let levels = e.shape.levels;
+    if e.hosted.present.load(Relaxed) != NEVER_READ || e.first != held
+        || u32::from(e.hosted.desc.MipLevels) != levels
+    {
+        return None;
+    }
+    let (requested, host_first) = pixel_levels(desc, base, held, levels)?;
+    let serial = e.serial;
+    let generation = r.late_publications.iter().flatten()
+        .find_map(|&(h, s, g)| ((h, s) == (handle, serial)).then_some(g));
+    Some(PixelMipSnapshot {
+        handle, serial, requested, host_first, base, held, ready: e.hosted.ready(), generation,
+        published_frame: e.frame, first_send: e.hosted.sent.load(Relaxed),
+        pending: r.waiting.get(&handle).map_or(0, |v| v.len()), levels,
+    })
+}
+
+fn pixel_levels(desc: &[u32; 16], base: u32, held: u32, levels: u32) -> Option<(u32, u32)> {
+    let requested = crate::resource::first_mip(desc);
+    let end = base.checked_add(levels)?;
+    if held < base || held >= end || requested != desc[4] || requested >= end {
+        return None;
+    }
+    let mut words: [u32; 10] = desc[..10].try_into().ok()?;
+    if held > 0 && !from_level(&mut words, base, held, levels) { return None; }
+    Some((requested, words[4]))
 }
 
 /// The host texture and view description for a record of the registry's
@@ -2335,10 +3115,29 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if entry.watch.0.get() != 0 && texture.texture.is_ok() {
                 let reached = entry.watch.reached(for_draw);
                 if reached & 1 != 0 {
-                    observe_age(1, entry.frame);
-                    crate::pager::late::visible(address);
+                    let age = observe_age(1, entry.frame);
+                    let generation = crate::pager::late::visible(address);
+                    // Keep one sample. Prefer a confirmed admission match;
+                    // otherwise retain the oldest first view as before.
+                    if (age >= 5 || generation.is_some()) && matches!(desc[1], 4 | 5)
+                        && r.late_view.as_ref().is_none_or(|v| {
+                            (generation.is_some(), age) > (v.generation.is_some(), v.age)
+                        })
+                        && let Ok((_, words)) = &texture.texture
+                    {
+                        r.late_view = Some(LateView {
+                            generation, frame: entry.frame.saturating_add(age), age, serial: entry.serial,
+                            address, slot: handle, requested: desc[4], first: entry.first,
+                            base: entry.shape.base, held: entry.shape.held, host_first: words[4], for_draw,
+                        });
+                    }
                 }
-                if reached & 2 != 0 { observe_age(2, entry.frame); }
+                if reached & 2 != 0 {
+                    observe_age(2, entry.frame);
+                    crate::pager::late::bound(address, || {
+                        (entry.first, entry.shape.base, entry.shape.held, entry.hosted.ready())
+                    });
+                }
             }
             r.show(handle, view, &texture, same_address);
         }
@@ -2880,10 +3679,17 @@ pub(crate) fn handle_released(handle: u64) {
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+pub(crate) fn handle_shows(
+    handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>,
+    generation: Option<usize>,
+) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
+        if let Some(generation) = generation {
+            r.late_publications[r.late_next] = Some((handle, serial, generation));
+            r.late_next = (r.late_next + 1) % r.late_publications.len();
+        }
         let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
@@ -3020,8 +3826,8 @@ pub(crate) fn slots_showing_batch(addresses: &[u64], slots: &mut Vec<u64>) {
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-    upload_then(len, |_| true, |_, cut| cut)
+pub(crate) fn upload_memory(len: u64, worker: bool, sample: Option<&mut UploadSample>) -> Option<Cut> {
+    cut_upload(len, |_| true, |_, cut| cut, worker, sample)
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries
@@ -3037,7 +3843,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    with_registry(|r| {
+    // A queued upload may own the last reference to a displaced arena.
+    // Defer its Release until both the queue and registry have unlocked.
+    let mut retired = Vec::new();
+    let removed = with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
             r.remove_entry(*a);
@@ -3065,9 +3874,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
+                    Bytes::Read(Some((buffer, _))) => retired.push(buffer),
+                    Bytes::Read(None) | Bytes::Waiting | Bytes::Reading => {}
                 }
+                freed += p.late.charge.load(Relaxed);
+                p.late.charge.store(CANCELLED_UPLOAD, Relaxed);
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
@@ -3076,7 +3887,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.unbind.extend(unbind);
         });
         gone.len() as u64
-    })
+    });
+    drop(retired);
+    removed
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
@@ -3731,7 +4544,7 @@ fn feed_made(
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -4009,20 +4822,38 @@ impl Upload {
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    pub(crate) fn copies(
+        &self,
+    ) -> Option<(&ID3D12Resource, impl ExactSizeIterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
-        let copies = f
-            .parts
-            .iter()
-            .zip(&f.subresources)
-            .map(|(p, &sub)| {
-                let mut footprint = p.footprint;
-                footprint.Offset += offset;
-                (sub, footprint)
-            })
-            .collect();
-        Some((buffer, copies))
+        Some((buffer, f.copies_at(*offset)))
+    }
+}
+
+impl Footprints {
+    fn copies_at(&self, offset: u64) -> impl ExactSizeIterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_ {
+        self.parts.iter().zip(&self.subresources).map(move |(p, &sub)| {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            (sub, footprint)
+        })
+    }
+}
+
+#[test]
+fn copy_iterator_preserves_order_and_does_not_accumulate_offsets() {
+    let part = |offset| crate::texture::Part {
+        mip: 0, slice: 0, rows: 1,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() },
+    };
+    let f = Footprints { parts: vec![part(0), part(512)], subresources: vec![7, 2], total: 1024 };
+    for base in [1024, 512] {
+        let mut it = f.copies_at(base);
+        assert_eq!(it.len(), 2);
+        assert_eq!(it.next().map(|(s, p)| (s, p.Offset)), Some((7, base)));
+        assert_eq!(it.next().map(|(s, p)| (s, p.Offset)), Some((2, base + 512)));
+        assert_eq!(it.len(), 0);
     }
 }
 
@@ -4094,7 +4925,7 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset))) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
         if let Some((_, _, shape)) = &from
@@ -5372,6 +6203,9 @@ mod filled_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) use drain_snapshot_tests::hosted as test_hosted;
+
 /// `Host::mips_send` publishes every drained exchange ([`handles_sent`])
 /// and only then takes one snapshot of the slots showing the handles
 /// ([`slots_showing_batch`]). A slot judged before the publication is noted
@@ -5410,10 +6244,10 @@ mod drain_snapshot_tests {
         })
     }
 
-    fn hosted() -> Arc<Hosted> {
+    pub(crate) fn hosted() -> Arc<Hosted> {
         Arc::new(Hosted {
             desc: Default::default(),
-            title: [0; 14],
+            depth_unordered: false,
             made: once_cell::sync::OnceCell::new(),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
@@ -5441,6 +6275,107 @@ mod drain_snapshot_tests {
             #[cfg(feature = "diagnostics")]
             chain: Default::default(),
         }
+    }
+
+    #[test]
+    fn pixel_levels_keep_host_origin_separate_from_the_first_upload() {
+        let mut d = [0; 16];
+        d[1] = 4;
+        d[5] = u32::MAX;
+        assert_eq!(pixel_levels(&d, 0, 0, 5), Some((0, 0)));
+        assert_eq!(pixel_levels(&d, 2, 2, 3), Some((0, 0)));
+        assert_eq!(pixel_levels(&d, 0, 2, 5), Some((0, 2)));
+        d[1] = 5;
+        d[4] = 4;
+        assert_eq!(pixel_levels(&d, 2, 2, 3), Some((4, 2)));
+        assert_eq!(pixel_levels(&d, 2, 2, 2), None);
+        assert_eq!(pixel_levels(&d, 1, 0, 4), None);
+        assert_eq!(pixel_levels(&d, 0, 0, 0), None);
+        assert_eq!(pixel_levels(&d, u32::MAX, u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn pixel_publication_rejects_contention_and_recycled_identity() {
+        let handle = crate::mips::HANDLE | (1 << 24);
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        let mut d = [0; 16];
+        d[1] = 4;
+        d[5] = 1;
+        d[10] = handle as u32;
+        d[11] = (handle >> 32) as u32;
+        let view = View::Placed(false, resource, d);
+        let registry = Mutex::new(None);
+        assert!(pixel_publication(&registry, &view, |_| unreachable!()).is_none());
+        let mut backing = hosted();
+        Arc::get_mut(&mut backing).unwrap().desc.MipLevels = 1;
+        let mut e = entry(&backing);
+        e.key = resource;
+        e.serial = 7;
+        let mut r = Registry::default();
+        r.entries.insert(handle, e);
+        r.late_publications[0] = Some((handle, 7, 91));
+        r.late_publications[1] = Some((handle + 1, 7, 93));
+        {
+            let mut guard = registry.lock().unwrap();
+            *guard = Some(r);
+            assert!(pixel_publication(&registry, &view, |_| unreachable!()).is_none());
+        }
+        let made = |h: &Hosted| h.made().is_some();
+        assert!(pixel_publication(&registry, &view, made).is_none());
+        assert!(backing.made.set(None).is_ok());
+        assert!(pixel_publication(&registry, &view, made).is_none());
+        resource[4] = 8;
+        let other = View::Placed(false, resource, d);
+        assert!(pixel_publication(&registry, &other, |_| unreachable!()).is_none());
+        assert!(pixel_publication(&registry, &view, |_| false).is_none());
+
+        // Stand in for a COM identity match, without constructing a device.
+        let retained = |h: &Hosted| std::ptr::eq(h, backing.as_ref());
+        let first = pixel_publication(&registry, &view, retained).unwrap();
+        assert_eq!((first.handle, first.serial, first.generation), (handle, 7, Some(91)));
+        assert!(!first.ready);
+        backing.drained();
+        let ready = pixel_publication(&registry, &view, retained).unwrap();
+        assert!(ready.ready);
+        assert_eq!(first.generation, ready.generation);
+        assert_eq!((ready.requested, ready.host_first, ready.base, ready.held), (0, 0, 0, 0));
+        backing.present.store(NONE_THERE, Relaxed);
+        assert!(pixel_publication(&registry, &view, retained).is_none());
+        backing.present.store(NEVER_READ, Relaxed);
+        {
+            let mut guard = registry.lock().unwrap();
+            let r = guard.as_mut().unwrap();
+            r.entries.get_mut(&handle).unwrap().serial = 8;
+        }
+        let next = pixel_publication(&registry, &view, retained).unwrap();
+        assert_eq!((next.serial, next.generation), (8, None));
+        let mut other = hosted();
+        Arc::get_mut(&mut other).unwrap().desc.MipLevels = 1;
+        {
+            let mut guard = registry.lock().unwrap();
+            let r = guard.as_mut().unwrap();
+            let mut pending = entry(&other);
+            pending.key = r.entries[&handle].key;
+            pending.serial = 9;
+            r.waiting.insert(handle, vec![pending]);
+            r.late_publications[2] = Some((handle, 9, 92));
+        }
+        let still_current = pixel_publication(&registry, &view, retained).unwrap();
+        assert_eq!((still_current.generation, still_current.pending), (None, 1));
+        {
+            let mut guard = registry.lock().unwrap();
+            let r = guard.as_mut().unwrap();
+            // Promote the waiting entry under the same lock. No GPU or
+            // diagnostic counters in this local registry fixture.
+            let pending = r.waiting.remove(&handle).unwrap().pop().unwrap();
+            r.entries.insert(handle, pending).unwrap().hosted.leave();
+        }
+        assert!(pixel_publication(&registry, &view, retained).is_none());
+        let current = |h: &Hosted| std::ptr::eq(h, other.as_ref());
+        assert_eq!(pixel_publication(&registry, &view, current).unwrap().generation, Some(92));
+        registry.lock().unwrap().as_mut().unwrap().remove_entry(handle);
+        assert!(pixel_publication(&registry, &view, |_| unreachable!()).is_none());
     }
 
     /// Handles of their own for each use (the registry is the process's).

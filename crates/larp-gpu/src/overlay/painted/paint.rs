@@ -19,9 +19,9 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Vespera Vice Noir palette (sRGB 0..255): obsidian black + Vice pink & purple.
-pub(super) const O_WHITE: [u8; 3] = [248, 242, 252];
-pub(super) const O_LABEL: [u8; 3] = [196, 152, 214];
-pub(super) const O_CYAN: [u8; 3] = [255, 86, 174];
-pub(super) const O_AMBER: [u8; 3] = [255, 198, 92];
-pub(super) const O_CORAL: [u8; 3] = [255, 78, 114];
+// Vespera's evening palette (sRGB 0..255), as the launcher's: ivory, amber, coral.
+pub(super) const O_WHITE: [u8; 3] = [255, 248, 241];
+pub(super) const O_LABEL: [u8; 3] = [214, 208, 222];
+pub(super) const O_GLOW: [u8; 3] = [255, 188, 141];
+pub(super) const O_AMBER: [u8; 3] = [255, 183, 77];
+pub(super) const O_CORAL: [u8; 3] = [255, 122, 112];

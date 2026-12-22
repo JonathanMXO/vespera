@@ -46,7 +46,9 @@
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
 //!   the GPU (a physical chunk) never share a page. Prefer an exact hole
-//!   in the lowest page of the smallest fitting run class, then first fit.
+//!   in the lowest page of the smallest fitting run class, then the
+//!   narrowest fitting hole on that page on the 6 GB reuse profile
+//!   (lowest slot for ties). Other profiles retain first fit after exact.
 //! - A map with a page count (`small_pages`, the trim of its last virtual
 //!   chunk) gives back all of that chunk but its first slots: its page
 //!   becomes a small page whose first `small_pages` slots stay handed out.
@@ -58,7 +60,9 @@
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
 //! sets `g_mem_stream_starved`, except when the new blocks fit and all small chunks fit
-//! in already charged pages on the 6 GB NVIDIA profile. A new small page is refused when the
+//! in already charged pages on the 6 GB NVIDIA profile. Two small chunks
+//! may also share the remaining budget with one already charged page.
+//! A new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
@@ -201,41 +205,203 @@ static STUCK_LOANS: AtomicU64 = AtomicU64::new(0);
 
 /// The maps whose blocks are refused now, by their address and estimate:
 /// the frames of their first and latest refusal ([`Waits::refused`]).
-static STUCK: Mutex<Waits> = Mutex::new(Waits { maps: [(0, 0, 0); 8] });
+static STUCK: Mutex<Waits> = Mutex::new(Waits::new());
 
-/// A few maps' waits: (key, first frame refused, latest frame refused), the
-/// key 0 where none. The title retries the same map (its address and
-/// estimate) until it is admitted.
+/// Keep both fields for lending. A mixed key may collide, particularly
+/// once the estimate no longer fits in 32 bits.
+type WaitKey = u128;
+
+/// Eight active waits. The keys outside the array select a turn,
+/// never an age. Zero is vacant (a map's address is nonzero).
 struct Waits {
-    maps: [(u64, u64, u64); 8],
+    maps: [(WaitKey, u64, u64); 8],
+    round: u64,
+    cursor: WaitKey,
+    candidate: WaitKey,
+    turn: WaitKey,
+    retried: bool,
+    deferred: bool,
+    // Zero until full, then a conservative membership mask of the
+    // eight occupied keys. A collision only costs the exact lookup.
+    full_mask: u64,
+    // Diagnostics only. A collision loses evidence, never grants credit.
+    evicted: [(WaitKey, u64); 32],
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Excluded {
+    OtherTurn,
+    Protected, // chosen, but no occupant could yield yet
+}
+
+type LoanCheck = (u64, bool, Option<Excluded>);
+
 impl Waits {
-    /// A map refused at `frame`: the frames it has waited, 0 the first time
-    /// or after a gap of [`STUCK_GAP`] (the oldest one's place taken).
-    fn refused(&mut self, key: u64, frame: u64) -> u64 {
-        if let Some(m) = self.maps.iter_mut().find(|m| m.0 == key) {
+    const fn new() -> Self {
+        Self {
+            maps: [(0, 0, 0); 8], round: 0, cursor: 0, candidate: 0, turn: 0,
+            retried: false, deferred: false, full_mask: 0,
+            evicted: [(0, 0); 32],
+        }
+    }
+
+    fn victim(&mut self, key: WaitKey) -> &mut (WaitKey, u64) {
+        let mixed = key as u64 ^ ((key >> 64) as u64).rotate_left(32);
+        let slot = mixed.wrapping_mul(0x9e3779b97f4a7c15) >> 59;
+        &mut self.evicted[slot as usize]
+    }
+
+    fn take_eviction(&mut self, key: WaitKey, frame: u64) -> bool {
+        let entry = self.victim(key);
+        if entry.0 != key { return false }
+        let (_, last) = std::mem::take(entry);
+        frame.saturating_sub(last) <= STUCK_GAP
+    }
+
+    // A loan commonly succeeds exactly at STUCK_FRAMES. Its place then
+    // becomes vacant without ever reaching the eviction path. Include
+    // those vacancies in the cyclic order, even on repeated passes.
+    fn advance(&mut self, frame: u64) {
+        if self.round == frame { return }
+        if frame.checked_sub(self.round) != Some(1) {
+            self.turn = 0;
+        } else if self.turn == 0 || !self.retried {
+            // A missing winner can defer the last vacancy for one frame
+            // only. Do not pass an unclaimed reservation to another key.
+            self.turn = if self.deferred { 0 } else { self.candidate };
+        }
+        self.round = frame;
+        self.retried = false;
+        self.deferred = false;
+        self.candidate = 0;
+    }
+
+    fn rotate(&mut self, key: WaitKey, frame: u64) -> Result<usize, Excluded> {
+        if self.turn == key {
+            if self.retried { return Err(Excluded::Protected) }
+            self.retried = true;
+            // Yield only after a real retry at loan age. The first
+            // eligible frame itself is protected, including repeat passes.
+            if let Some((slot, _)) = self.maps.iter().enumerate()
+                .filter(|(_, m)| m.2.saturating_sub(m.1) >= STUCK_FRAMES
+                    && frame.saturating_sub(m.1) > STUCK_FRAMES)
+                .min_by_key(|(_, m)| m.1)
+            {
+                return Ok(slot);
+            }
+            return Err(Excluded::Protected);
+        }
+        Err(self.nominate(key))
+    }
+
+    fn nominate(&mut self, key: WaitKey) -> Excluded {
+        // Rank even those arriving before this frame's winner from
+        // the same point as those arriving after it.
+        let after = if self.turn == 0 { self.cursor } else { self.turn };
+        let rank = |k| (k <= after, k);
+        if self.candidate == 0 || rank(key) < rank(self.candidate) {
+            self.candidate = key;
+        }
+        Excluded::OtherTurn
+    }
+
+    /// A refused map starts at zero, including on rotation or after
+    /// more than STUCK_GAP frames without a retry.
+    #[cfg(test)]
+    fn refused(&mut self, key: WaitKey, frame: u64) -> u64 {
+        self.track(key, frame).unwrap_or(0)
+    }
+
+    fn key_bit(key: WaitKey) -> u64 {
+        // Mix the map address and the size in pages, including aligned keys.
+        let folded = (key as u64) ^ ((key >> 80) as u64);
+        1u64 << (folded.wrapping_mul(0x9e3779b97f4a7c15) >> 58)
+    }
+
+    // Err: this retry was considered, but did not occupy a place.
+    // Ok(0): an actual wait started or was revisited on its first frame.
+    fn track(&mut self, key: WaitKey, frame: u64) -> Result<u64, Excluded> {
+        if frame != self.round { self.full_mask = 0; }
+        // Both identities were absent on the first miss. Insertion and
+        // admission clear them, and a released slot clears the mask. Nothing
+        // here remembers a budget decision or a failed page search.
+        if self.full_mask != 0 && key != 0 {
+            if self.turn == key && self.retried {
+                return Err(Excluded::Protected);
+            }
+            if self.candidate == key && self.turn != key {
+                return Err(Excluded::OtherTurn);
+            }
+        }
+        if (self.full_mask == 0 || self.full_mask & Self::key_bit(key) != 0)
+            && let Some(m) = self.maps.iter_mut().find(|m| m.0 == key)
+        {
             if frame.saturating_sub(m.2) > STUCK_GAP {
                 m.1 = frame;
             }
             m.2 = frame;
-            return frame.saturating_sub(m.1);
+            return Ok(frame.saturating_sub(m.1));
         }
-        let oldest = self.maps.iter_mut().min_by_key(|m| if m.0 == 0 { 0 } else { m.2 + 1 }).expect("eight places");
-        *oldest = (key, frame, frame);
-        0
+        self.advance(frame);
+        let slot = self.place(key, frame)?;
+        if self.candidate == key { self.candidate = 0; }
+        if self.turn == key {
+            self.cursor = key;
+            self.turn = 0;
+            self.deferred = false;
+        }
+        let (lost, _, last) = self.maps[slot];
+        self.maps[slot] = (key, frame, frame);
+        if self.full_mask != 0 {
+            // Rotation may replace one key. Don't clear a shared bit.
+            self.full_mask |= Self::key_bit(key);
+        }
+        if lost != 0 && crate::cardzones::times() && frame.saturating_sub(last) <= STUCK_GAP {
+            *self.victim(lost) = (lost, last);
+        }
+        Ok(0)
+    }
+
+    fn place(&mut self, key: WaitKey, frame: u64) -> Result<usize, Excluded> {
+        if self.full_mask != 0 { return self.rotate(key, frame); }
+        let (slot, oldest) = self.maps.iter().enumerate()
+            .min_by_key(|(_, m)| (m.0 != 0, m.2)).expect("eight places");
+        // Protect the previous frame too: this key may simply have
+        // arrived before the other eight this time.
+        if oldest.0 != 0 && frame.saturating_sub(oldest.2) <= 1 {
+            self.full_mask = self.maps.iter().fold(0, |mask, m| mask | Self::key_bit(m.0));
+            return self.rotate(key, frame);
+        } else if self.turn != 0 && self.turn != key && !self.maps.iter().enumerate()
+            .any(|(i, m)| i != slot && (m.0 == 0 || frame.saturating_sub(m.2) > 1))
+        {
+            // Keep at most one opening for a retry. No credit, memory
+            // or loan is given until the winning key actually returns.
+            self.deferred = true;
+            return Err(self.nominate(key));
+        }
+        Ok(slot)
     }
 
     /// A map admitted: its wait is over.
-    fn admitted(&mut self, key: u64) {
+    fn admitted(&mut self, key: WaitKey) {
+        if self.candidate == key { self.candidate = 0; }
+        if self.turn == key {
+            self.turn = 0;
+            self.deferred = false;
+        }
+        if crate::cardzones::times() {
+            let entry = self.victim(key);
+            if entry.0 == key { *entry = (0, 0); }
+        }
         if let Some(m) = self.maps.iter_mut().find(|m| m.0 == key) {
             *m = (0, 0, 0);
+            self.full_mask = 0;
         }
     }
 }
 
-fn stuck_key(map: usize, total: u64) -> u64 {
-    ((map as u64) ^ total.rotate_left(32)).max(1)
+fn stuck_key(map: usize, total: u64) -> WaitKey {
+    (u128::from(total) << 64) | map as u128
 }
 
 /// The budget a stuck map of `asked` bytes raises the pool's to, with `used`
@@ -673,16 +839,18 @@ impl Locked {
     /// pause: true where it has been refused for [`STUCK_FRAMES`] and the
     /// budget is raised to fit it ([`stuck_loan`]). Nothing with the title's
     /// own budget standing, or in the pause (its own loan, [`Locked::lend`]).
-    fn lend_stuck(&self, map: usize, asked: u64) -> bool {
-        self.lend_stuck_at(map, asked, crate::frame::current())
-    }
-
-    fn lend_stuck_at(&self, map: usize, asked: u64, frame: u64) -> bool {
+    fn lend_stuck(&self, map: usize, asked: u64, frame: u64, check: &mut Option<LoanCheck>) -> bool {
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 || self.streaming_pause() {
             return false;
         }
-        let waited = STUCK.lock().unwrap_or_else(|e| e.into_inner()).refused(stuck_key(map, asked), frame);
+        let key = stuck_key(map, asked);
+        let mut waits = STUCK.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = crate::cardzones::times() && waits.take_eviction(key, frame);
+        let tracked = waits.track(key, frame);
+        let waited = tracked.unwrap_or(0);
+        drop(waits);
+        *check = Some((waited, evicted, tracked.err()));
         if waited < STUCK_FRAMES {
             return false;
         }
@@ -693,6 +861,7 @@ impl Locked {
         self.set_budget(to);
         let loans = STUCK_LOANS.fetch_add(1, Relaxed) + 1;
         tracing::info!(
+            frame, sample_us = crate::host::now_us(),
             waited_frames = waited,
             asked_kb = asked >> 10,
             budget_mb = to >> 20,
@@ -750,7 +919,9 @@ impl Locked {
     /// back to the lowered one with the use ([`repaid`]).
     fn settle(&self) -> Pause {
         // Diagnostics only: where the pause byte changes (`pausewatch`).
-        pausewatch::look(self.pause_byte(), crate::frame::current());
+        if pausewatch::enabled() {
+            pausewatch::look(self.pause_byte(), crate::frame::current());
+        }
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 {
             return Pause::Off;
@@ -903,10 +1074,32 @@ fn first_fit(used: u16, n: u32) -> Option<u32> {
 // A run of exactly n has a single valid start, with no neighbouring
 // start on either side. Consume it before cutting up a wider hole.
 fn fit_slot(used: u16, n: u32) -> Option<u32> {
+    choose_slot(used, n, true)
+}
+
+fn choose_slot(used: u16, n: u32, compact: bool) -> Option<u32> {
     let starts = run_starts(used, n);
     let exact = starts & !(starts << 1 | starts >> 1);
-    let choices = if exact != 0 { exact } else { starts };
-    (choices != 0).then(|| choices.trailing_zeros())
+    if exact != 0 { return Some(exact.trailing_zeros()); }
+    if !compact || (starts & !(starts << 1)).count_ones() <= 1 {
+        return (starts != 0).then(|| starts.trailing_zeros());
+    }
+    // Each group of k starts represents a hole of width n+k-1.
+    // Only inspect this page. Widen before skipping a full 16-bit group.
+    let mut groups = u32::from(starts);
+    let mut best = None;
+    let mut shortest = u32::MAX;
+    while groups != 0 {
+        let at = groups.trailing_zeros();
+        let len = (groups >> at).trailing_ones();
+        if len < shortest {
+            best = Some(at);
+            shortest = len;
+            if len == 2 { break; }
+        }
+        groups &= u32::MAX << (at + len);
+    }
+    best
 }
 #[test]
 fn bitmap_runs_match_first_fit_for_every_small_page() {
@@ -916,12 +1109,11 @@ fn bitmap_runs_match_first_fit_for_every_small_page() {
             let mask = ((1u32 << n) - 1) as u16;
             let expected = (0..=16 - n).find(|&at| used & (mask << at) == 0);
             assert_eq!(first_fit(used, n), expected);
-            let exact = (0..=16 - n).find(|&at| {
-                used & (mask << at) == 0
-                    && (at == 0 || used & (1 << (at - 1)) != 0)
-                    && (at + n == 16 || used & (1 << (at + n)) != 0)
-            });
-            assert_eq!(fit_slot(used, n), exact.or(expected));
+            let narrowest = (0..=16 - n)
+                .filter(|&at| used & (mask << at) == 0
+                    && (at == 0 || used & (1 << (at - 1)) != 0))
+                .min_by_key(|&at| (used >> at).trailing_zeros().min(16 - at));
+            assert_eq!(fit_slot(used, n), narrowest);
             if expected.is_some() { best = n as usize; }
         }
         assert_eq!(longest_free(used), best);
@@ -1203,11 +1395,14 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = longest_free(s.used);
+        self.index_run(page, s.gpu, longest_free(s.used), on);
+    }
+
+    fn index_run(&mut self, page: u32, gpu: bool, run: usize, on: bool) {
         if run == 0 {
             return;
         }
-        let class = usize::from(s.gpu);
+        let class = usize::from(gpu);
         let set = &mut self.runs[class][run];
         if on {
             set.insert(page);
@@ -1221,10 +1416,15 @@ impl State {
     }
 
     fn set_small(&mut self, page: u32, s: Small) {
+        let run = longest_free(s.used);
         if let Some(old) = self.small.insert(page, s) {
-            self.index(page, old, false);
+            let prior = longest_free(old.used);
+            // The detailed bitmap above changed, but this index only
+            // stores the page number under its class and longest run.
+            if old.gpu == s.gpu && prior == run { return; }
+            self.index_run(page, old.gpu, prior, false);
         }
-        self.index(page, s, true);
+        self.index_run(page, s.gpu, run, true);
     }
 
     /// The lowest page in the smallest fitting free-run bucket (best fit),
@@ -1287,7 +1487,8 @@ impl State {
         if n <= 15 {
             if let Some(page) = self.existing_page(n, gpu) {
                 let mut s = self.small[&page];
-                let slot = fit_slot(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot = choose_slot(s.used, n, REUSE_AT_LIMIT.load(Relaxed))
+                    .expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1376,8 +1577,8 @@ impl State {
             self.set_small(page, s);
             return;
         }
-        self.index(page, self.small[&page], false);
-        self.small.remove(&page);
+        let old = self.small.remove(&page).expect("a live page was just validated");
+        self.index(page, old, false);
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
@@ -1414,10 +1615,52 @@ static RETRIES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 // Paired with RETRIES under Locked. A recycled slot gets a new context
 // only on rejection. A direct admission with a different tag leaves it intact.
 static INITIAL: [AtomicU32; RETRIES.len()] = [const { AtomicU32::new(0) }; RETRIES.len()];
-static PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PROGRESS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+// Under Locked. Only read after retry_stamp matched the current sample.
+static LAST_RETRY_FRAME: [AtomicU32; RETRIES.len()] = [const { AtomicU32::new(0) }; RETRIES.len()];
 // The reason of a sampled map's latest refusal ([`refusal_code`]), beside
 // RETRIES under Locked; read when the map is admitted after a long wait.
 static LAST_REFUSAL: [AtomicU8; RETRIES.len()] = [const { AtomicU8::new(0) }; RETRIES.len()];
+// Only touched for the same sampled slot under the pager lock.
+static LOAN_PEAK: [AtomicU64; RETRIES.len()] = [const { AtomicU64::new(0) }; RETRIES.len()];
+// Same sample and lock as LOAN_PEAK. Last eligible rejection frame (low
+// 32 bits), distinct frames and short resets (16 bits each). The sample
+// lasts at most 1800 frames. Never consulted for admission or lending.
+static LOAN_HISTORY: [AtomicU64; RETRIES.len()] = [const { AtomicU64::new(0) }; RETRIES.len()];
+// Count first eligible attempts without a place separately. Repeated
+// passes in a frame are not more waiting frames. Low half: all
+// exclusions. High half: subset chosen but unable to rotate.
+static OUTSIDE: [AtomicU32; RETRIES.len()] = [const { AtomicU32::new(0) }; RETRIES.len()];
+// Under Locked, only for the current sampled refusal history.
+const EVICTED: u8 = 1;
+const HANDOUT_FAILED: u8 = 2;
+static RETRY_FLAGS: [AtomicU8; RETRIES.len()] = [const { AtomicU8::new(0) }; RETRIES.len()];
+
+fn loan_history(old: u64, frame: u32, waited: Option<u64>) -> u64 {
+    let Some(waited) = waited else { return old };
+    let frames = (old >> 32) as u16;
+    let gap = frame.wrapping_sub(old as u32);
+    if frames != 0 && gap == 0 {
+        return old;
+    }
+    let reset = frames != 0 && u64::from(gap) <= STUCK_GAP && waited == 0;
+    let resets = ((old >> 48) as u16).saturating_add(u16::from(reset));
+    (u64::from(resets) << 48) | (u64::from(frames.saturating_add(1)) << 32) | u64::from(frame)
+}
+
+#[test]
+fn loan_history_separates_silence_from_a_short_reset() {
+    let first = loan_history(0, 0, Some(0));
+    assert_eq!(first >> 32, 1);
+    assert_eq!(loan_history(first, 0, Some(0)), first);
+    assert_eq!(loan_history(first, 8, None), first);
+    let reset = loan_history(first, 60, Some(0));
+    assert_eq!(reset >> 32, (1 << 16) | 2);
+    assert_eq!(loan_history(reset, 121, Some(0)) >> 32, (1 << 16) | 3);
+    let wrap = loan_history(0, u32::MAX, Some(0));
+    assert_eq!(loan_history(wrap, 0, Some(1)) >> 32, 2);
+}
+
 static SHORT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 // Lock-free mirror of the global `State::populated` bitmasks, initialized to
 // all-ones (conservative: falls through to `STATE`) until synced under `Locked`.
@@ -1445,6 +1688,25 @@ fn populated_fits(virtuals: usize, physicals: usize, size: impl Fn(usize) -> u64
     }
     let Some(m) = slots(size(1)) else { return false };
     POPULATED[usize::from(virtuals <= 1)].load(Relaxed) >> m != 0
+}
+
+// A pair estimated at two pages with room for just one. If the first
+// chunk already fits, the second can cost at most one page. Otherwise
+// a fresh page for the first leaves the second's existing run intact.
+// The mirror is only a filter. Repeat with the locked occupancy before
+// allocating anything. Never count a retained prefix or a block here.
+fn fits_one_page(
+    virtuals: usize, bytes: [u64; 2], has: impl Fn(u32, bool) -> bool,
+) -> bool {
+    if bytes.iter().any(|&s| !(1..=15 * SLOT as u64).contains(&s)) {
+        return false;
+    }
+    has(slots_for(bytes[0]), virtuals == 0) || has(slots_for(bytes[1]), virtuals <= 1)
+}
+
+fn single_run(count: usize, blocks: u64, slots: u32) -> Option<u32> {
+    (count == 1 && blocks == 0 && (1..=15 * SLOT as u32).contains(&slots))
+        .then_some(slots / SLOT as u32)
 }
 
 // Shortfall of the title's conservative estimate at first observed
@@ -1523,8 +1785,22 @@ pub(crate) fn scenes_frame() {
 
 /// Successful address-based storage reads only. A read may cover just
 /// part of the sampled chunk; this is not a whole-resource ready signal.
-pub fn read_completed(at: usize, len: usize) {
-    late::note(at, len, None);
+pub fn read_completed(at: usize, len: usize, lane: u64, seq: u64) {
+    late::read(at, len, lane, seq);
+}
+
+/// First published status covering the sampled read on this lane.
+pub fn read_status(lane: u64, seq: u64, ok: bool) {
+    late::status(lane, seq, ok);
+}
+
+fn retry_slot(map: usize, total: u64, slots: u32, counts: (usize, usize)) -> Option<(usize, u32)> {
+    if !crate::cardzones::times() { return None; }
+    let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
+        ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
+    let hash = ((map as u64) ^ shape).wrapping_mul(0x9e3779b97f4a7c15);
+    if hash >> 58 != 0 { return None; }
+    Some((((hash >> 46) & 4095) as usize, ((hash >> 14) as u32).max(1)))
 }
 
 #[inline]
@@ -1539,30 +1815,51 @@ fn progress(
     counts: (usize, usize),
     refusal: Option<(u64, usize)>,
     pause: u8,
-) -> Option<(u32, u8, u8)> {
+    loan_check: Option<LoanCheck>,
+) -> Option<(u32, u8, u8, Option<u64>, u64, u8, u32)> {
     let accepted = refusal.is_none();
-    if !crate::cardzones::times() { return None; }
-    let shape = total.rotate_left(23) ^ u64::from(slots).rotate_left(9)
-        ^ ((counts.0 as u64) << 48) ^ ((counts.1 as u64) << 56);
-    let hash = ((map as u64) ^ shape).wrapping_mul(0x9e3779b97f4a7c15);
-    if hash >> 58 != 0 { return None; }
-    let slot = ((hash >> 46) & 4095) as usize;
+    let (slot, tag) = retry_slot(map, total, slots, counts)?;
+    let loan_age = loan_check.map(|c| c.0);
     let cell = &RETRIES[slot];
-    let tag = ((hash >> 14) as u32).max(1);
     let previous = cell.load(Relaxed);
     let frame = crate::frame::current() as u32;
     let (next, age) = retry_stamp(previous, tag, frame, accepted);
     if next != previous { cell.store(next, Relaxed); }
     if !accepted {
+        if age.is_none() {
+            RETRY_FLAGS[slot].store(0, Relaxed);
+            OUTSIDE[slot].store(0, Relaxed);
+        } else if matches!(loan_check, Some((0, true, _))) {
+            RETRY_FLAGS[slot].fetch_or(EVICTED, Relaxed);
+        }
         pausewatch::sample_refused(slot, frame, pause, age.is_none());
+        let old = LOAN_HISTORY[slot].load(Relaxed);
+        let history = loan_history(if age.is_none() { 0 } else { old }, frame, loan_age);
+        if (age.is_none() || history != old) && let Some((_, _, Some(why))) = loan_check {
+            // At most 1801 distinct tokens per history, under Locked.
+            let delta = if matches!(why, Excluded::Protected) { 0x10001 } else { 1 };
+            OUTSIDE[slot].store(OUTSIDE[slot].load(Relaxed).wrapping_add(delta), Relaxed);
+        }
+        if history != old {
+            LOAN_HISTORY[slot].store(history, Relaxed);
+        }
+        // Encode age + 1 so a skipped loan check differs from frame zero.
+        let value = loan_age.map_or(0, |n| n.saturating_add(1));
+        if age.is_none() {
+            LOAN_PEAK[slot].store(value, Relaxed);
+        } else if value > LOAN_PEAK[slot].load(Relaxed) {
+            LOAN_PEAK[slot].store(value, Relaxed);
+        }
     }
     let counter = match (accepted, age) {
         (false, None) => 0,
+        (false, Some(_)) if LAST_RETRY_FRAME[slot].load(Relaxed) == frame => 6,
         (false, Some(_)) => 1,
         (true, None) => 2,
         (true, Some(_)) => 3,
     };
     if let Some((_, reason)) = refusal {
+        if counter != 6 { LAST_RETRY_FRAME[slot].store(frame, Relaxed); }
         LAST_REFUSAL[slot].store(refusal_code(reason), Relaxed);
     }
     if age.is_none() && let Some((bytes, _)) = refusal {
@@ -1575,7 +1872,9 @@ fn progress(
         PROGRESS[4 + usize::from(accepted)].fetch_max(peak, Relaxed);
     }
     age.filter(|&frames| accepted && frames >= 30)
-        .map(|frames| (frames, LAST_REFUSAL[slot].load(Relaxed), pausewatch::sample_seen(slot)))
+        .map(|frames| (frames, LAST_REFUSAL[slot].load(Relaxed), pausewatch::sample_seen(slot),
+            LOAN_PEAK[slot].load(Relaxed).checked_sub(1), LOAN_HISTORY[slot].load(Relaxed),
+            RETRY_FLAGS[slot].load(Relaxed), OUTSIDE[slot].load(Relaxed)))
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1625,7 +1924,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     // A map whose blocks find no room, refused long enough, is lent it
     // (module comment, **A stuck map**).
-    if over && blocks > budget.saturating_sub(used) && t.lend_stuck(map as usize, total) {
+    let mut loan_check = None;
+    if over && blocks > budget.saturating_sub(used)
+        && t.lend_stuck(map as usize, total, crate::frame::current(), &mut loan_check)
+    {
         over = false;
     }
     let budget = t.budget();
@@ -1642,7 +1944,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // Never wait on STATE for a request that would otherwise fail.
         let reject = |reason| {
             t.starve();
-            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some((used.wrapping_add(total) - budget, reason)), pause);
+            let _ = progress(map as usize, total, slots, (virtuals, physicals), Some((used.wrapping_add(total) - budget, reason)), pause, loan_check);
             count_rejection(reason, total, &REFUSALS_BY_SIZE, &FRAME);
             pausewatch::refused(pause);
             false
@@ -1660,17 +1962,34 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
         // Do not extend reuse to maps with a retained prefix.
         // SAFETY: the header contains the small-page count at +2.
-        if (mixed || virtuals == 2 || physicals == 2) && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
+        if count == 2 && unsafe { map.add(2).cast::<u16>().read_unaligned() } != 0 {
             return reject(OVER_POLICY);
         }
         let check_physicals = if mixed { 0 } else { physicals };
-        if !populated_fits(virtuals, check_physicals, size) {
+        let one_page = !mixed && count == 2 && room >= PAGE as u64
+            && total == 2 * PAGE as u64;
+        // A single small chunk was already rounded under the title lock.
+        // Reuse only its size. Read both live occupancy masks as before.
+        let single = single_run(count, blocks, slots);
+        let fits = if let Some(n) = single {
+            POPULATED[usize::from(virtuals == 0)].load(Relaxed) >> n != 0
+        } else if one_page {
+            fits_one_page(virtuals, [size(0), size(1)], |n, gpu| POPULATED[usize::from(gpu)].load(Relaxed) >> n != 0)
+        } else {
+            populated_fits(virtuals, check_physicals, size)
+        };
+        if !fits {
             return reject(OVER_RUN);
         }
         let Ok(g) = STATE.try_lock() else { return reject(OVER_BUSY) };
         if !g.as_ref().is_some_and(|st| {
-            sync_populated(st);
-            st.fits_charged(virtuals, check_physicals, size)
+            if let Some(n) = single {
+                st.has_run(n, virtuals == 0)
+            } else if one_page {
+                fits_one_page(virtuals, [size(0), size(1)], |n, gpu| st.has_run(n, gpu))
+            } else {
+                st.fits_charged(virtuals, check_physicals, size)
+            }
         }) {
             return reject(OVER_RUN);
         }
@@ -1684,11 +2003,20 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     };
     let mut done = 0;
+    let mut pending_blocks = blocks;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu, blocks)
+            // 61,441 bytes round to one block in the estimate but use
+            // sixteen slots here. slots charges that page immediately.
+            // Only reserve the remaining blocks, including any later
+            // full-slot chunks, until their own hand-out.
+            if s == BIG - 1 {
+                let Some(remaining) = pending_blocks.checked_sub(PAGE as u64) else { break };
+                pending_blocks = remaining;
+            }
+            st.slots(&t, slots_for(s), gpu, pending_blocks)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1716,6 +2044,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // stays lent.
         t.unlend(before);
         t.settle();
+        // Keep allocation failures separate from budget refusals. Only
+        // annotate a matching wait that had already started.
+        if let Some((slot, tag)) = retry_slot(map as usize, total, slots, (virtuals, physicals))
+            && (RETRIES[slot].load(Relaxed) >> 32) as u32 == tag
+        {
+            RETRY_FLAGS[slot].fetch_or(HANDOUT_FAILED, Relaxed);
+        }
         add(REFUSED_MAPS, 1);
         return false;
     }
@@ -1733,7 +2068,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
     }
-    if over {
+    if over && blocks == 0 && t.used() != used {
+        debug_assert_eq!(used + PAGE as u64, t.used());
+        debug_assert!(t.used() <= budget);
+        add(PAIR_ONE_PAGE, 1);
+    } else if over {
         debug_assert_eq!(used + blocks, t.used());
         if blocks > 0 {
             add(HEADER_FITS, 1);
@@ -1742,23 +2081,44 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         counter.fetch_add(1, Relaxed);
     }
     t.peak();
-    if let Some((waited, refusal, pause_refused)) = progress(map as usize, total, slots, (virtuals, physicals), None, pause)
-        && let Some(i) = (0..count).max_by_key(|&i| size(i))
-    {
+    let watch = |waited: u32, mut shape: late::Shape| {
+        let Some(i) = (0..count).max_by_key(|&i| size(i)) else { return };
         // SAFETY: the selected chunk is in this live map. All destination
         // fields have been initialized by the successful hand-out above.
         let start = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
-        let shape = late::Shape {
-            virtuals: virtuals as u8,
-            physicals: physicals as u8,
-            gpu: i >= virtuals,
-            estimate: total,
+        shape.virtuals = virtuals as u8;
+        shape.physicals = physicals as u8;
+        shape.gpu = i >= virtuals;
+        shape.estimate = total;
+        late::begin(start, size(i) as usize, waited, shape);
+    };
+    if let Some((waited, refusal, pause_refused, loan_peak, history, flags, outside)) =
+        progress(map as usize, total, slots, (virtuals, physicals), None, pause, loan_check)
+    {
+        watch(waited, late::Shape {
             room: budget.saturating_sub(used),
             refusal,
             pause_refused,
             pause_admitted: pause,
-        };
-        late::begin(start, size(i) as usize, waited, shape);
+            loan_peak,
+            loan_granted_age: loan_check.map(|c| c.0),
+            loan_evicted: flags & EVICTED != 0,
+            handout_failed: flags & HANDOUT_FAILED != 0,
+            loan_outside_frames: outside as u16,
+            loan_protected_frames: (outside >> 16) as u16,
+            loan_frames: (history >> 32) as u16,
+            loan_short_resets: (history >> 48) as u16,
+            ..Default::default()
+        });
+    } else if let Some((age, _, _)) = loan_check
+        && age >= STUCK_FRAMES && total >= 1 << 20 && crate::cardzones::times()
+        && late::active() == 0
+        && let Some(end) = scenewatch::claim_loan(crate::frame::current())
+    {
+        // A loan can succeed before the sampled 30-frame threshold.
+        watch(0, late::Shape {
+            end_frame: Some(end), loan_granted_age: Some(age), ..Default::default()
+        });
     }
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
@@ -1934,7 +2294,8 @@ const OVER_POLICY: usize = 32;
 const OVER_BUSY: usize = 33;
 const OVER_RUN: usize = 34;
 const HEADER_FITS: usize = 35;
-const COUNTS: usize = 36;
+const PAIR_ONE_PAGE: usize = 36;
+const COUNTS: usize = 37;
 
 // Sum of rounded large chunks in a single request, before the small
 // header estimate. Retry counts are not counts of distinct textures.
@@ -1966,14 +2327,22 @@ fn count_rejection(reason: usize, bytes: u64, bins: &[AtomicU64; BIN_COUNT], cou
     }
 }
 
-fn collect_rejections(bins: &[AtomicU64; BIN_COUNT], counts: &mut [u64; COUNTS]) {
+// Recover the one- and two-page no-run counts from existing bins. No
+// extra increments on the refusal path. These are estimates, not gaps.
+fn collect_rejections(bins: &[AtomicU64; BIN_COUNT], counts: &mut [u64; COUNTS]) -> [u64; 2] {
+    let mut small = [0; 2];
     for (i, bin) in bins.iter().enumerate() {
         if bin.load(Relaxed) == 0 { continue; }
         let n = bin.swap(0, Relaxed);
         let bytes = (i % BIN_PAGES + 1) * PAGE;
-        counts[OVER_BLOCK + i / BIN_PAGES] += n;
+        let reason = OVER_BLOCK + i / BIN_PAGES;
+        counts[reason] += n;
+        if reason == OVER_RUN && i % BIN_PAGES < 2 {
+            small[i % BIN_PAGES] = n;
+        }
         counts[REFUSED_BUDGET_BYTES] = counts[REFUSED_BUDGET_BYTES].wrapping_add(n.wrapping_mul(bytes as u64));
     }
+    small
 }
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -2137,16 +2506,17 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
-    collect_rejections(&REFUSALS_BY_SIZE, &mut n);
+    let [no_run_64k, no_run_128k] = collect_rejections(&REFUSALS_BY_SIZE, &mut n);
     if crate::cardzones::times() {
         late::report();
-        let [first, repeat, direct, recovered, retry_peak, admit_peak] =
+        let [first, later_frame, direct, recovered, retry_peak, admit_peak, same_frame] =
             PROGRESS.each_ref().map(|c| c.swap(0, Relaxed));
+        let repeat = later_frame + same_frame;
         let [short64k, short1m, short8m, short200m, larger] = SHORT.each_ref().map(|c| c.swap(0, Relaxed));
         if first | repeat | direct | recovered | short64k | short1m | short8m | short200m | larger | retry_peak | admit_peak != 0 {
             let (retry_age, retry_initial_gap_pages, retry_estimate_pages) = delay_fields(retry_peak);
             let (admit_age, admit_initial_gap_pages, admit_estimate_pages) = delay_fields(admit_peak);
-            tracing::info!(frame = crate::frame::current(), first, repeat, direct, recovered,
+            tracing::info!(frame = crate::frame::current(), first, repeat, same_frame, later_frame, direct, recovered,
                 short64k, short1m, short8m, short200m, larger,
                 retry_age, admit_age, retry_initial_gap_pages, retry_estimate_pages,
                 admit_initial_gap_pages, admit_estimate_pages, "stream map progress, sampled 1/64 by address and shape, ages in frames");
@@ -2178,22 +2548,26 @@ pub(crate) fn line(frames: f64) {
     }
     if crate::cardzones::times() {
         let s = scenewatch::window();
-        if !s.is_empty() {
+        let play = scenewatch::play_window();
+        if !s.is_empty() || play != [0; 8] {
             tracing::info!(frame = crate::frame::current(), starts = s.starts, forced_starts = s.forced_starts,
+                play_loading_entered = play[0], play_loading_first_seen = play[1], play_loading_resumed = play[2],
+                play_loading_cleared = play[3], play_loading_ended = play[4], play_loading_left = play[5],
+                play_loading_lost = play[6], play_loading_suppressed = play[7],
                 started_loading = s.started_loading, longest_ready_wait_ms = s.longest_ready_wait_ms,
                 holds = s.holds, holds_let_go = s.holds_let_go, longest_hold_ms = s.longest_hold_ms,
                 section_steps = s.section_steps, section_steps_late = s.section_steps_late,
                 ends = s.ends, ends_unresolved = s.ends_unresolved,
-                "cutscenes per window: starts out of the wait for what a scene needs (forced past the title's 10 s, \
-                 with an event still loading), holds of a playing scene for late data (let go past 5 s), steps to \
-                 another section (past 5 s), ends (before the scene resolved)");
+                "cutscenes per window: starts are exits from 4 to 5/6, play_loading tracks state 6 with the \
+                 loading flag set, holds are changes of a playing scene's hold marker, ends are entries into 10");
         }
     }
-    if crate::cardzones::times() && n[OVER_BLOCK..=HEADER_FITS].iter().any(|&x| x != 0) {
+    if crate::cardzones::times() && n[OVER_BLOCK..=PAIR_ONE_PAGE].iter().any(|&x| x != 0) {
         let blocks = n[OVER_BLOCK..=OVER_LARGE].iter().sum::<u64>();
         tracing::info!(frame = crate::frame::current(), blocks, policy = n[OVER_POLICY],
             block_64k = n[OVER_BLOCK], block_to_1m = n[OVER_MID], block_above_1m = n[OVER_LARGE],
             busy = n[OVER_BUSY], no_run = n[OVER_RUN], headers_served = n[HEADER_FITS],
+            no_run_64k, no_run_128k, pair_one_page = n[PAIR_ONE_PAGE],
             "stream map budget per window");
     }
     n[REFUSED_BUDGET] += n[OVER_BLOCK..=OVER_RUN].iter().sum::<u64>();
@@ -2383,6 +2757,79 @@ mod tests {
     }
 
     #[test]
+    fn repeated_waits_see_a_release_in_the_same_frame_and_expire_on_a_gap() {
+        let mut waits = Waits::new();
+        for k in 1..=8 { assert!(matches!(waits.track(k, 42), Ok(0))); }
+        assert!(waits.track(9, 42).is_err());
+        assert!(waits.track(10, 42).is_err());
+        waits.admitted(4);
+        assert!(matches!(waits.track(10, 42), Ok(0)));
+        assert!(waits.track(9, 42).is_err());
+        assert!(matches!(waits.track(11, 44), Ok(0)));
+    }
+
+    #[test]
+    fn membership_collisions_still_require_the_exact_occupant() {
+        let mut w = Waits::new();
+        for k in 1..=8 { assert!(matches!(w.track(k, 1), Ok(0))); }
+        let colliding = (9u128..1024).find(|&k| Waits::key_bit(k) == Waits::key_bit(1)).unwrap();
+        assert!(w.track(colliding, 1).is_err());
+        assert_ne!(w.full_mask, 0);
+        assert!(matches!(w.track(1, 1), Ok(0)));
+        assert!(w.track(colliding, 1).is_err());
+        w.admitted(1);
+        assert_eq!(w.full_mask, 0);
+        assert!(matches!(w.track(colliding, 1), Ok(0)));
+        assert!(matches!(w.track(colliding, 2), Ok(1)));
+    }
+
+    #[test]
+    fn rounded_single_run_never_reuses_a_page_decision() {
+        for size in 1..=15 * SLOT as u64 {
+            let rounded = ((size + 4095) & 0xf000) as u32;
+            assert_eq!(single_run(1, 0, rounded), Some(slots_for(size)));
+        }
+        assert_eq!(single_run(1, 0, 0), None);
+        assert_eq!(single_run(1, PAGE as u64, 0), None);
+        assert_eq!(single_run(2, 0, SLOT as u32), None);
+        let n = single_run(1, 0, SLOT as u32).unwrap();
+        let mut state = State::new(0, 512);
+        assert!(!state.has_run(n, true));
+        state.index_run(3, true, 1, true);
+        assert!(state.has_run(n, true));
+        assert!(!state.has_run(n, false));
+        state.index_run(3, true, 1, false);
+        assert!(!state.has_run(n, true));
+    }
+
+    #[test]
+    fn full_turn_retries_still_observe_admission_and_new_rounds() {
+        let mut waits = Waits::new();
+        for key in 1..=8 { assert!(matches!(waits.track(key, 20), Ok(0))); }
+        for _ in 0..2 { assert!(matches!(waits.track(9, 20), Err(Excluded::OtherTurn))); }
+        for _ in 0..2 { assert!(matches!(waits.track(9, 21), Err(Excluded::Protected))); }
+        assert!(matches!(waits.track(10, 21), Err(Excluded::OtherTurn)));
+        waits.admitted(4);
+        assert!(matches!(waits.track(9, 21), Ok(0)));
+        assert!(matches!(waits.track(9, 21), Ok(0)));
+        assert!(matches!(waits.track(10, 21), Err(Excluded::OtherTurn)));
+        waits.admitted(10);
+        assert_eq!(waits.candidate, 0);
+        assert!(matches!(waits.track(10, 24), Ok(0)));
+    }
+
+    #[test]
+    fn one_page_pair_checks_the_correct_class_in_either_order() {
+        let (a, b) = (9 * SLOT as u64, 12 * SLOT as u64);
+        assert!(fits_one_page(1, [a, b], |n, gpu| gpu && n == 12));
+        assert!(fits_one_page(1, [a, b], |n, gpu| !gpu && n == 9));
+        assert!(!fits_one_page(1, [a, b], |n, gpu| gpu && n <= 9));
+        assert!(!fits_one_page(2, [a, b], |_, gpu| gpu));
+        assert!(!fits_one_page(0, [a, b], |_, gpu| !gpu));
+        assert!(!fits_one_page(1, [a, BIG], |_, _| true));
+    }
+
+    #[test]
     fn header_admission_only_charges_the_real_block() {
         let page = PAGE as u64;
         for cpu in [0, 1, 4096, 61440, 61441, BIG, u64::MAX] {
@@ -2433,6 +2880,10 @@ mod tests {
             assert!(!alloc_map(map.as_mut_ptr().cast()));
             assert_eq!(map, original);
             REUSE_AT_LIMIT.store(true, Relaxed);
+            let mut retained_split = original;
+            retained_split[0] |= 1 << 16;
+            assert!(!alloc_map(retained_split.as_mut_ptr().cast()));
+            assert_eq!((retained_split[1], retained_split[3], retained_split[6]), (0, 0, 0));
             map[7] += 1;
             assert!(!alloc_map(map.as_mut_ptr().cast()));
             assert_eq!((map[1], map[3], map[6]), (0, 0, 0));
@@ -2484,6 +2935,23 @@ mod tests {
             assert_eq!(state().as_ref().unwrap().counted, 3 * page);
             free_map(mix.as_mut_ptr().cast());
             assert_eq!(Locked::take().used(), limit - page);
+            // The boundary is estimated as one block but actually charged
+            // as one small page. It must fit exactly once, in either class.
+            for header in [1u64, 0x0100] {
+                let mut full = [header, 0, 0, 0, BIG - 1];
+                assert!(alloc_map(full.as_mut_ptr().cast()));
+                assert_eq!(Locked::take().used(), limit);
+                free_map(full.as_mut_ptr().cast());
+                assert_eq!(Locked::take().used(), limit - page);
+            }
+            let mut pair = [0x0101u64, 0, 0, 0, BIG - 1, 0, 0, page];
+            assert!(!alloc_map(pair.as_mut_ptr().cast()));
+            Locked::take().set_used(limit - 2 * page);
+            assert!(alloc_map(pair.as_mut_ptr().cast()));
+            assert_eq!(Locked::take().used(), limit);
+            free_map(pair.as_mut_ptr().cast());
+            assert_eq!(Locked::take().used(), limit - 2 * page);
+            Locked::take().set_used(limit - page);
         }
         // SAFETY: no outstanding access to the synthetic arena.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
@@ -2500,6 +2968,9 @@ mod tests {
     #[test]
     fn a_small_header_does_not_split_the_only_large_hole() {
         let mut st = State::new(0x100000, 8);
+        // Seven free at 0 and four at 8. No exact hole for three.
+        assert_eq!(choose_slot(0xf080, 3, false), Some(0));
+        assert_eq!(choose_slot(0xf080, 3, true), Some(8));
         // Four free slots at 0, two at 8. Both requests fit without
         // committing a new page only if the header takes the latter.
         for gpu in [false, true] {
@@ -3054,7 +3525,7 @@ mod tests {
     /// budget; the loan is repaid as the use falls.
     #[test]
     fn a_stuck_map_is_lent_its_room_and_repays_it() {
-        let mut w = Waits { maps: [(0, 0, 0); 8] };
+        let mut w = Waits::new();
         assert_eq!(w.refused(7, 100), 0);
         assert_eq!(w.refused(7, 119), 19);
         assert_eq!(w.refused(7, 120), 20);
@@ -3065,11 +3536,28 @@ mod tests {
         w.admitted(7);
         assert_eq!(w.refused(7, 122), 0);
         assert_eq!(w.refused(7, 122 + STUCK_GAP + 1), 0);
-        // Nine maps in eight places: the oldest gives way.
+        // Nine keys in eight places. Check before expiry can hide eviction.
+        let mut full = Waits::new();
         for k in 10..19 {
-            w.refused(k, 300 + k);
+            full.refused(k as WaitKey, 300 + k);
         }
-        assert_eq!(w.refused(10, 400), 0);
+        assert_eq!(full.refused(11, 319), 8);
+        assert_eq!(full.refused(10, 319), 0);
+
+        // Repeated passes in one frame must not evict any of the eight
+        // current waits. The overflow key earns no credit while outside.
+        let mut crowded = Waits::new();
+        for frame in 0..=STUCK_FRAMES {
+            for _ in 0..2 {
+                for key in 1..=8 {
+                    assert_eq!(crowded.refused(key, frame), frame);
+                }
+                assert_eq!(crowded.refused(9, frame), 0);
+            }
+        }
+        crowded.admitted(1);
+        assert_eq!(crowded.refused(9, STUCK_FRAMES), 0);
+        assert_eq!(crowded.refused(9, STUCK_FRAMES + 1), 1);
 
         // The loan: what the map needs, in 64 KiB, within the room.
         let chunk = 5184 << 10;
@@ -3083,10 +3571,10 @@ mod tests {
         let (t, pause, _serial) = loan_title(2600 * MIB, 2600 * MIB, Some(0));
         let map = 0x1234_5000usize;
         STUCK.lock().unwrap().admitted(stuck_key(map, chunk));
-        assert!(!t.lend_stuck_at(map, chunk, 1000));
-        assert!(!t.lend_stuck_at(map, chunk, 1000 + STUCK_FRAMES - 1));
+        assert!(!t.lend_stuck(map, chunk, 1000, &mut None));
+        assert!(!t.lend_stuck(map, chunk, 1000 + STUCK_FRAMES - 1, &mut None));
         assert_eq!(t.budget(), 2600 * MIB);
-        assert!(t.lend_stuck_at(map, chunk, 1000 + STUCK_FRAMES));
+        assert!(t.lend_stuck(map, chunk, 1000 + STUCK_FRAMES, &mut None));
         assert_eq!(t.budget(), 2600 * MIB + chunk);
         t.set_used(2600 * MIB + chunk);
         t.settle();
@@ -3096,7 +3584,7 @@ mod tests {
         assert_eq!(t.budget(), 2600 * MIB);
         // In the streaming pause the pause's own loan decides.
         pause.store(STREAMING_PAUSE, Relaxed);
-        assert!(!t.lend_stuck_at(map, chunk, 1100 + STUCK_FRAMES));
+        assert!(!t.lend_stuck(map, chunk, 1100 + STUCK_FRAMES, &mut None));
         pause.store(0, Relaxed);
         STUCK.lock().unwrap().admitted(stuck_key(map, chunk));
         end_loan_test();

@@ -165,6 +165,13 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
+/// A manual hand-off also invalidates the sample shared by blended views.
+pub(crate) fn reset_manual_motion() {
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    clear_motion();
+    *latch = (0, 0, 0, 0);
+}
+
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
@@ -258,7 +265,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
-        unsafe {
+        let (dh, dp) = unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
@@ -278,13 +285,21 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
-        }
+            (dh, dp)
+        };
+        crate::modules::gameinput::observe_look(dh, dp);
     });
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: same table contract. Preserve the wheel's previous fallback.
+    unsafe { hud_visibility(base, entries, count, hash) }.unwrap_or(false)
+}
+
+// Missing or unrecognised components cannot certify a hidden shop or pause.
+unsafe fn hud_visibility(base: usize, entries: u64, count: usize, hash: u32) -> Option<bool> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -299,27 +314,27 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                 unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
                     if !ptr_ok(comp) {
-                        return false;
+                        return None;
                     }
                     let vtbl = (comp as *const u64).read_unaligned();
                     if !ptr_ok(vtbl)
                         || ((vtbl + 0x28) as *const u64).read_unaligned()
                             != (base + HUD_STD_STATE_VFN) as u64
                     {
-                        return false;
+                        return None;
                     }
                     if ((comp + 0x3a) as *const u8).read() != 2
                         || ((comp + 0x38) as *const u16).read_unaligned() != 0
                     {
-                        return false;
+                        return Some(false);
                     }
                     let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
+                    return Some((vis & 2) != 0 || (vis & 1) == 0);
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
@@ -334,6 +349,65 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         let entries = ((mgr + 0x20) as *const u64).read_unaligned();
         let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PauseProbe {
+    pub system: u8,
+    pub frontend: bool,
+    pub user: bool,
+    pub menu: bool,
+    pub hud: Option<bool>,
+    pub issue: Option<&'static str>,
+}
+
+impl PauseProbe {
+    pub fn paused(self) -> bool {
+        self.system == 1 || self.user || self.menu
+    }
+
+    pub fn danger(self) -> Option<&'static str> {
+        match self.issue {
+            Some("HUD table" | "pause component" | "shop component") | None => None,
+            other => other,
+        }
+    }
+}
+
+/// # Safety
+/// The validated 1.0.2.1 image is mapped at base.
+pub(crate) unsafe fn pause_visible(base: usize) -> PauseProbe {
+    // SAFETY: same globals, table and component checks as the wheel poll.
+    unsafe {
+        let mut p = PauseProbe {
+            system: *((base + SYS_PAUSE) as *const u8),
+            frontend: *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0,
+            user: *((base + USER_PAUSE) as *const u8) != 0,
+            menu: *((base + MENU_PAUSE) as *const u8) != 0,
+            ..Default::default()
+        };
+        // Kind 1 coincides with MENU in the trace. It is a pause signal,
+        // never evidence of the selected item. Reject streaming and mixed reasons.
+        p.issue = if p.system & !1 != 0 {
+            Some("system pause")
+        } else if !ptr_ok(((base + LOCAL_PLAYER) as *const u64).read_unaligned()) {
+            Some("no player")
+        } else if p.frontend && !p.paused() {
+            Some("other frontend")
+        } else if let Some((entries, count)) = hud_table(base) {
+            match hud_visibility(base, entries, count, HUD_SHOP_MENU) {
+                Some(true) => Some("shop"),
+                None => Some("shop component"),
+                Some(false) => {
+                    p.hud = hud_visibility(base, entries, count, HUD_PAUSE_MENU);
+                    p.hud.is_none().then_some("pause component")
+                }
+            }
+        } else {
+            Some("HUD table")
+        };
+        p
     }
 }
 

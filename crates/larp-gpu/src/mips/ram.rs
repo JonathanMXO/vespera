@@ -68,8 +68,37 @@ pub(super) fn ceiling(value: Option<&str>) -> u64 {
     (mb << 20) / SLAB * SLAB
 }
 
-/// The submission that recorded a park; 0 until it is recorded.
-pub(crate) type Recorded = Arc<AtomicU64>;
+/// The submission number starts at zero. Only the number changes after
+/// placement. All offsets have already been adjusted for the slab.
+pub(crate) struct ParkPlan {
+    number: AtomicU64,
+    pub(super) regions: Vec<super::Region>,
+}
+
+impl ParkPlan {
+    pub(crate) fn store(&self, number: u64, order: std::sync::atomic::Ordering) {
+        self.number.store(number, order);
+    }
+}
+
+pub(crate) type Recorded = Arc<ParkPlan>;
+
+#[test]
+fn queued_restores_keep_the_same_regions_after_retirement() {
+    let plan = Arc::new(ParkPlan {
+        number: AtomicU64::new(0),
+        regions: vec![(7, Default::default()), (1, Default::default())],
+    });
+    let park = super::Copies::Parked(plan.clone());
+    let restore = super::Copies::Parked(plan.clone());
+    assert_eq!(park.as_ptr(), restore.as_ptr());
+    assert_eq!(plan.number.load(Relaxed), 0);
+    plan.store(9, Relaxed);
+    assert_eq!(plan.number.load(Relaxed), 9);
+    drop(plan);
+    drop(park);
+    assert_eq!((&restore).into_iter().map(|p| p.0).collect::<Vec<_>>(), [7, 1]);
+}
 
 /// A parked texture.
 struct Entry {
@@ -78,8 +107,6 @@ struct Entry {
     turn: u64,
     key: [u32; 14],
     desc: D3D12_RESOURCE_DESC,
-    /// Per subresource, its footprint in the slab.
-    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
     bytes: u64,
     recorded: Recorded,
 }
@@ -125,15 +152,6 @@ static NOT_YET: AtomicU64 = AtomicU64::new(0);
 static NO_ROOM: AtomicU64 = AtomicU64::new(0);
 static PC_FREE_MB: AtomicU64 = AtomicU64::new(0);
 static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
-/// The slabs' buffers, for `Host::mips_send` to know a restore's source.
-static SLABS: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
-
-/// Whether `buffer` is a slab of the ring.
-pub(crate) fn is_slab(buffer: &ID3D12Resource) -> bool {
-    use windows::core::Interface;
-    let raw = buffer.as_raw() as usize;
-    SLABS.read().unwrap_or_else(|e| e.into_inner()).contains(&raw)
-}
 
 /// The window's counts: parked, parked MB, skipped past the frame's bound,
 /// restored, restored MB, forgotten (a slab entered again), asked before
@@ -207,13 +225,20 @@ impl Ram {
         })
     }
 
-    /// A slab more, if the PC has memory to spare.
-    fn make_slab(&mut self, frame: u64) -> bool {
+    fn room_for_slab(&mut self, frame: u64) -> bool {
         if self.refused || self.no_room_frame == Some(frame) {
             return false;
         }
         if !pc_has_room() {
             self.no_room_frame = Some(frame);
+            return false;
+        }
+        true
+    }
+
+    /// Recheck just before allocating. Only negative probes are cached.
+    fn make_slab(&mut self, frame: u64) -> bool {
+        if !self.room_for_slab(frame) {
             return false;
         }
         let Some(host) = crate::host::host() else { return false };
@@ -252,8 +277,6 @@ impl Ram {
         };
         crate::host::name(&buffer, || "parked mip textures".into());
         crate::made::at("parked mip textures", SLAB);
-        use windows::core::Interface;
-        SLABS.write().unwrap_or_else(|e| e.into_inner()).push(buffer.as_raw() as usize);
         SLAB_BYTES.fetch_add(SLAB, Relaxed);
         self.slabs.push(Slab { buffer, turn: 0 });
         true
@@ -266,14 +289,20 @@ impl Ram {
         if most == 0 || hosted.made().is_none() || self.entries.contains_key(&name) {
             return None;
         }
-        if self.slabs.is_empty() && (self.refused || self.no_room_frame == Some(frame)) {
+        // With no slab to wrap into, reject before allocating footprint
+        // arrays or querying D3D12. Existing slabs stay usable under pressure.
+        if self.slabs.is_empty() && !self.room_for_slab(frame) {
             NO_ROOM.fetch_add(1, Relaxed);
             return None;
         }
-        let (mut copies, len) = footprints(hosted.desc())?;
         if self.frame.0 != frame {
             self.frame = (frame, 0, 0);
         }
+        if self.frame.1 >= PARK_BYTES_A_FRAME || self.frame.2 >= PARK_COPIES_A_FRAME {
+            SKIPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        let (mut copies, len) = footprints(hosted.desc())?;
         let subs = copies.len();
         if self.frame.1 + len > PARK_BYTES_A_FRAME || self.frame.2 + subs > PARK_COPIES_A_FRAME {
             SKIPPED.fetch_add(1, Relaxed);
@@ -301,20 +330,21 @@ impl Ram {
             footprint.Offset += at.1;
         }
         self.record_placement(at, len, copies.len());
-        let recorded = Recorded::default();
+        let recorded = Arc::new(ParkPlan { number: AtomicU64::new(0), regions: copies });
         let buffer = self.slabs[at.0].buffer.clone();
         self.entries.insert(name, Entry {
             slab: at.0,
             turn: self.slabs[at.0].turn,
             key,
             desc: *hosted.desc(),
-            copies: copies.clone(),
             bytes: len,
             recorded: recorded.clone(),
         });
         PARKED.fetch_add(1, Relaxed);
         PARKED_KIB.fetch_add(len >> 10, Relaxed);
-        Some(super::Op::Park { from: hosted.clone(), buffer, copies, recorded })
+        Some(super::Op::Park {
+            from: hosted.clone(), buffer, copies: super::Copies::Parked(recorded.clone()), recorded,
+        })
     }
 
     fn record_placement(&mut self, at: (usize, u64), len: u64, subs: usize) {
@@ -333,14 +363,17 @@ impl Ram {
         if e.key != *key || !same(&e.desc, into.desc()) || self.slabs[e.slab].turn != e.turn {
             return None;
         }
-        let recorded = e.recorded.load(Relaxed);
+        let recorded = e.recorded.number.load(Relaxed);
         if recorded == 0 || crate::host::finished() < recorded {
             NOT_YET.fetch_add(1, Relaxed);
             return None;
         }
         RESTORED.fetch_add(1, Relaxed);
         RESTORED_KIB.fetch_add(e.bytes >> 10, Relaxed);
-        Some(super::Op::Upload { into: into.clone(), buffer: self.slabs[e.slab].buffer.clone(), copies: e.copies.clone() })
+        Some(super::Op::Upload {
+            into: into.clone(), buffer: self.slabs[e.slab].buffer.clone(),
+            copies: super::Copies::Parked(e.recorded.clone()), from_slab: true,
+        })
     }
 }
 

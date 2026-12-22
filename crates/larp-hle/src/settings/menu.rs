@@ -5,6 +5,8 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -178,6 +180,95 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// The window that asks before the game restarts or ends, while it shows.
+    exit: Option<Exit>,
+}
+
+/// The window that asks before leaving (`super::look::show_exit` draws it).
+struct Exit {
+    /// The choice picked, of `super::look::EXITS`.
+    at: usize,
+    /// Since when it is held.
+    since: Option<Instant>,
+    drawn: Instant,
+}
+
+/// How long a choice is held before it is done: no second question, and nothing by a slip.
+const EXIT_HOLD: Duration = Duration::from_millis(700);
+const EXIT_REDRAW: Duration = Duration::from_millis(40);
+/// Input was last polled this long ago at most for the title to be able to answer the window.
+const POLLED: Duration = Duration::from_millis(700);
+
+/// The title window was asked to close and the question is to be shown at the next poll, or is.
+static EXIT_ASKED: AtomicBool = AtomicBool::new(false);
+static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The player closes the title's window: true if the game asks first. False (the window closes as
+/// it always did) if it asked already, or if the title no longer reads its input, as when it hangs.
+pub fn ask_before_close() -> bool {
+    let polled = *LAST_POLL.lock().unwrap_or_else(|e| e.into_inner());
+    polled.is_some_and(|t| t.elapsed() < POLLED) && !EXIT_ASKED.swap(true, Ordering::AcqRel)
+}
+
+/// Shows the question with the choice `at` picked.
+pub(super) fn ask_exit(s: &mut State, at: usize) {
+    s.menu.note = None;
+    if !super::look::show_exit(s, at, 0.0) {
+        // It cannot be painted: what was asked for is done, as before there was a question.
+        leave(s, if at == 1 { "restart" } else { "launcher" });
+        return;
+    }
+    EXIT_ASKED.store(true, Ordering::Release);
+    super::set_menu_open(true);
+    s.menu.exit = Some(Exit { at, since: None, drawn: Instant::now() });
+}
+
+/// Takes the question away: back to the menu if it was open, else to the game.
+fn unask(s: &mut State) {
+    s.menu.exit = None;
+    EXIT_ASKED.store(false, Ordering::Release);
+    if s.menu.open {
+        show(s);
+    } else {
+        close(s);
+    }
+}
+
+fn leave(s: &mut State, how: &str) {
+    let done = match how {
+        "restart" => super::extra::restart(),
+        how => {
+            super::extra::quit_to(how == "launcher");
+            true
+        }
+    };
+    if !done {
+        s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
+        unask(s);
+    }
+}
+
+/// One poll of the question; what it did, if a choice was held for long enough.
+fn exit_step(e: &mut Exit, pressed: u32, held: u32, now: Instant) -> Option<&'static str> {
+    use super::look::EXITS;
+    let to = match pressed & (UP | DOWN) {
+        UP => (e.at + EXITS.len() - 1) % EXITS.len(),
+        DOWN => (e.at + 1) % EXITS.len(),
+        _ => e.at,
+    };
+    if to != e.at {
+        (e.at, e.since) = (to, None);
+        return None;
+    }
+    if pressed & BACK != 0 || (pressed & CONFIRM != 0 && e.at == 0) {
+        return Some(EXITS[0]);
+    }
+    if held & CONFIRM == 0 {
+        e.since = None;
+    } else if pressed & CONFIRM != 0 {
+        e.since = Some(now);
+    }
+    e.since.is_some_and(|t| now.saturating_duration_since(t) >= EXIT_HOLD).then_some(EXITS[e.at])
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -207,9 +298,10 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: only if it was chosen in the menu. (Its key is `look`; the
+/// `style` of earlier versions, which had the classic panel as their default, no longer counts.)
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "look").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -228,8 +320,8 @@ pub(super) fn console_fixed() -> bool {
 
 /// The see-through choices of the new look's background, in percent.
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
-pub(super) const SEE_DEFAULT: u8 = 20;
+/// Half of the game shows through, softened.
+pub(super) const SEE_DEFAULT: u8 = 50;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
@@ -251,7 +343,7 @@ pub(super) fn switch_console(s: &mut State) {
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
+    set_value(s, "look", to.then_some("classic"));
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
@@ -370,6 +462,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return false;
     };
     let now = Instant::now();
+    *LAST_POLL.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
@@ -395,6 +488,36 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // The wait can end by the cap with a key still down: remember it as
         // held, so the next poll does not take it for a fresh press.
         s.menu.held = held;
+        return true;
+    }
+    if s.menu.exit.is_none() && EXIT_ASKED.load(Ordering::Acquire) {
+        // Alt+F4 or the window's close button. (A key being rebound is let be.)
+        s.menu.rebind = None;
+        mouse::set_capturing_rebind(false);
+        s.menu.held = held;
+        ask_exit(s, 0);
+        return true;
+    }
+    if let Some(mut e) = s.menu.exit.take() {
+        let pressed = held & !s.menu.held;
+        s.menu.held = held;
+        let before = (e.at, e.since.is_some());
+        match exit_step(&mut e, pressed, held, now) {
+            Some("resume") => unask(s),
+            Some(how) => {
+                s.menu.exit = Some(e);
+                leave(s, how);
+            }
+            None => {
+                let changed = before != (e.at, e.since.is_some());
+                if changed || (e.since.is_some() && now.saturating_duration_since(e.drawn) >= EXIT_REDRAW) {
+                    let part = e.since.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32() / EXIT_HOLD.as_secs_f32());
+                    super::look::show_exit(s, e.at, part);
+                    e.drawn = now;
+                }
+                s.menu.exit = Some(e);
+            }
+        }
         return true;
     }
     // While listening for a keybind press, capture the next keyboard key.
@@ -588,24 +711,9 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
-    // A second Enter on restart or quit, right after the first asked for it, does it.
-    let armed = |s: &State, key: &str| s.menu.note.as_deref() == Some(larp_core::i18n::text(key));
-    let (armed_restart, armed_quit) = (armed(s, "look.restart.again"), armed(s, "look.quit.again"));
     s.menu.note = None;
-    if o == RESTART_ROW && act & CONFIRM != 0 {
-        if !armed_restart {
-            s.menu.note = Some(larp_core::i18n::text("look.restart.again").to_owned());
-        } else if !super::extra::restart() {
-            s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
-        }
-        return;
-    }
-    if o == QUIT_ROW && act & CONFIRM != 0 {
-        if !armed_quit {
-            s.menu.note = Some(larp_core::i18n::text("look.quit.again").to_owned());
-        } else {
-            super::extra::quit();
-        }
+    if (o == RESTART_ROW || o == QUIT_ROW) && act & CONFIRM != 0 {
+        ask_exit(s, if o == RESTART_ROW { 1 } else { 2 });
         return;
     }
     if o == STYLE_ROW && act & CONFIRM != 0 {
@@ -1658,26 +1766,90 @@ mod dialog_cap_tests {
         s
     }
 
-    /// The classic panel's first page starts with restarting and quitting the game, and each asks
-    /// for a second Enter (nothing is done on the first).
+    /// The classic panel's first page starts with restarting and quitting the game, and each opens
+    /// the question first; Escape goes back to the panel.
     #[test]
-    fn the_classic_panel_starts_with_restart_and_quit_and_each_asks_again_first() {
+    fn the_classic_panel_starts_with_restart_and_quit_and_each_asks_first() {
+        let _one = EXIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         install(Menu::default());
         let mut s = take_state();
+        // The new look is the base, whatever an earlier version kept.
+        s.menu.values = Some([("style".to_owned(), "classic".to_owned())].into());
+        assert!(!classic(&s));
+        s.menu.values = Some([("look".to_owned(), "classic".to_owned())].into());
         assert!(classic(&s));
+        s.menu.open = true;
         assert_eq!(on_page(&s, TAB_PICTURE)[..2], [RESTART_ROW, QUIT_ROW]);
         assert!(!on_page(&s, TAB_UNTESTED).contains(&RESTART_ROW));
-        for (row, again) in [(0, "look.restart.again"), (1, "look.quit.again")] {
+        for (row, at) in [(0, 1), (1, 2)] {
             s.menu.page = TAB_PICTURE;
             s.menu.cursor[TAB_PICTURE] = row;
-            s.menu.note = None;
             act_on(&mut s, CONFIRM);
-            assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text(again)));
-            // Moving away and back disarms it.
-            act_on(&mut s, DOWN);
-            act_on(&mut s, UP);
-            assert_eq!(s.menu.note, None);
+            assert_eq!(s.menu.exit.as_ref().map(|e| e.at), Some(at));
+            unask(&mut s);
+            assert!(s.menu.open && s.menu.exit.is_none());
         }
+        EXIT_ASKED.store(false, Ordering::Release);
+        super::super::set_menu_open(false);
+    }
+
+    static EXIT_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_choice_is_done_only_when_held_and_a_press_from_before_does_not_count() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let ask = |at| Exit { at, since: None, drawn: t };
+        let mut e = ask(1);
+        // The Enter that opened it is still down.
+        assert_eq!(exit_step(&mut e, 0, CONFIRM, at(2000)), None);
+        assert_eq!(exit_step(&mut e, 0, 0, at(2010)), None);
+        // Let go too soon.
+        assert_eq!(exit_step(&mut e, CONFIRM, CONFIRM, at(2100)), None);
+        assert_eq!(exit_step(&mut e, 0, CONFIRM, at(2700)), None);
+        assert_eq!(exit_step(&mut e, 0, 0, at(2790)), None);
+        assert_eq!(exit_step(&mut e, 0, 0, at(4000)), None);
+        // Held.
+        assert_eq!(exit_step(&mut e, CONFIRM, CONFIRM, at(5000)), None);
+        assert_eq!(exit_step(&mut e, 0, CONFIRM, at(5699)), None);
+        assert_eq!(exit_step(&mut e, 0, CONFIRM, at(5700)), Some("restart"));
+        // Moving on while it is held starts anew, and only with a new press.
+        let mut e = ask(1);
+        exit_step(&mut e, CONFIRM, CONFIRM, at(0));
+        assert_eq!(exit_step(&mut e, DOWN, CONFIRM | DOWN, at(600)), None);
+        assert_eq!((e.at, exit_step(&mut e, 0, CONFIRM, at(3000))), (2, None));
+        for (from, key, to) in [(0, UP, 3), (3, DOWN, 0), (0, DOWN, 1)] {
+            let mut e = ask(from);
+            exit_step(&mut e, key, key, at(0));
+            assert_eq!(e.at, to);
+        }
+        // Going on needs no holding, and Escape always goes on.
+        assert_eq!(exit_step(&mut ask(0), CONFIRM, CONFIRM, at(0)), Some("resume"));
+        assert_eq!(exit_step(&mut ask(3), BACK, BACK, at(0)), Some("resume"));
+    }
+
+    /// Closing the window asks once; a second time, or with the title not reading its input, it
+    /// closes. Going on gives the game its input back.
+    #[test]
+    fn closing_the_window_asks_once_and_never_traps() {
+        let _one = EXIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        EXIT_ASKED.store(false, Ordering::Release);
+        *LAST_POLL.lock().unwrap() = Instant::now().checked_sub(POLLED * 2);
+        assert!(!ask_before_close(), "a title that hangs closes at once");
+        install(Menu::default());
+        input_with_state(0, 0, &[]);
+        assert!(ask_before_close());
+        assert!(!ask_before_close(), "the second time it closes");
+        assert!(input_with_state(0, 0, &[]));
+        assert!(super::super::state().as_ref().unwrap().menu.exit.is_some());
+        assert!(super::super::menu_open());
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(!super::super::menu_open());
+        assert!(input_with_state(BACK, 0, &[0x1B]), "the Escape that closed it is not the game's");
+        assert!(!input_with_state(0, 0, &[]));
+        assert!(ask_before_close(), "and it can be asked again");
+        EXIT_ASKED.store(false, Ordering::Release);
+        take_state();
     }
 
     /// The wait after the dialog ends at its cap while a key is still down:

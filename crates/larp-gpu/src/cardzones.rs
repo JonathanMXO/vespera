@@ -65,15 +65,17 @@
 //!
 //! The sums (`LARP_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
-//! the frame line is followed by the heaviest forty. Dispatches go under
-//! their program, and with the sums on so do draws, under their pipeline's
-//! programs (not their set of targets, the profiler's coarser zones): a
-//! timestamp wherever the draws change pipeline. Under vkd3d-proton that
+//! the frame line is followed by the heaviest forty. In named phases
+//! release timing groups contiguous draws and contiguous non-focus
+//! dispatches separately. Unscoped and profiler marks retain the original
+//! per-pipeline detail. Under vkd3d-proton a pipeline timestamp
 //! does not end its render pass: a timestamp whose index the list has not
 //! used yet is written inside the open pass, its reset moved to the list's
 //! start (`d3d12_command_list_EndQuery`). A stretch runs to the
 //! next mark, so it holds what the title recorded after the work it is
 //! named for (clears, copies, barriers) and the layer's own work there.
+//! With timings active, sparse internal pairs around three fixed-size
+//! dispatches subdivide their stretches without changing mark ownership.
 //! The layer's upscaler is the exception: a mark behind it
 //! ([`AFTER_UPSCALER`]) ends its stretch where its work ends.
 //! Marks a full list could not take are counted ([`FULL`]): their work is
@@ -92,15 +94,16 @@
 //! had the list: lists that take no timestamps, the host's own step from
 //! one list to the next, and the read-back of the list before, which is
 //! behind its last timestamp. That last is measured: one
-//! close in [`PROBE_EVERY`] reads its timestamps back twice with a
-//! timestamp between, and the report scales what the first took.
+//! close in [`PROBE_EVERY`] timestamps the normal read-back. Only that
+//! last timestamp needs a second resolve. The report scales the first.
 
 pub(crate) mod irradiance;
+pub(crate) mod detail;
 
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -124,7 +127,7 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
@@ -133,6 +136,64 @@ pub(crate) fn times() -> bool {
 #[inline(always)]
 fn on() -> bool {
     larp_tracy::ON || times()
+}
+
+// The release timing run can have thousands of different graphics PSOs
+// in a single frame. Do not insert a GPU query at each switch within
+// a named phase. Keep compute, layer work and unscoped lists distinct.
+fn merge_phase_work(scoped: bool, timings: bool, profiler: bool) -> bool {
+    scoped && timings && !profiler
+}
+
+const GROUP_CS: &str = "other dispatches in named phases";
+const GROUP_GRAPHICS: &str = "graphics in named phases";
+
+#[inline]
+pub(crate) fn tracking_graphics() -> bool {
+    !larp_tracy::ON && times() && SCOPE.get() == Some(MIX_PHASES[1])
+}
+
+pub(crate) fn phase_work(
+    list: &HostList, p: &crate::pipeline::host::HostPipeline, compute: bool,
+    targets: impl Fn() -> detail::Targets,
+) -> bool {
+    if !merge_phase_work(SCOPE.get().is_some(), times(), larp_tracy::ON) {
+        return false;
+    }
+    if compute {
+        if p.stages.first().is_none_or(|s| focus_hash(&s.shader.hash).is_some()) {
+            return false;
+        }
+        mark(list, u64::MAX - 2, || Cow::Borrowed(GROUP_CS));
+    } else if SCOPE.get() == Some(MIX_PHASES[1]) {
+        let (colors, depth, topology, shape, target_key, slots) = targets();
+        let pixel = std::cell::LazyCell::new(|| p.stages.iter().find(|s| s.shader.stage == "pixel"));
+        mark_with(list, u64::MAX, || Cow::Borrowed(GROUP_GRAPHICS), || GraphicsHead {
+            colors: colors.try_into().unwrap_or(u8::MAX), depth: depth.try_into().unwrap_or(u8::MAX),
+            topology: topology.try_into().unwrap_or(u8::MAX), mesh: p.mesh,
+            samples: p.samples.try_into().unwrap_or(u8::MAX), shape, slots, masks: p.timing_masks,
+            pixel: (*pixel).and_then(|s| u64::from_str_radix(&s.shader.hash, 16).ok()),
+        });
+        // Interned shader identity. Never dereference or log these addresses.
+        let shader = || (*pixel).map_or(0, |s| s.shader.hash.as_ptr() as u64);
+        list.zones.graphics.bind(shader, target_key, p.pso.as_raw() as u64, p.timing_masks, p.mesh);
+    } else {
+        mark(list, u64::MAX, || Cow::Borrowed(GROUP_GRAPHICS));
+    }
+    match list.zones.sampling.load(Ordering::Relaxed) {
+        0 => {}
+        4 => { list.zones.suffix.fetch_add(1, Ordering::Relaxed); }
+        _ => detail::bind(list, p, if compute { Default::default() } else { targets() }),
+    }
+    true
+}
+
+#[test]
+fn only_release_draws_inside_a_known_phase_are_grouped() {
+    assert!(merge_phase_work(true, true, false));
+    assert!(!merge_phase_work(false, true, false));
+    assert!(!merge_phase_work(true, true, true));
+    assert!(!merge_phase_work(true, false, false));
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -179,23 +240,53 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
-    /// Room for the heap's timestamps twice: a close reads them back into
-    /// the first half, and a close that measures the read-back
-    /// ([`PROBE_EVERY`]) into the second half first.
+    /// One regular prefix including the optional read-back timestamp,
+    /// then irradiance data and, on grouped title lists, detail cuts.
     back: ID3D12Resource,
     /// `back`, mapped for as long as it lives.
     at: *const u64,
-    /// Timestamp capacity of each regular resolve, excluding probe space.
+    /// Regular capacity including close and read-back probe, excluding both tails.
     count: u32,
     irradiance: irradiance::Queries,
+    // One opening bind per recording, never one allocation per mark.
+    first67: Option<(usize, GraphicsHead)>,
+    detail: detail::Sample,
 }
 
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
-    /// The dispatches recorded in its stretch ([`dispatched`]).
-    work: Work,
+    activity: Activity,
+}
+
+// Reuse the storage of the CS counts for the graphics sample.
+#[derive(Clone, Copy)]
+enum Activity {
+    Dispatch(Work),
+    Graphics(GraphicsHead, Composition),
+}
+
+impl Mark {
+    fn work(&self) -> Work {
+        match self.activity {
+            Activity::Dispatch(w) => w,
+            Activity::Graphics(..) => Work::NONE,
+        }
+    }
+
+    fn lost_boundary(&mut self) {
+        if matches!(self.activity, Activity::Graphics(..)) {
+            self.activity = Activity::Dispatch(Work::NONE);
+        }
+    }
+
+    fn dispatch(&mut self, groups: Option<u64>) {
+        // A full list can spill a dispatch into the last graphics mark.
+        let mut work = self.work();
+        work.add(groups);
+        self.activity = Activity::Dispatch(work);
+    }
 }
 
 /// Dispatches recorded in a stretch, or summed over stretches of one kind:
@@ -251,6 +342,10 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    graphics: ActiveGraphics,
+    // See detail::pending_view. The recording thread owns transitions.
+    sampling: AtomicU8,
+    suffix: AtomicU32,
     marks: Mutex<Marks>,
 }
 
@@ -265,13 +360,22 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.graphics.reset();
+        self.sampling.store(0, Ordering::Relaxed);
+        self.suffix.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         if let Some(stamps) = m.stamps.as_mut() {
             stamps.irradiance.reset();
+            stamps.first67 = None;
+            stamps.detail.reset();
         }
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+}
+
+fn timestamp_bytes(count: u32) -> u64 {
+    u64::from(count) * 8
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -282,9 +386,10 @@ fn stamps(count: u32) -> Option<Stamps> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let extra = if times() && !larp_tracy::ON && count == limit() as u32 + 2 { detail::TIMES } else { 0 };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 16 + if times() { irradiance::EXTRA_BYTES } else { 0 },
+        Width: timestamp_bytes(count + extra) + if times() { irradiance::EXTRA_BYTES } else { 0 },
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -293,7 +398,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         ..Default::default()
     };
     let mut at = std::ptr::null_mut();
-    let capacity = count + if times() { irradiance::EXTRA_TIMES } else { 0 };
+    let capacity = count + extra + if times() { irradiance::EXTRA_TIMES } else { 0 };
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
         device
@@ -308,7 +413,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, irradiance: Default::default() })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, irradiance: Default::default(), first67: None, detail: Default::default() })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -316,13 +421,20 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    mark_with(list, what, name, GraphicsHead::default);
+}
+
+#[inline(always)]
+fn mark_with(
+    list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>, head: impl FnOnce() -> GraphicsHead,
+) {
     if !on() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name(), head);
     }
 }
 
@@ -339,6 +451,7 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    head: impl FnOnce() -> GraphicsHead,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
@@ -352,7 +465,17 @@ fn marked(
     if !m.on {
         return;
     }
+    if zones.sampling.load(Ordering::Relaxed) != 0 {
+        zones.sampling.store(0, Ordering::Relaxed);
+        let full = m.marks.len() == limit();
+        if let Some(s) = m.stamps.as_mut() { s.detail.finish(full, zones.suffix.load(Ordering::Relaxed)); }
+    }
     if m.marks.len() == limit() {
+        // The time still belongs to the last mark. A suppressed boundary
+        // makes its graphics attribution unreliable even without dispatches.
+        if let Some(last) = m.marks.last_mut() {
+            last.lost_boundary();
+        }
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -361,7 +484,23 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, work: Work::default() });
+    zones.graphics.finish(&mut m.marks);
+    let activity = if scope == Some(MIX_PHASES[1]) && name.as_ref() == GROUP_GRAPHICS {
+        let head = head();
+        if let Some(stamps) = m.stamps.as_mut() {
+            stamps.first67.get_or_insert((at as usize, head));
+        }
+        zones.graphics.reset();
+        Activity::Graphics(head, Composition::default())
+    } else {
+        Activity::Dispatch(Work::NONE)
+    };
+    if !larp_tracy::ON && times() && let Some(s) = m.stamps.as_mut()
+        && s.count == limit() as u32 + 2 && s.detail.begin(at as usize, scope, &name)
+    {
+        zones.sampling.store(1, Ordering::Relaxed);
+    }
+    m.marks.push(Mark { scope, name, activity });
 }
 
 /// A dispatch recorded into `list` behind its last mark, with the sums on:
@@ -370,12 +509,18 @@ fn marked(
 /// dispatch past a full list's marks counts in its last stretch, as its
 /// time does.
 #[inline(always)]
-pub(crate) fn dispatched(list: &HostList, groups: Option<u64>) {
+pub(crate) fn dispatched(list: &HostList, groups: Option<u64>, cmd: detail::Command) {
     if !times() {
         return;
     }
-    if let Some(last) = list.zones.marks().marks.last_mut() {
-        last.work.add(groups);
+    let mut marks = list.zones.marks();
+    if detail::measuring(list)
+        && let Some(s) = marks.stamps.as_mut()
+    {
+        s.detail.issue(cmd);
+    }
+    if let Some(last) = marks.marks.last_mut() {
+        last.dispatch(groups);
     }
 }
 
@@ -395,25 +540,53 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     if !m.on || count == 0 {
         return;
     }
+    zones.graphics.finish(&mut m.marks);
+    if zones.sampling.load(Ordering::Relaxed) != 0 {
+        zones.sampling.store(0, Ordering::Relaxed);
+        if let Some(s) = m.stamps.as_mut() { s.detail.finish(false, zones.suffix.load(Ordering::Relaxed)); }
+    }
     let Some(stamps) = &m.stamps else {
         return;
     };
-    // One close in so many measures what the read-back takes: the same
-    // read-back first, into the buffer's second half, and a timestamp
-    // behind it. The read-back that counts then takes that timestamp too.
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
-    // SAFETY: an open list, its own heap and read-back buffer.
-    unsafe {
-        list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-        if probed {
-            let half = u64::from(stamps.count) * 8;
-            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, &stamps.back, half);
-            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+    close_ranges(count, probed, |first, len, offset| {
+        // SAFETY: the list owns both objects. Only the last timestamp of
+        // this range is outstanding. End it before resolving the range.
+        unsafe {
+            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + len - 1);
+            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, len, &stamps.back, offset);
         }
-        list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
-    }
+    });
     irradiance::resolve(list, stamps);
+    detail::resolve(list, stamps);
     (m.closed, m.probed) = (count as usize + 1, probed);
+}
+
+// Each timestamp goes to its own index exactly once. Measure the real
+// prefix resolve, then append just its end time to the mapped prefix.
+fn close_ranges(marks: u32, probed: bool, mut finish: impl FnMut(u32, u32, u64)) {
+    finish(0, marks + 1, 0);
+    if probed {
+        finish(marks + 1, 1, timestamp_bytes(marks + 1));
+    }
+}
+
+#[test]
+fn readback_probe_appends_one_timestamp_without_resolving_the_prefix_again() {
+    for marks in [1, OWNER_LANDED_MARKS as u32, 255, 4095] {
+        for probed in [false, true] {
+            let mut ranges = Vec::new();
+            close_ranges(marks, probed, |first, len, offset| ranges.push((first, len, offset)));
+            assert_eq!(ranges[0], (0, marks + 1, 0));
+            assert_eq!(ranges.len(), 1 + usize::from(probed));
+            if probed {
+                assert_eq!(ranges[1], (marks + 1, 1, 8 * u64::from(marks + 1)));
+            }
+            let (first, len, offset) = *ranges.last().unwrap();
+            assert_eq!(first + len, marks + 1 + u32::from(probed));
+            assert!(offset + 8 * u64::from(len) <= timestamp_bytes(marks + 2));
+        }
+    }
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -484,7 +657,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), GraphicsHead::default);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -549,7 +722,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+        marked(list, &self.zones, key(name), None, Cow::Borrowed(name), GraphicsHead::default);
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -572,7 +745,7 @@ impl OwnerLanded {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+        marked(list, &self.zones, key, None, Cow::Borrowed(name), GraphicsHead::default);
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -801,9 +974,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t, Some(stamps));
-        // The list's end: its close, or behind the read-back a close that
-        // measured it took first, so that the time to the next list holds
-        // one read-back as any list's does.
+        // On sampled lists exclude the timed prefix resolve from the
+        // following gap as before. That gap now includes only the probe's
+        // one-timestamp resolve and any irradiance resolves at this close.
         let mut end = t[m.closed - 1];
         if m.probed {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
@@ -853,32 +1026,695 @@ struct Sum {
     work: Work,
 }
 
+impl Sum {
+    fn stretch(&mut self, ticks: u64, work: Work) {
+        self.stretches += 1;
+        self.ticks += ticks;
+        self.longest = self.longest.max(ticks);
+        self.work.sum(work);
+    }
+}
+
+#[test]
+fn focused_cost_keeps_direct_groups_separate_from_indirect_work() {
+    let mut s = Sum::default();
+    let mut w = Work::default();
+    w.add(Some(2560));
+    s.stretch(7, w);
+    let mut indirect = Work::default();
+    indirect.add(None);
+    s.stretch(13, indirect);
+    assert_eq!((s.stretches, s.ticks, s.longest), (2, 20, 13));
+    assert_eq!((s.work.dispatches, s.work.indirect, s.work.groups), (2, 1, 2560));
+}
+
 /// [`Sum`]s by mark name, per host queue.
 #[derive(Default)]
 struct Totals {
     by_name: std::collections::HashMap<String, Sum>,
+    phases: PhaseTicks,
+    mix: [PhaseMix; GROUPED_PHASES.len()],
+    detail: [detail::Window; 8],
+    focus: std::collections::HashMap<(Option<&'static str>, &'static str), (Sum, DispatchWindow)>,
     irradiance: [irradiance::Stats; irradiance::COUNT],
 }
 static SUMS: [Mutex<Option<Totals>>; 2] = [const { Mutex::new(None) }; 2];
+
+// Phase names come from the fixed render phase table. Keep anonymous
+// work separate (including layer lists), never impute it to a neighbour.
+type PhaseTicks = std::collections::HashMap<Option<&'static str>, u64>;
+
+// Only the grouped release markers have this attribution. Keep a mixed
+// stretch intact: the timestamps cannot split its direct and indirect work.
+const MIX_PHASES: [&str; 2] = ["phase 1: lighting", "phase 67"];
+const GROUPED_PHASES: [&str; 5] = [
+    MIX_PHASES[0], MIX_PHASES[1], detail::PHASES[0], detail::PHASES[2], detail::PHASES[3],
+];
+
+// CPU state at the opening bind, not a draw count or an attribution of
+// the entire stretch to one pipeline. Never hold a resource for a sample.
+#[derive(Default, Clone, Copy)]
+struct GraphicsHead {
+    pixel: Option<u64>,
+    colors: u8,
+    depth: u8,
+    topology: u8,
+    samples: u8,
+    mesh: bool,
+    shape: [u16; 3],
+    slots: Option<u8>,
+    masks: [u8; 2],
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Composition {
+    binds: u16,
+    direct: u16,
+    indirect: u16,
+    flags: u8,
+}
+
+// A single recorder per open list. Relaxed counters under that existing
+// serialization. Only the frozen data travels to the fence consumer.
+#[derive(Default)]
+struct ActiveGraphics {
+    shader: AtomicU64,
+    targets: AtomicU64,
+    pipeline: AtomicU64,
+    binds: AtomicU32,
+    direct: AtomicU32,
+    indirect: AtomicU32,
+    flags: AtomicU8,
+}
+
+impl ActiveGraphics {
+    fn reset(&self) {
+        self.binds.store(0, Ordering::Relaxed);
+        self.direct.store(0, Ordering::Relaxed);
+        self.indirect.store(0, Ordering::Relaxed);
+        self.flags.store(0, Ordering::Relaxed);
+    }
+
+    fn bind(&self, shader: impl FnOnce() -> u64, targets: u64, pipeline: u64, masks: [u8; 2], mesh: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.binds.load(Relaxed);
+        let mut flags = self.flags.load(Relaxed);
+        if n == 0 {
+            self.shader.store(shader(), Relaxed);
+            self.targets.store(targets, Relaxed);
+            self.pipeline.store(pipeline, Relaxed);
+        } else {
+            // Changes stick until the next mark. Still account for every
+            // bind, mask and geometry stage after a pixel change.
+            if flags & 1 == 0 { flags |= u8::from(shader() != self.shader.load(Relaxed)); }
+            if flags & 2 == 0 { flags |= u8::from(targets != self.targets.load(Relaxed)) << 1; }
+            if flags & 4 == 0 { flags |= u8::from(pipeline != self.pipeline.load(Relaxed)) << 2; }
+        }
+        flags |= if masks[0] != 0 { 8 } else { 16 };
+        flags |= if mesh { 32 } else { 64 };
+        flags |= u8::from(masks[1] & 3 == 3) << 7;
+        self.flags.store(flags, Relaxed);
+        self.binds.store(n.saturating_add(1), Relaxed);
+    }
+
+    fn issued(&self, indirect: bool) {
+        let n = if indirect { &self.indirect } else { &self.direct };
+        n.store(n.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn finish(&self, marks: &mut [Mark]) {
+        if let Some(Mark { activity: Activity::Graphics(_, counts), .. }) = marks.last_mut() {
+            let count = |n: &AtomicU32| n.load(Ordering::Relaxed).try_into().unwrap_or(u16::MAX);
+            *counts = Composition { binds: count(&self.binds), direct: count(&self.direct),
+                indirect: count(&self.indirect), flags: self.flags.load(Ordering::Relaxed) };
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn drawn(list: &HostList, cmd: detail::Command) {
+    if !times() { return; }
+    detail::draw(list, cmd);
+    let indirect = matches!(cmd, detail::Command::Indirect(_));
+    if !larp_tracy::ON && SCOPE.get() == Some(MIX_PHASES[1]) {
+        list.zones.graphics.issued(indirect);
+    }
+}
+
+// Disjoint buckets (runs, ticks) within each axis. The invalid runs
+// complete the partition on every axis. No map, per-draw query or lock.
+#[derive(Default)]
+struct GraphicsTotals {
+    volume: [u64; 3], // binds / direct / indirect, valid runs only
+    capped: u64,
+    state: [(u64, u64); 3],   // unchanged, changed, invalid
+    targets: [(u64, u64); 5], // six, other, null slots, changed, inherited
+    geometry: [(u64, u64); 4], // none, direct, indirect, both
+    stages: [(u64, u64); 4],   // neither, mesh, vertex, both
+    depth: [(u64, u64); 4],    // absent, read, writable, writes enabled
+}
+
+impl GraphicsTotals {
+    fn add(&mut self, activity: Activity, ticks: u64) {
+        let count = |row: &mut (u64, u64)| {
+            row.0 += 1;
+            row.1 += ticks;
+        };
+        let Activity::Graphics(h, c) = activity else {
+            return count(&mut self.state[2]);
+        };
+        if c.binds == 0 { return count(&mut self.state[2]); }
+        let counts = [c.binds, c.direct, c.indirect];
+        self.capped += u64::from(counts.contains(&u16::MAX));
+        for (to, n) in self.volume.iter_mut().zip(counts) { *to += u64::from(n); }
+        count(&mut self.state[usize::from(c.flags & 7 != 0)]);
+        let targets = match h.slots {
+            _ if c.flags & 2 != 0 => 3,
+            None => 4,
+            Some(slots) if slots != h.colors => 2,
+            Some(6) => 0,
+            _ => 1,
+        };
+        count(&mut self.targets[targets]);
+        count(&mut self.geometry[usize::from(c.direct != 0) + 2 * usize::from(c.indirect != 0)]);
+        count(&mut self.stages[usize::from((c.flags >> 5) & 3)]);
+        // Opening DSV access and any bind enabling depth writes.
+        count(&mut self.depth[match h.depth {
+            0 => 0,
+            0x20 => 1,
+            _ if c.flags & 128 == 0 => 2,
+            _ => 3,
+        }]);
+    }
+
+    fn report(&self, frame: u64, queue: usize, ms: impl Fn(u64) -> f64) {
+        let row = |(runs, ticks)| (runs, ms(ticks));
+        tracing::info!(frame, queue, state = ?self.state.map(row), targets = ?self.targets.map(row),
+            geometry = ?self.geometry.map(row), stages = ?self.stages.map(row), depth = ?self.depth.map(row),
+            recorded_volume = ?self.volume, at_limit = self.capped,
+            "gpu phase 67 composition");
+    }
+}
+
+#[test]
+fn graphics_partitions_include_every_run_and_exclude_unattributed_work() {
+    let mut sums = GraphicsTotals::default();
+    let h = GraphicsHead { slots: Some(6), colors: 6, depth: 16, ..Default::default() };
+    let c = Composition { binds: 1, indirect: 7, flags: 32 | 128, ..Default::default() };
+    sums.add(Activity::Graphics(h, c), 10);
+    sums.add(Activity::Graphics(GraphicsHead { colors: 5, ..h },
+        Composition { direct: 1, flags: 1 | 32 | 64, ..c }), 5);
+    sums.add(Activity::Graphics(GraphicsHead { slots: None, ..h }, c), 1);
+    sums.add(Activity::Graphics(h, Composition { flags: 2, ..c }), 2);
+    sums.add(Activity::Dispatch(Work::NONE), 3);
+    sums.add(Activity::Graphics(h, Composition::default()), 4);
+    assert_eq!(sums.volume, [4, 1, 28]);
+    assert_eq!(sums.capped, 0);
+    assert_eq!(sums.state, [(2, 11), (2, 7), (2, 7)]);
+    assert_eq!(sums.targets, [(1, 10), (0, 0), (1, 5), (1, 2), (1, 1)]);
+    assert_eq!(sums.geometry[3], (1, 5));
+    assert_eq!(sums.stages[3], (1, 5));
+    assert_eq!(sums.depth[3], (2, 11));
+    for axis in [&sums.targets[..], &sums.geometry[..], &sums.stages[..], &sums.depth[..]] {
+        assert_eq!(axis.iter().map(|r| r.1).sum::<u64>() + sums.state[2].1, 25);
+    }
+}
+
+#[derive(Default)]
+struct PhaseMix {
+    composition: GraphicsTotals,
+    graphics_runs: u64,
+    graphics_peak: u64,
+    peak_detail: Option<(GraphicsHead, Composition)>,
+    mixed_peak: (u64, Work),
+    heads: u64,
+    head_peak: (u64, GraphicsHead),
+    focus: u64,
+    graphics: u64,
+    other: u64,
+    direct: u64,
+    indirect: u64,
+    mixed: u64,
+    cs: Sum,
+}
+
+impl PhaseMix {
+    fn first_graphics(&mut self, marks: &[Mark], t: &[u64], k: usize, head: GraphicsHead) {
+        // Same partition as add(). A full list can spill dispatches into
+        // its last graphics mark. Do not label such a stretch as graphics.
+        if k + 1 >= limit() {
+            return;
+        }
+        let mark = &marks[k];
+        if mark.scope == Some(MIX_PHASES[1]) && mark.name.as_ref() == GROUP_GRAPHICS && mark.work().dispatches == 0 {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            if self.heads == 0 || ticks > self.head_peak.0 {
+                self.head_peak = (ticks, head);
+            }
+            self.heads += 1;
+        }
+    }
+
+    fn add(&mut self, mark: &Mark, focused: bool, ticks: u64) {
+        let w = mark.work();
+        if focused {
+            self.focus += ticks;
+        } else if mark.name.as_ref() == GROUP_GRAPHICS && w.dispatches == 0 {
+            self.graphics += ticks;
+            self.graphics_runs += 1;
+            if mark.scope == Some(MIX_PHASES[1]) {
+                self.composition.add(mark.activity, ticks);
+            }
+            if self.graphics_runs == 1 || ticks > self.graphics_peak {
+                self.graphics_peak = ticks;
+                self.peak_detail = match mark.activity {
+                    Activity::Graphics(head, counts) => Some((head, counts)),
+                    Activity::Dispatch(_) => None,
+                };
+            }
+        } else if mark.name.as_ref() == GROUP_CS && w.dispatches > 0 {
+            self.cs.stretch(ticks, w);
+            if w.indirect == 0 {
+                self.direct += ticks;
+            } else if w.indirect == w.dispatches {
+                self.indirect += ticks;
+            } else {
+                self.mixed += ticks;
+                if ticks > self.mixed_peak.0 {
+                    self.mixed_peak = (ticks, w);
+                }
+            }
+        } else {
+            self.other += ticks;
+        }
+    }
+
+    fn report(&self, frame: u64, queue: usize, phase: &str, frames: f64, ms: impl Fn(u64) -> f64) {
+        let per = |t| ms(t) / frames;
+        let (peak, work) = self.mixed_peak;
+        let (first, head) = self.head_peak;
+        if phase == MIX_PHASES[1] && self.graphics_runs > 0 {
+            self.composition.report(frame, queue, &ms);
+            let (opening, counts) = self.peak_detail.unwrap_or_default();
+            let [width, height, format] = opening.shape;
+            let [blend_slots, depth_flags] = opening.masks;
+            tracing::info!(frame, queue, peak_ms = ms(self.graphics_peak), valid = self.peak_detail.is_some(),
+                pixel = ?opening.pixel.map(|v| format!("{v:016x}")), width, height, format,
+                colors = opening.colors, slots = ?opening.slots, dsv = opening.depth, blend_slots, depth_flags,
+                mesh = opening.mesh, topology = opening.topology, samples = opening.samples,
+                binds = counts.binds, direct = counts.direct, indirect = counts.indirect,
+                pixel_changed = counts.flags & 1 != 0, targets_changed = counts.flags & 2 != 0,
+                pipeline_changed = counts.flags & 4 != 0, blend_seen = counts.flags & 8 != 0,
+                blend_off_seen = counts.flags & 16 != 0, mesh_seen = counts.flags & 32 != 0,
+                vertex_seen = counts.flags & 64 != 0, depth_write_enabled = counts.flags & 128 != 0,
+                "gpu phase 67 graphics peak");
+        }
+        if phase != MIX_PHASES[0] && phase != MIX_PHASES[1] {
+            tracing::info!(frame, queue, phase, frames, graphics_runs = self.graphics_runs,
+                max_graphics_ms = ms(self.graphics_peak), graphics_ms = per(self.graphics),
+                focus_ms = per(self.focus), other_ms = per(self.other),
+                direct_only_ms = per(self.direct), indirect_only_ms = per(self.indirect),
+                mixed_ms = per(self.mixed), cs_stretches = self.cs.stretches,
+                max_cs_ms = ms(self.cs.longest), cs_dispatches = self.cs.work.dispatches,
+                cs_indirect = self.cs.work.indirect, cs_direct_groups = self.cs.work.groups,
+                "gpu grouped pass");
+            return;
+        }
+        tracing::info!(frame, queue, phase, frames,
+            max_mixed_ms = ms(peak), peak_dispatches = work.dispatches,
+            peak_indirect = work.indirect, peak_direct_groups = work.groups,
+            graphics_runs = self.graphics_runs, max_graphics_ms = ms(self.graphics_peak),
+            first67_samples = self.heads, max_first67_ms = ms(first),
+            first67_pixel = ?head.pixel.map(|v| format!("{v:016x}")),
+            first67_colors = head.colors, first67_depth = head.depth,
+            first67_topology = head.topology, first67_mesh = head.mesh, first67_samples_per_pixel = head.samples,
+            focus_ms = per(self.focus), graphics_ms = per(self.graphics), other_ms = per(self.other),
+            direct_only_ms = per(self.direct), indirect_only_ms = per(self.indirect), mixed_ms = per(self.mixed),
+            cs_stretches = self.cs.stretches, max_cs_ms = ms(self.cs.longest),
+            cs_dispatches = self.cs.work.dispatches, cs_indirect = self.cs.work.indirect,
+            cs_direct_groups = self.cs.work.groups, "gpu phase mix");
+    }
+}
+
+#[test]
+fn graphics_peak_follows_the_heaviest_run_and_freezes_its_composition() {
+    if larp_tracy::ON { return; }
+    let graphic = |pixel| Mark {
+        scope: Some(MIX_PHASES[1]), name: Cow::Borrowed(GROUP_GRAPHICS),
+        activity: Activity::Graphics(GraphicsHead { pixel: Some(pixel), ..Default::default() }, Composition::default()),
+    };
+    let mut marks = [graphic(1), Mark { scope: Some(MIX_PHASES[1]), name: Cow::Borrowed(GROUP_CS),
+        activity: Activity::Dispatch(Work { dispatches: 2, indirect: 1, groups: 5 }) }, graphic(2)];
+    let a = ActiveGraphics::default();
+    a.bind(|| 1, 2, 3, [0, 0], false);
+    a.issued(false);
+    a.finish(&mut marks[..1]);
+    a.reset();
+    a.bind(|| 10, 20, 30, [1, 3], true);
+    a.issued(true);
+    a.bind(|| 11, 21, 31, [0, 0], false);
+    a.bind(|| panic!("pixel changed already"), 20, 30, [1, 3], true);
+    a.issued(false);
+    a.finish(&mut marks);
+    a.reset();
+    let mut totals = Totals::default();
+    add_stretches(&mut totals, &marks, &[0, 4, 9, 24, 999], None);
+    let mix = &totals.mix[1];
+    let (head, counts) = mix.peak_detail.unwrap();
+    assert_eq!((mix.graphics, mix.graphics_peak, mix.mixed, head.pixel), (19, 15, 5, Some(2)));
+    assert_eq!(counts, Composition { binds: 3, direct: 1, indirect: 1, flags: 255 });
+    a.direct.store(u32::MAX, Ordering::Relaxed);
+    a.issued(false);
+    a.finish(&mut marks);
+    let mut peaks = PhaseMix::default();
+    peaks.add(&marks[2], false, 16);
+    assert_eq!(peaks.peak_detail.unwrap().1.direct, u16::MAX);
+    marks[2].lost_boundary();
+    a.finish(&mut marks);
+    peaks.add(&marks[2], false, 17);
+    assert_eq!(peaks.graphics_peak, 17);
+    assert!(peaks.peak_detail.is_none());
+    marks[2].dispatch(None);
+    marks[2].lost_boundary();
+    assert_eq!(marks[2].work().indirect, 1);
+    assert_eq!(a.binds.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn first_graphics_uses_the_close_and_excludes_spilled_dispatches() {
+    let mut mix = PhaseMix::default();
+    let mut marks = [Mark { scope: Some(MIX_PHASES[1]), name: Cow::Borrowed(GROUP_GRAPHICS), activity: Activity::Dispatch(Work::NONE) }];
+    let head = GraphicsHead { colors: 3, ..Default::default() };
+    mix.first_graphics(&marks, &[4, 13, 999], 0, head);
+    mix.first_graphics(&marks, &[9, 8], 0, GraphicsHead::default());
+    marks[0].dispatch(None);
+    mix.first_graphics(&marks, &[0, 100], 0, GraphicsHead::default());
+    assert_eq!((mix.heads, mix.head_peak.0, mix.head_peak.1.colors), (2, 9, 3));
+}
+
+#[test]
+fn phase_ticks_partition_the_list_and_ignore_the_probe() {
+    let marks = [None, Some("scene"), Some("scene"), Some("water"), None, Some("scene")]
+        .map(|scope| Mark { scope, name: Cow::Borrowed("test"), activity: Activity::Dispatch(Work::NONE) });
+    let mut totals = Totals::default();
+    add_stretches(&mut totals, &marks, &[1, 4, 10, 11, 16, 20, 22, 999], None);
+    let out = &totals.phases;
+    assert_eq!(out[&None], 7);
+    assert_eq!(out[&Some("scene")], 9);
+    assert_eq!(out[&Some("water")], 5);
+    add_stretches(&mut totals, &marks[..2], &[10, 10, 5], None);
+    assert_eq!(totals.phases.values().sum::<u64>(), 21);
+}
+
+#[test]
+fn nested_recording_restores_the_parent_and_unknown_scope() {
+    let original = title_records(Some("phase 58"));
+    let outer = title_records(Some("phase 67"));
+    let inner = title_records(None);
+    assert_eq!(title_records(inner), None);
+    assert_eq!(title_records(outer), Some("phase 67"));
+    assert_eq!(title_records(original), Some("phase 58"));
+}
+
+#[test]
+fn sampled_scopes_keep_layer_gaps_and_lighting_separate() {
+    let mut totals = Totals::default();
+    let scopes = [2, 0, 2, 2, 3, 4];
+    let marks = std::array::from_fn::<_, 6, _>(|i| {
+        let mut m = Mark { scope: Some(GROUPED_PHASES[scopes[i]]),
+            name: Cow::Borrowed(if i == 3 { START } else if i < 3 { GROUP_CS } else { GROUP_GRAPHICS }),
+            activity: Activity::Dispatch(Work::NONE) };
+        if i < 3 { m.dispatch(Some(8)); }
+        if i == 2 { m.dispatch(None); }
+        m
+    });
+    add_stretches(&mut totals, &marks, &[0, 2, 5, 9, 10, 17, 28, 999], None);
+    assert_eq!(totals.phases[&Some("phase 58")], 7);
+    if !larp_tracy::ON {
+        let [light, _, pass, trees, grass] = &totals.mix;
+        assert_eq!((pass.direct, pass.mixed, pass.other), (2, 4, 1));
+        assert_eq!((pass.cs.work.groups, pass.cs.work.indirect), (16, 1));
+        assert_eq!((light.direct, trees.graphics, grass.graphics), (3, 7, 11));
+    }
+}
+
+#[test]
+fn phase_mix_partitions_grouped_stretches_and_preserves_list_probe_index() {
+    let one = Some(MIX_PHASES[0]);
+    let other = Some(MIX_PHASES[1]);
+    let hash = "14264103296aa43a";
+    let mark = |scope: Option<&'static str>, name: &'static str, groups: &[Option<u64>]| {
+        let mut work = Work::default();
+        for &g in groups {
+            work.add(g);
+        }
+        Mark { scope, name: Cow::Borrowed(name), activity: Activity::Dispatch(work) }
+    };
+    let marks = [
+        mark(None, START, &[]),
+        mark(one, GROUP_GRAPHICS, &[]),
+        mark(one, "compute 14264103296aa43a", &[Some(2560)]),
+        mark(one, GROUP_CS, &[Some(32), None]),
+        mark(other, GROUP_CS, &[None]),
+        mark(other, GROUP_CS, &[]),
+        mark(one, GROUP_CS, &[Some(0)]),
+        mark(Some("phase 10"), GROUP_CS, &[Some(256)]),
+    ];
+    let mut totals = Totals::default();
+    add_stretches(&mut totals, &marks, &[0, 4, 6, 16, 21, 24, 31, 42, 60, 999], Some((2, hash, [7, 15], None)));
+    assert_eq!((totals.phases[&one], totals.phases[&other]), (28, 10));
+    let (cost, window) = &totals.focus[&(one, hash)];
+    assert_eq!((cost.ticks, window.sampled, window.peak), (10, 1, [1, 8, 1]));
+    assert_eq!((window.previous, window.next), ((1, 2), (1, 5)));
+    assert_eq!(totals.by_name[GROUP_CS].ticks, 44);
+    let [a, b, ..] = &totals.mix;
+    if larp_tracy::ON {
+        assert_eq!((a.cs.stretches, b.cs.stretches), (0, 0));
+    } else {
+        assert_eq!((a.focus, a.graphics, a.other, a.direct, a.indirect, a.mixed), (10, 2, 0, 11, 0, 5));
+        assert_eq!((a.cs.ticks, a.cs.longest, a.cs.stretches), (16, 11, 2));
+        assert_eq!(a.mixed_peak, (5, Work { dispatches: 2, indirect: 1, groups: 32 }));
+        assert_eq!((a.graphics_runs, a.graphics_peak), (1, 2));
+        assert_eq!(a.cs.work, Work { dispatches: 3, indirect: 1, groups: 32 });
+        assert_eq!((b.focus, b.graphics, b.other, b.direct, b.indirect, b.mixed), (0, 0, 7, 0, 3, 0));
+    }
+}
+
+// These are timing keys only. No shader or resource behavior depends
+// on the hash. Accept both the normal and the user-named log formats.
+fn focus_program(name: &str) -> Option<&'static str> {
+    let hash = name.strip_prefix("compute ").or_else(|| name.strip_suffix(']')?.rsplit_once("[compute ").map(|p| p.1))?;
+    focus_hash(hash)
+}
+
+fn focus_hash(hash: &str) -> Option<&'static str> {
+    match hash {
+        "cb6adcc6da2613ff" => Some("cb6adcc6da2613ff"),
+        "14264103296aa43a" => Some("14264103296aa43a"),
+        "2fe078146e7045ff" => Some("2fe078146e7045ff"),
+        "2f03a2df10503cef" => Some("2f03a2df10503cef"),
+        "4a1a6cda9de2974b" => Some("4a1a6cda9de2974b"),
+        "3592426e3e9142d8" => Some("3592426e3e9142d8"),
+        _ => None,
+    }
+}
+
+#[test]
+fn focus_is_exact_and_compute_only() {
+    assert_eq!(focus_program("compute cb6adcc6da2613ff"), Some("cb6adcc6da2613ff"));
+    assert_eq!(focus_program("pass [compute 14264103296aa43a]"), Some("14264103296aa43a"));
+    assert_eq!(focus_hash("123456789abcdef0"), None);
+    assert_eq!(focus_program("other dispatches in named phases"), None);
+    assert_eq!(focus_program("pixel 14264103296aa43a"), None);
+    assert_eq!(focus_program("compute 14264103296aa43a0"), None);
+}
+
+// Per queue, phase and program. Compare a bracketed Dispatch with its
+// own outer mark, never with a different frame's average. Neighbours
+// have independent denominators at phase and list boundaries.
+#[derive(Default)]
+struct DispatchWindow {
+    sampled: u64,
+    // First validated view/bracket this window and number eligible.
+    linked: Option<(irradiance::Binding, u64)>,
+    links: u64,
+    rejected: u64,
+    before: u64,
+    inside: u64,
+    after: u64,
+    longest: u64,
+    // Preserve the three parts of the same slowest sampled stretch.
+    peak: [u64; 3],
+    plain: (u64, u64),
+    previous: (u64, u64),
+    next: (u64, u64),
+}
+
+impl DispatchWindow {
+    fn add(&mut self, marks: &[Mark], t: &[u64], k: usize, groups: u64, bracket: Option<[u64; 2]>) {
+        let mark = &marks[k];
+        let (start, end) = (t[k], t[k + 1]);
+        // Consecutive dispatches may share a mark. A full list folds
+        // subsequent work into the last mark. Neither is a matched pair.
+        if mark.work() != (Work { dispatches: 1, indirect: 0, groups })
+            || end < start || k + 1 == limit()
+        {
+            self.rejected += u64::from(bracket.is_some());
+            return;
+        }
+        let Some([a, b]) = bracket else {
+            self.plain.0 += 1;
+            self.plain.1 += end - start;
+            return;
+        };
+        if !(start <= a && a <= b && b <= end) {
+            self.rejected += 1;
+            return;
+        }
+        self.sampled += 1;
+        self.before += a - start;
+        self.inside += b - a;
+        self.after += end - b;
+        self.longest = self.longest.max(b - a);
+        if end - start > self.peak.iter().sum::<u64>() {
+            self.peak = [a - start, b - a, end - b];
+        }
+        if k > 0 && marks[k - 1].scope == mark.scope && t[k - 1] <= start {
+            self.previous.0 += 1;
+            self.previous.1 += start - t[k - 1];
+        }
+        // The optional readback probe behind the close is never a neighbour.
+        if k + 1 < marks.len() && k + 2 < limit()
+            && marks[k + 1].scope == mark.scope && end <= t[k + 2]
+        {
+            self.next.0 += 1;
+            self.next.1 += t[k + 2] - end;
+        }
+    }
+
+    fn report(&self, frame: u64, queue: usize, phase: &str, program: &str, ms: impl Fn(u64) -> f64) {
+        if self.sampled == 0 && self.rejected == 0 && self.plain.0 == 0 {
+            return;
+        }
+        let Some(groups) = irradiance::fixed_groups(program) else { return };
+        if let Some((binding, ticks)) = self.linked {
+            tracing::info!(frame, queue, phase, program, sample = binding.sample, id = binding.id,
+                dispatch_ms = ms(ticks), matches = self.links, "gpu dispatch binding");
+        }
+        // Durations are totals in ms, except the peak. Keep the original
+        // program window intact. Zero observations mean unavailable.
+        tracing::info!(frame, queue, phase, program, groups, samples = self.sampled, rejected = self.rejected,
+            before_ms = ms(self.before), dispatch_ms = ms(self.inside), after_ms = ms(self.after),
+            peak_before_ms = ms(self.peak[0]), peak_dispatch_ms = ms(self.peak[1]), peak_after_ms = ms(self.peak[2]),
+            max_dispatch_ms = ms(self.longest), plain_count = self.plain.0, plain_ms = ms(self.plain.1),
+            prev_count = self.previous.0, prev_ms = ms(self.previous.1),
+            next_count = self.next.0, next_ms = ms(self.next.1), "gpu dispatch window");
+    }
+}
+
+#[test]
+fn direct_binding_rejects_wrong_index_wrong_hash_and_crossing_brackets() {
+    let hash = "14264103296aa43a";
+    let scope = Some(MIX_PHASES[0]);
+    let binding = irradiance::Binding::verified(hash, 7, 0, 91, larp_shader::ResourceType::Uav,
+        42, Some(0), Some(163840), 163840).unwrap();
+    let marks = [Mark { scope, name: Cow::Borrowed("compute 14264103296aa43a"),
+        activity: Activity::Dispatch(Work { dispatches: 1, indirect: 0, groups: 2560 }) }];
+    let mut totals = Totals::default();
+    for (k, target, pair) in [(1, hash, [4, 9]), (0, "cb6adcc6da2613ff", [4, 9]), (0, hash, [4, 13])] {
+        add_stretches(&mut totals, &marks, &[3, 10, 999], Some((k, target, pair, Some(binding))));
+    }
+    assert_eq!(totals.focus[&(scope, hash)].1.links, 0);
+    add_stretches(&mut totals, &marks, &[3, 10, 999], Some((0, hash, [4, 9], Some(binding))));
+    assert_eq!(totals.focus[&(scope, hash)].1.linked, Some((binding, 5)));
+}
+
+#[test]
+fn direct_timing_partitions_only_the_same_single_dispatch_and_phase() {
+    let work = Work { dispatches: 1, indirect: 0, groups: 2560 };
+    let mut marks = [Some("a"), Some("a"), Some("b")].map(|scope| Mark {
+        scope, name: Cow::Borrowed("compute 14264103296aa43a"), activity: Activity::Dispatch(work),
+    });
+    let t = [1, 5, 27, 60, 999]; // close at 60, probe at 999
+    let mut w = DispatchWindow::default();
+    w.add(&marks, &t, 1, 2560, Some([8, 21]));
+    assert_eq!((w.before, w.inside, w.after, w.longest), (3, 13, 6, 13));
+    assert_eq!((w.previous, w.next), ((1, 4), (0, 0)));
+    w.add(&marks, &t, 0, 2560, Some([1, 5]));
+    w.add(&marks, &t, 2, 2560, Some([30, 30]));
+    assert_eq!((w.previous, w.next), ((1, 4), (1, 22)));
+    assert_eq!(w.before + w.inside + w.after, 59);
+    w.add(&marks, &t, 1, 2560, None);
+    for invalid in [[4, 19], [12, 8], [25, 28]] {
+        w.add(&marks, &t, 1, 2560, Some(invalid));
+    }
+    w.add(&marks, &t, 1, 2730, Some([8, 21]));
+    marks[1].dispatch(None);
+    w.add(&marks, &t, 1, 2560, Some([8, 21]));
+    assert_eq!((w.sampled, w.rejected, w.plain), (3, 5, (1, 22)));
+    assert_eq!((w.inside, w.longest), (17, 13));
+    assert_eq!(w.peak, [3, 0, 30]);
+}
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64], stamps: Option<&Stamps>) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let totals = sums.get_or_insert_with(Default::default);
     if let Some(stamps) = stamps {
-        irradiance::collect(stamps, &mut totals.irradiance);
+        irradiance::collect(stamps, &mut totals.irradiance, marks, t);
+        detail::collect(stamps, &mut totals.detail, marks, t);
+        if let Some((k, head)) = stamps.first67 {
+            totals.mix[1].first_graphics(marks, t, k, head);
+        }
     }
-    let sums = &mut totals.by_name;
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+    add_stretches(totals, marks, t, stamps.and_then(irradiance::bracket));
+}
+
+// One pass over the mapped timestamps for phase, program and name.
+// Keep the original list index even across scope changes (direct probe).
+fn add_stretches(
+    totals: &mut Totals,
+    marks: &[Mark],
+    t: &[u64],
+    probe: Option<(usize, &'static str, [u64; 2], Option<irradiance::Binding>)>,
+) {
+    let mut k = 0;
+    for run in marks.chunk_by(|a, b| a.scope == b.scope) {
+        let scope = run[0].scope;
+        let mut mix = if !larp_tracy::ON && scope.is_some() {
+            GROUPED_PHASES.iter().position(|&name| Some(name) == scope).map(|i| &mut totals.mix[i])
+        } else {
+            None
         };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
-        s.work.sum(mark.work);
+        let mut phase_ticks = 0u64;
+        for mark in run {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            phase_ticks += ticks;
+            let focus = if mark.work().dispatches > 0 { focus_program(&mark.name) } else { None };
+            if let Some(hash) = focus {
+                let (cost, window) = totals.focus.entry((scope, hash)).or_default();
+                cost.stretch(ticks, mark.work());
+                if let Some(groups) = irradiance::fixed_groups(hash) {
+                    let bracket = probe.filter(|&(index, target, ..)| index == k && target == hash);
+                    let before = window.sampled;
+                    window.add(marks, t, k, groups, bracket.map(|b| b.2));
+                    if window.sampled != before && let Some((_, _, [start, end], Some(binding))) = bracket {
+                        window.links += 1;
+                        window.linked.get_or_insert((binding, end - start));
+                    }
+                }
+            }
+            if let Some(mix) = mix.as_deref_mut() {
+                mix.add(mark, focus.is_some(), ticks);
+            }
+            let s = match totals.by_name.get_mut(mark.name.as_ref()) {
+                Some(s) => s,
+                None => totals.by_name.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            s.stretch(ticks, mark.work());
+            k += 1;
+        }
+        *totals.phases.entry(scope).or_default() += phase_ticks;
     }
 }
 
@@ -1016,6 +1852,12 @@ pub(crate) fn report() {
     }
     crate::texevents::view_ages();
     crate::poolheap::probe_report();
+    irradiance::report_coverage(crate::frame::current());
+    detail::coverage(crate::frame::current());
+    let folded = crate::barriers::take_folded();
+    if folded > 0 {
+        tracing::info!(frame = crate::frame::current(), folded, "gpu duplicate global barriers");
+    }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -1032,7 +1874,7 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(Totals { by_name: sums, irradiance }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(Totals { by_name: sums, irradiance, mut phases, focus, mix, detail }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
@@ -1041,6 +1883,37 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         irradiance::report(queue, &irradiance, ms);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        // Report only once per existing window and queue. These are
+        // subdivisions of the same timestamps as the by-program totals.
+        let zones_per_frame = sums.values().map(|s| s.stretches).sum::<u64>() as f64 / frames;
+        let frame = crate::frame::current();
+        for ((scope, program), (cost, window)) in focus {
+            window.report(frame, queue, scope.unwrap_or("unscoped"), program, ms);
+            tracing::info!(frame, queue, program,
+                phase = scope.unwrap_or("unscoped"), ms_per_frame = ms(cost.ticks) / frames,
+                frames, dispatches = cost.work.dispatches, indirect = cost.work.indirect,
+                direct_groups = cost.work.groups, stretches = cost.stretches,
+                max_stretch_ms = ms(cost.longest),
+                "gpu program window");
+        }
+        if !larp_tracy::ON {
+            for (i, costs) in detail.iter().enumerate() {
+                costs.report(frame, queue, i, ms);
+            }
+            for (phase, costs) in GROUPED_PHASES.into_iter().zip(&mix) {
+                if phases.contains_key(&Some(phase)) {
+                    costs.report(frame, queue, phase, frames, ms);
+                }
+            }
+        }
+        let outside = phases.remove(&None).unwrap_or(0);
+        let mut named: Vec<_> = phases.into_iter().filter_map(|(name, ticks)| Some((name?, ticks))).collect();
+        named.sort_unstable_by_key(|&(name, ticks)| (std::cmp::Reverse(ticks), name));
+        let passes = named.iter().map(|(name, ticks)| format!("{name}={:.4}", ms(*ticks) / frames))
+            .collect::<Vec<_>>().join("|");
+        tracing::info!(frame, queue, frames, queue_ms = queues[queue].0,
+            zones_per_frame, unscoped_ms = ms(outside) / frames, passes = passes.as_str(), "gpu phase window");
+
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
             if s.work.dispatches > 0 {
@@ -1435,7 +2308,7 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod work_tests {
-    use super::{Mark, SUMS, Work, dispatch_entry, sum};
+    use super::{Activity, Mark, SUMS, Work, dispatch_entry, sum};
     use std::borrow::Cow;
 
     fn mark(name: &'static str, groups: &[Option<u64>]) -> Mark {
@@ -1443,7 +2316,7 @@ mod work_tests {
         for &g in groups {
             work.add(g);
         }
-        Mark { scope: None, name: Cow::Borrowed(name), work }
+        Mark { scope: None, name: Cow::Borrowed(name), activity: Activity::Dispatch(work) }
     }
 
     /// A program's dispatches are summed by the name its stretches go

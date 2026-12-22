@@ -917,7 +917,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
             "0" => Some("0"),
-            "25" => Some("25"),
+            "50" => Some("50"),
             "75" => Some("75"),
             "100" => Some("100"),
             _ => None,

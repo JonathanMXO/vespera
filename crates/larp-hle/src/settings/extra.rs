@@ -154,7 +154,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("25", "25%"), ("0", "0%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
@@ -555,12 +555,74 @@ pub(super) fn restart() -> bool {
     true
 }
 
+/// What the launcher reads in the log to know how the player left (`Launcher.cs`): it comes back
+/// in front, or closes too.
+const LEFT_FOR: [&str; 2] = ["vespera: left for the desktop", "vespera: left for the launcher"];
+
 /// Gracefully constrains and suspends the title, saves the pipeline cache,
-/// releases DualSense haptics/triggers, and exits the process cleanly.
-pub(super) fn quit() {
+/// releases DualSense haptics/triggers, and exits the process cleanly: back to the launcher, which
+/// is started if the game was not started from it, or with the launcher closing too.
+pub(super) fn quit_to(launcher: bool) {
     println!("settings       menu: quitting");
+    println!("{}", LEFT_FOR[usize::from(launcher)]);
     larp_gpu::overlay::hide();
-    crate::modules::lifecycle::end_title("quit from F10 menu", Box::new(|| {}));
+    crate::modules::lifecycle::end_title(
+        "quit from the menu",
+        Box::new(move || {
+            if launcher {
+                to_launcher();
+            }
+        }),
+    );
+}
+
+/// Lets the launcher come in front of the window that goes; starts it if none runs and it is in
+/// the package (beside `bin`, or beside the executable).
+fn to_launcher() {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AllowSetForegroundWindow(process: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const INHERIT: u32 = 1;
+    const ANY: u32 = u32::MAX;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = std::ffi::OsStr::new("VesperaLauncher-3f9a").encode_wide().chain([0]).collect();
+    // SAFETY: plain calls; the name is ours and ends in a zero; the handle is closed once.
+    let running = unsafe {
+        AllowSetForegroundWindow(ANY);
+        let one = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        !one.is_null() && CloseHandle(one) != 0
+    };
+    if running {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let found = exe.ancestors().skip(1).take(2).map(|d| d.join("vespera-launcher.exe")).find(|p| p.is_file());
+    let Some(path) = found else { return };
+    // The run's log is not the launcher's: held open by it, the next run could not begin anew. Nor
+    // are the run's own variables.
+    for which in [-10i32, -11, -12] {
+        // SAFETY: this process's own standard handles, if any; only their inheritance changes.
+        unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
+    }
+    let mut command = std::process::Command::new(&path);
+    command.current_dir(path.parent().unwrap_or(&path));
+    let null = std::process::Stdio::null;
+    command.stdin(null()).stdout(null()).stderr(null());
+    for (name, _) in std::env::vars_os().filter(|(n, _)| n.to_string_lossy().to_ascii_uppercase().starts_with("LARP_")) {
+        command.env_remove(name);
+    }
+    if let Err(e) = command.spawn() {
+        println!("settings       menu: launcher not started ({e})");
+    }
 }
 
 // ------------------------------------------------------------ shader heap

@@ -803,6 +803,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
         host.execute(&host_lists);
+        // The null-queue path bypasses submit_cut, including its handoff.
+        crate::dlssfg::submitted(lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -1203,6 +1205,9 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
+    // Capture one batch before callbacks, resizing or pacer work can
+    // overlap another submission. All exits consume only this batch.
+    let mut inputs = crate::dlssfg::begin_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1272,13 +1277,18 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(&texture, &over, frame, &mut inputs);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        if shown.is_none() {
+            crate::dlssfg::missed_present(&inputs);
+        }
+    } else {
+        crate::dlssfg::missed_present(&inputs);
     }
+    // Bypass and early exits may still own the batch. Release it before hooks.
+    drop(inputs);
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

@@ -12,6 +12,7 @@
 
 use std::mem::offset_of;
 
+use crate::draw::animation::{self, Early};
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -1070,6 +1071,57 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+// Only adjacent, ordinary UAV barriers on the very same host object
+// (including the null, global one). No intervening command can write.
+// Never fold across calls, aliasing, split flags or a different resource.
+#[derive(Default)]
+struct BarrierBatch {
+    single: Option<Barrier>,
+    many: Vec<Barrier>,
+}
+
+impl BarrierBatch {
+    fn as_slice(&self) -> &[Barrier] {
+        if self.many.is_empty() { self.single.as_slice() } else { &self.many }
+    }
+
+    fn push(&mut self, next: Barrier) {
+        let Some(last) = self.as_slice().last() else {
+            self.single = Some(next);
+            return;
+        };
+        if next.kind == 2 && next.flags == 0 && last.kind == 2 && last.flags == 0 && last.first == next.first {
+            return;
+        }
+        // The first entry stays inline until a second barrier survives.
+        if let Some(first) = self.single.take() {
+            self.many.push(first);
+        }
+        self.many.push(next);
+    }
+}
+
+#[test]
+fn adjacent_host_uav_waits_only_fold_within_a_run() {
+    let named = Barrier { first: std::ptr::dangling::<crate::object::Object>(), ..UAV_BARRIER };
+    let alias = Barrier { kind: 1, ..UAV_BARRIER };
+    let flagged = Barrier { flags: 1, ..UAV_BARRIER };
+    let mut batch = BarrierBatch::default();
+    assert!(batch.as_slice().is_empty());
+    batch.push(UAV_BARRIER);
+    batch.push(UAV_BARRIER);
+    assert_eq!(batch.as_slice().len(), 1);
+    assert_eq!(batch.many.capacity(), 0);
+    for b in [named, named, UAV_BARRIER, alias, UAV_BARRIER, flagged, UAV_BARRIER] {
+        batch.push(b);
+    }
+    let batch = batch.as_slice();
+    assert_eq!(batch.len(), 7);
+    assert_eq!(batch[1].first, named.first);
+    assert_eq!(batch[3].kind, 1);
+    assert_eq!(batch[5].flags, 1);
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1078,10 +1130,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = BarrierBatch::default();
+        for b in barriers.iter().filter_map(|b| host_barrier(list, b)) {
+            host.push(b);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1091,6 +1143,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host = host.as_slice();
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1150,6 +1203,8 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// is released right after the copy is recorded). False otherwise: the copy
 /// is done in title memory at submission, as before.
 fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+    // Handled here: neither change buffer ownership nor defer a CPU copy.
+    if len == 0 { return true }
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
     // copy then finds its mirrored copy.
@@ -1165,10 +1220,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         || crate::heapfeed::holds(src, len)
         || crate::pieces::holds(dst, len)
         || crate::pieces::holds(src, len);
-    if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
+    if !(owned_side || crate::bufobj::in_one(src as usize, n)) {
         // Partly over a taken buffer (`crate::wcheap`): made in title
         // memory, whose bytes there are not the GPU's (counted).
-        if len > 0 && (crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n)) {
+        if crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n) {
             crate::regions::refused(crate::regions::Refused::CopyPart, dst as usize, n);
         }
         return false;
@@ -1191,6 +1246,17 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     }
+    // Prepare the only fallible allocation before declaring a GPU
+    // write. A refused self-copy cannot dirty pieces or cause readback.
+    let scratch = if std::sync::Arc::ptr_eq(&from, &to) {
+        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+            return true;
+        };
+        Some(buffer)
+    } else {
+        None
+    };
     from.refresh(list, src, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len));
     to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
     to.gpu_writes(list, dst, len);
@@ -1206,13 +1272,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
+        if let Some(through) = scratch {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
-                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
-                return true;
-            };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -1227,6 +1289,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    if crate::cardzones::times() {
+        crate::draw::scene_inputs::copied(list, (from.id(), src), (&to, dst), len);
+    }
     true
 }
 
@@ -1241,6 +1306,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    if len == 0 { return }
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1476,18 +1542,22 @@ fn owned_footprint_source(
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
+    // A refused placement must not schedule a refresh or a lone barrier.
+    let at = shadow.offset(data);
+    let scratch = if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+        None
+    } else {
+        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+            crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+            return None;
+        };
+        Some(buffer)
+    };
     shadow.refresh(list, data, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, bytes));
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
-    let at = shadow.offset(data);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Some((shadow.buffer.clone(), at));
-    }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
-        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
-        return None;
-    };
+    let Some(through) = scratch else { return Some((shadow.buffer.clone(), at)) };
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
@@ -1528,15 +1598,14 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    // A buffer object of `crate::bufobj`'s class there leaves it: the texels
-    // go to title memory.
-    crate::bufobj::destination(data as usize, bytes as usize);
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     // Memory the GPU owns: straight into its host copy, on the card, where
     // the title's rows are pitched as the host's and the offset suits a
     // placed footprint; else not made (said once).
     let owned = if crate::regions::owned(data as usize, bytes as usize) {
         use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        // The class must be left before resolving the mirrored copy.
+        crate::bufobj::destination(data as usize, bytes as usize);
         let mut title = dst.footprint;
         title.offset = 0;
         let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
@@ -1548,6 +1617,9 @@ fn read_back(
         };
         copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
         copy.gpu_writes(list, data as u64, bytes);
+        if crate::cardzones::times() {
+            crate::draw::scene_inputs::buffer_use(&copy, data as u64, bytes, true);
+        }
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
@@ -1580,6 +1652,8 @@ fn read_back(
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
+    // Only a recorded readback can put texels in title memory.
+    crate::bufobj::destination(data as usize, bytes as usize);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(src.resource);
@@ -1842,16 +1916,35 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && len <= isize::MAX as u64
+        && dst.checked_add(len).is_some()
+        && src.checked_add(len).is_some()
         && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
+        let (dst, src, len) = (dst as usize, src as usize, len as usize);
         list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
+            // Never take two mapping spans. For overlapping ranges protect
+            // their union and preserve memmove semantics. For disjoint views
+            // protect the destination and let the kernel read the source.
+            let gap = dst.abs_diff(src);
+            let overlap = gap < len;
+            let (at, bytes) = if overlap { (src.min(dst), len + gap) } else { (dst, len) };
+            let _mapped = crate::watch::title_memory_reading(at, bytes);
+            if !crate::texture::committed(src as *const u8, len)
+                || !crate::texture::committed(dst as *const u8, len)
             {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                return;
             }
+            if !overlap && !crate::regions::in_committed_heap(src, len) {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                return;
+            }
+            // Like copy_mapped, invalidate before and tell consumers after.
+            crate::bufobj::layer_writes(dst, len);
+            let _written = crate::watch::writing(dst, len);
+            // SAFETY: both ranges are committed title memory, covered by
+            // the span or (source only) committed for the entire run.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
         });
     }
 }
@@ -2004,7 +2097,15 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    let mut entered = false;
+    with_state(this, |_, state| {
+        entered = true;
+        state.set_pipeline(pipeline);
+    });
+    if !entered {
+        // No recorded state to associate with a later dispatch.
+        animation::early(Early::SetWithoutList);
+    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2305,20 +2406,31 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
-        super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        dispatch_x(this, x, y, z, false);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        let mut entered = false;
+        with_state(this, |list, s| {
+            entered = true;
+            s.dispatch(list, x, y, z, threads);
+        });
+        if !entered {
+            super::animation::no_list(this.is_null(), false);
+        }
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
+        // The host path keeps only X. Do not turn an empty Y or Z
+        // dimension into real work by replacing it with one.
+        if y == 0 || z == 0 {
+            return;
+        }
+        if y != 1 || z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
@@ -2366,6 +2478,27 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+// A shadow can span several placed resources. Validate against the
+// resource the caller supplied before resolving its address in that shadow.
+fn indirect_range(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || bytes == 0 || offset % 4 != 0 || bytes > width.checked_sub(offset)? {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    at.checked_add(bytes)?;
+    Some(at)
+}
+
+#[test]
+fn indirect_records_and_counts_must_fit_the_named_resource() {
+    assert_eq!(indirect_range(4096, 28, 4, 24), Some(4100));
+    assert_eq!(indirect_range(4096, 27, 4, 24), None);
+    assert_eq!(indirect_range(4096, 16, 12, 4), Some(4108));
+    assert_eq!(indirect_range(4096, 16, 14, 4), None);
+    assert_eq!(indirect_range(4096, 16, 2, 4), None);
+    assert_eq!(indirect_range(u64::MAX - 3, 16, 0, 4), None);
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2387,10 +2520,38 @@ extern "system" fn execute_indirect(
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        animation::early(Early::UnknownLayout);
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    // No command can run. In particular do not bind writable resources,
+    // mark them as GPU-written, or refresh an imaginary first record.
+    if max == 0 {
+        if matches!(args, [[2 | 105, ..]]) {
+            animation::early(Early::ZeroMax);
+        }
+        return;
+    }
+    // The range below covers stride * max. A shorter or misaligned
+    // stride cannot describe even the last record the host would read.
+    let valid_stride = match args {
+        [[2 | 105, ..]] => {
+            if stride < crate::indirect::PART_BYTES as u32 || stride % 4 != 0 {
+                animation::early(Early::InvalidStride);
+                return;
+            }
+            true
+        }
+        [[0, ..]] => stride >= 16 && stride % 4 == 0,
+        [[1, ..]] => stride >= 20 && stride % 4 == 0,
+        [[10, ..]] => stride >= 12 && stride % 4 == 0,
+        _ => true,
+    };
+    let bytes = u64::from(stride) * u64::from(max);
+    let address = crate::resource::buffer_bytes(arguments)
+        .filter(|_| valid_stride)
+        .and_then(|(p, width)| indirect_range(p as u64, width, offset, bytes));
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_range(p as u64, width, count_offset, 4));
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2398,13 +2559,23 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let mut entered = false;
         with_state(this, |list, s| {
+            entered = true;
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
+        if kind == DISPATCH && !entered {
+            animation::no_list(this.is_null(), true);
+        }
     } else {
+        if matches!(args, [[2 | 105, ..]]) {
+            animation::early(Early::IndirectBuffer);
+        } else if args.len() != 1 {
+            animation::early(Early::ComplexSignature);
+        }
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",

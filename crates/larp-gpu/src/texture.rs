@@ -123,7 +123,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if matches!(bytes[0], 0 | u64::MAX) || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -410,19 +410,67 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+// The final row need not include trailing pitch padding in the cut.
+// Bound the Rust slice itself, even when the next upload shares the arena.
+// Layout::detile separately requires every byte of the active rows.
+fn linear_span(total: u64, offset: u64, pitch: usize, rows: usize, depth: usize) -> Option<(usize, usize)> {
+    let available = usize::try_from(total.checked_sub(offset)?).ok()?;
+    let plane = pitch.checked_mul(rows)?;
+    let bytes = plane.checked_mul(depth)?.min(available);
+    (bytes != 0 && total <= isize::MAX as u64).then_some((plane, bytes))
+}
+
+#[test]
+fn last_upload_row_may_end_before_pitch_padding() {
+    assert_eq!(linear_span(512 + 256 + 12, 512, 256, 2, 1), Some((512, 268)));
+    assert_eq!(linear_span(4096, 512, 256, 2, 3), Some((512, 1536)));
+    assert_eq!(linear_span(511, 512, 256, 1, 1), None);
+    assert_eq!(linear_span(512, 512, 256, 1, 1), None);
+    assert_eq!(linear_span(512, 0, usize::MAX, 2, 1), None);
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(
+    layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, total: u64, parts: &[Part],
+) -> bool {
+    detile_slice(layout, tiled, data, total, parts, None)
+}
+
+/// With a tight level zero, all parts must belong to its slice. The
+/// ordinary multi-slice path supplies None.
+pub(crate) fn detile_slice(
+    layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, total: u64,
+    parts: &[Part], level_zero: Option<&[u8]>,
+) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        let Some((plane, len)) = linear_span(total, p.footprint.Offset, pitch, p.rows as usize, f.Depth as usize) else {
+            once!("texture: invalid upload span");
+            return false;
+        };
+        // SAFETY: the caller owns this cut of total bytes. The offset and
+        // nonempty span are within the cut, including a short final row.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        if p.mip == 0 && f.Depth == 1
+            && let Some(image) = level_zero
+            && let Some(m) = layout.mips.first()
+            && m.depth == 1 && m.height == p.rows && p.rows != 0
+            && let Some(row) = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)
+            && row != 0 && row <= pitch && row.checked_mul(p.rows as usize) == Some(image.len())
+            && plane - pitch + row <= len
+        {
+            // The last row need not have trailing alignment padding.
+            for (dst, src) in linear.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+                dst[..row].copy_from_slice(src);
+            }
+            continue;
+        }
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, plane) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }

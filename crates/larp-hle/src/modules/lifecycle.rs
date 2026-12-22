@@ -326,7 +326,13 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+        // The game asks first (go on, restart, leave), if it is what the player looks at and it
+        // can answer; closed from the taskbar, or a second time, it closes.
+        // SAFETY: a plain query.
+        let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+        if !(front && crate::settings::ask_before_close()) {
+            end_title("window closed", Box::new(|| {}));
+        }
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu

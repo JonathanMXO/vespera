@@ -54,11 +54,30 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+// One byte as before. Zero means never released unasked. The low bits
+// distinguish disk hits from a live object we actually made and dropped.
+// The high bit records a retention veto at release, not pressure at draw.
+const WARM_MANIFEST: u8 = 1;
+const WARM_BLOB: u8 = 2;
+const WARM_RELEASED: u8 = 3;
+const WARM_PRESSED: u8 = 0x80;
+
+fn warm_path(state: u8) -> &'static str {
+    match state & !WARM_PRESSED {
+        WARM_MANIFEST => "manifest",
+        WARM_BLOB => "blob",
+        WARM_RELEASED => "released",
+        _ => "none",
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
+    // First enqueue of this attempt, retained across priority changes.
+    queued_us: AtomicU64,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
@@ -68,12 +87,16 @@ pub(crate) struct Pending {
     key: [u8; 32],
     // Diagnostic period of the last successful ready(), zero if never.
     used_period: AtomicU32,
+    // Earliest observed title creation, distinct from catalog warmup.
+    // One frame stamp per PSO, never part of either cache key.
+    title_frame: AtomicU32,
+    // Across wrappers sharing this exact key. Diagnostics only.
+    first_bound: AtomicU64,
+    first_route: AtomicU8,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
-    /// It was made with nothing asking for it and released
-    /// ([`Pending::make`]): the title's creation of it queues it no more
-    /// ([`queue`]), the first draw or dispatch with it does.
-    warmed: AtomicBool,
+    /// Last unasked release. Only the first ask needs a live pipeline.
+    warm_state: AtomicU8,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -99,6 +122,16 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    pub(super) fn bind_stamp(&self) -> u64 {
+        if crate::cardzones::times() && self.made.get().is_none() && !self.computes() {
+            let stamp = crate::host::now_us().saturating_add(1);
+            self.first_bound.fetch_min(stamp, Ordering::Relaxed);
+            stamp
+        } else {
+            u64::MAX
+        }
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);
         Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
@@ -114,12 +147,16 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_us: AtomicU64::new(0),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key,
             used_period: AtomicU32::new(0),
+            title_frame: AtomicU32::new(u32::MAX),
+            first_bound: AtomicU64::new(u64::MAX),
+            first_route: AtomicU8::new(0),
             asked: AtomicU64::new(u64::MAX),
-            warmed: AtomicBool::new(false),
+            warm_state: AtomicU8::new(0),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -136,12 +173,16 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_us: AtomicU64::new(0),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key: quad_key(base.key()),
             used_period: AtomicU32::new(0),
+            title_frame: AtomicU32::new(u32::MAX),
+            first_bound: AtomicU64::new(u64::MAX),
+            first_route: AtomicU8::new(0),
             asked: AtomicU64::new(u64::MAX),
-            warmed: AtomicBool::new(false),
+            warm_state: AtomicU8::new(0),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -162,7 +203,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    fn make(&self, worker: u32) {
         if self.made.get().is_some() {
             return;
         }
@@ -174,6 +215,11 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let timed = crate::cardzones::times();
+        let start_us = if timed {
+            let _ = super::blobs::take_build_times();
+            crate::host::now_us()
+        } else { 0 };
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -249,7 +295,7 @@ impl Pending {
                 }
                 (made, passed)
             },
-            || self.release_if_unasked(keep_resident),
+            || self.release_warm(keep_resident, if skip { WARM_MANIFEST } else { WARM_BLOB }, pressed_out),
             || {
                 forget_described();
                 let made = host();
@@ -268,13 +314,18 @@ impl Pending {
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(made) = warmed else {
+        let Some(mut made) = warmed else {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        // When we started with a real request (or guaranteed retention)
+        // there is nothing to release. Asked never reverts to unasked.
+        // Only speculative successes need QUEUE and its race recheck.
+        let publish = made.is_none() || !warming
+            || !self.release_warm(keep_resident, WARM_RELEASED, pressed_out);
+        if publish {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -282,6 +333,10 @@ impl Pending {
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
+            }
+            // Copy the existing identifier before publication, never into a blob.
+            if timed && !larp_tracy::ON && let Some(pipeline) = made.as_mut() {
+                pipeline.timing_key = index_key(self.key());
             }
             let _ = self.made.set(made);
         } else {
@@ -296,6 +351,11 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
         }
+        // A released pipeline can already have another maker. Only its
+        // final publisher has stable ownership of these timestamps.
+        if timed && publish {
+            self.report_build(start_us, worker);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -308,9 +368,44 @@ impl Pending {
         }
     }
 
+    fn report_build(&self, start_us: u64, worker: u32) {
+        let ask_frame = self.asked.load(Ordering::Relaxed);
+        if ask_frame == u64::MAX || holding_input() { return; }
+        let sample_us = crate::host::now_us();
+        let queued_us = self.queued_us.load(Ordering::Relaxed);
+        let queue_us = start_us.saturating_sub(queued_us);
+        let make_us = sample_us.saturating_sub(start_us);
+        if queue_us.max(make_us) < SAMPLE_US { return; }
+        let t = super::blobs::take_build_times();
+        tracing::info!(
+            frame = crate::frame::current(), pso = %self.key(), ask_frame,
+            thread = crate::host::thread_id(), worker, queued_us, start_us, sample_us,
+            queue_us, make_us, warmed = self.warmed(),
+            quad = self.base.is_some(), base_pso = self.base.as_ref().map(|b| b.key()),
+            first_route = route_name(self.first_route.load(Ordering::Relaxed)),
+            compute = self.computes(), lasting = self.lasting(),
+            success = self.made.get().is_some_and(Option::is_some),
+            blob_us = t.blob_us, driver_us = t.driver_us,
+            blob_calls = t.blob_calls, compile_calls = t.compile_calls,
+            card_pressed = crate::cardmem::card_pressed(),
+            commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            headroom_mib = SystemCommit::sample().map(|c| c.headroom() >> 20),
+            "pso build sample"
+        );
+    }
+
+    fn warmed(&self) -> bool {
+        self.warm_state.load(Ordering::Relaxed) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
+        self.release_warm(keep_resident, WARM_RELEASED, false)
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued by its first
     /// draw. An ask racing the warmup observes this change under QUEUE.
-    pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
+    fn release_warm(&self, keep_resident: bool, path: u8, pressed_out: bool) -> bool {
         if keep_resident {
             return false;
         }
@@ -318,7 +413,8 @@ impl Pending {
         if self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
-        self.warmed.store(true, Ordering::Relaxed);
+        let state = if pressed_out { path | WARM_PRESSED } else { path };
+        self.warm_state.store(state, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -505,11 +601,56 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+// Explicit bind on the asking wrapper, measured up to request_us.
+fn bind_lead(bound: Option<&AtomicU64>, first_ask: bool, request_us: u64) -> Option<u64> {
+    if !first_ask { return None; }
+    let stamp = bound?.load(Ordering::Relaxed);
+    if stamp == u64::MAX { return None; }
+    request_us.checked_sub(stamp.checked_sub(1)?)
+}
+
+#[test]
+fn bind_lead_excludes_unseen_quad_concurrent_and_late_binds() {
+    let bind = AtomicU64::new(0);
+    assert_eq!(bind_lead(Some(&bind), true, 50), None);
+    assert_eq!(bind_lead(None, true, 50), None);
+    bind.store(u64::MAX, Ordering::Relaxed);
+    assert_eq!(bind_lead(Some(&bind), true, 50), None);
+    bind.store(41, Ordering::Relaxed);
+    assert_eq!(bind_lead(Some(&bind), false, 50), None);
+    assert_eq!(bind_lead(Some(&bind), true, 39), None);
+    assert_eq!(bind_lead(Some(&bind), true, 50), Some(10));
+}
+
+// The title can recreate a PSO after its first draw or never create a
+// catalog variant directly. Missing evidence is distinct from frame zero.
+fn creation_lead(title: u32, ask: u64) -> Option<u64> {
+    if title == u32::MAX || ask == u64::MAX { None } else { ask.checked_sub(u64::from(title)) }
+}
+
+#[test]
+fn pipeline_lead_requires_a_title_creation_by_first_use() {
+    assert_eq!(creation_lead(0, 50), Some(50));
+    assert_eq!(creation_lead(30, 30), Some(0));
+    assert_eq!(creation_lead(31, 30), None);
+    assert_eq!(creation_lead(u32::MAX, 100), None);
+    assert_eq!(creation_lead(12, u64::MAX), None);
+}
+
+static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+static RECENT: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+
+// Only read the already loaded index, never do file I/O under QUEUE.
+fn recent_mesh(p: &Pending) -> bool {
+    p.base.is_none() && RECENT.get().is_some_and(|set| set.contains(p.key()))
+        && p.shaders.iter().any(|s| s.stage == "mesh")
+}
+
 fn drawn_set() -> &'static std::collections::HashSet<String> {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN.get_or_init(|| {
         refresh_drawn_commit_guard();
-        let drawn = super::created::drawn();
+        let (drawn, recent) = super::created::drawn();
+        let _ = RECENT.set(recent);
         tracing::info!(
             count = drawn.len(),
             "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
@@ -523,7 +664,7 @@ fn drawn_before(key: &str) -> bool {
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
-/// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
+/// if it was passed over for its blob and released ([`Pending::release_warm`]).
 ///
 /// `skip`: the warm manifest passes it over (`super::manifest::Warm::Skip`)
 /// without describing it; otherwise `describe` makes it, loads it or passes
@@ -675,6 +816,11 @@ fn reuse_counts_distinct_successes_and_gaps_without_rolling_back() {
 pub(crate) fn resident() -> [u64; 4] {
     if crate::cardzones::times() {
         let period = USE_PERIOD.fetch_add(1, Ordering::Relaxed);
+        let leads: [u64; 5] = std::array::from_fn(|i| LEADS[i].swap(0, Ordering::Relaxed));
+        if leads != [0; 5] {
+            tracing::info!(period, ?leads,
+                "pso pending warmed graphics first requests by shared bind lead (unknown, <1ms, <10ms, <50ms, rest)");
+        }
         let [graphics, first_g, back_g] = GRAPHICS_USE.take();
         let [compute, first_c, back_c] = COMPUTE_USE.take();
         tracing::info!(period, graphics, first_g, back_g, compute, first_c, back_c,
@@ -830,11 +976,13 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready<'a>(
+    p: &'a Arc<Pending>, bound: Option<&AtomicU64>,
+) -> Result<&'a HostPipeline, super::PipelineMiss> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first_ask {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(base.key());
@@ -842,17 +990,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(p.key());
+            if crate::cardzones::times() && recent_mesh(p) {
+                tracing::info!(frame, pso = %p.key(), ready = p.made.get().is_some_and(Option::is_some),
+                    warmed = p.warmed(), "pso recent sample");
+            }
         }
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        match budgeted_wait(
+    let mut published = p.made.get();
+    if published.is_none() {
+        let request_us = if crate::cardzones::times() { crate::host::now_us() } else { 0 };
+        let bind_lead_us = bind_lead(bound, first_ask, request_us);
+        let policy = budgeted_wait(
             p.lasting(),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
-        ) {
+        );
+        let blocking = policy == BudgetedWait::DefaultPath && waits_for_all();
+        if first_ask && crate::cardzones::times() {
+            p.first_route.store(route(policy, blocking), Ordering::Relaxed);
+            if blocking && p.warmed() && !p.computes() && p.base.is_none() {
+                let lead = bind_lead(Some(&p.first_bound), true, request_us);
+                LEADS[lead_bucket(lead)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let direct = start(p, REQUESTED, blocking);
+        match policy {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                 // back to the already-compiled `base` pipeline while workers compile
@@ -869,8 +1033,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
             BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
+                if blocking {
+                    wait_for(p, frame, direct, first_ask, request_us, bind_lead_us);
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -879,8 +1043,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+        // A worker may have published while we queued or waited.
+        published = p.made.get();
     }
-    let made = p.made.get()?.as_ref()?;
+    let made = published.ok_or(super::PipelineMiss::Pending)?
+        .as_ref().ok_or(super::PipelineMiss::Unavailable)?;
     if crate::cardzones::times() {
         let period = USE_PERIOD.load(Ordering::Relaxed);
         if p.used_period.load(Ordering::Relaxed) < period {
@@ -888,7 +1055,44 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             usage.touch(&p.used_period, period);
         }
     }
-    Some(made)
+    Ok(made)
+}
+
+// Only a first request which saw no published answer sets a route.
+// A racing publication can therefore report unknown. No scheduling input.
+static LEADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn lead_bucket(us: Option<u64>) -> usize {
+    match us {
+        None => 0,
+        Some(0..=999) => 1,
+        Some(1000..=9999) => 2,
+        Some(10000..=49999) => 3,
+        Some(_) => 4,
+    }
+}
+
+fn route(policy: BudgetedWait, blocking: bool) -> u8 {
+    match policy {
+        BudgetedWait::SkipQuadVariant => 1,
+        BudgetedWait::Wait(_) => 2,
+        BudgetedWait::DefaultPath if blocking => 3,
+        BudgetedWait::DefaultPath => 4,
+    }
+}
+
+fn route_name(value: u8) -> &'static str {
+    match value {
+        1 => "quad_fallback",
+        2 => "budget",
+        3 => "blocking",
+        4 => "frame_budget",
+        _ => "unknown",
+    }
+}
+
+pub(super) fn blocking_calls() -> u64 {
+    IN_WAIT.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1066,7 +1270,9 @@ fn blocked_ms() -> f64 {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(
+    p: &Arc<Pending>, frame: u64, direct: bool, first_ask: bool, request_us: u64, bind_lead_us: Option<u64>,
+) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1087,8 +1293,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             }
         }
     }
+    let start_us = if crate::cardzones::times() { crate::host::now_us() } else { 0 };
     let started = Instant::now();
-    let here = claim(p);
+    let here = direct || claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1118,6 +1325,27 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if crate::cardzones::times() {
         crate::submitzones::waited(crate::submitzones::Wait::Pipeline, waited.as_micros() as u64);
+    }
+    if crate::cardzones::times() && waited.as_micros() >= u128::from(SAMPLE_US) && !holding_input() {
+        let sample_us = crate::host::now_us();
+        let wait_us = waited.as_micros() as u64;
+        let warm = p.warm_state.load(Ordering::Relaxed);
+        let title_frame = p.title_frame.load(Ordering::Relaxed);
+        let title_lead = creation_lead(title_frame, p.asked.load(Ordering::Relaxed));
+        tracing::info!(
+            frame, pso = %p.key(), ask_frame = p.asked.load(Ordering::Relaxed),
+            thread = crate::host::thread_id(), first_ask, made_here = here, direct,
+            warmed = warm != 0, warm_path = warm_path(warm), warm_pressed = (warm & WARM_PRESSED) != 0,
+            request_us, start_us, sample_us, wait_us,
+            title_lead_frames = ?title_lead, recent_mesh = recent_mesh(p),
+            bind_lead_us = ?bind_lead_us,
+            shared_lead_us = ?bind_lead(Some(&p.first_bound), first_ask, request_us),
+            drawn_before = ?DRAWN.get().map(|set| set.contains(p.key())),
+            first_route = route_name(p.first_route.load(Ordering::Relaxed)),
+            quad = p.base.is_some(), base_pso = p.base.as_ref().map(|b| b.key()),
+            compute = p.computes(), lasting = p.lasting(),
+            "pso wait sample"
+        );
     }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
@@ -1163,6 +1391,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
+// Independent of the legacy wait quota. At most one build per published
+// pipeline, potentially several simultaneous waiting threads.
+const SAMPLE_US: u64 = 50_000;
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1342,6 +1573,12 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // Demand was already published and start() synchronized with
+    // release_warm under QUEUE. A maker seen now can't release unasked.
+    // Never use this observation to *grant* ownership.
+    if p.queue_state.load(Ordering::Relaxed) == MAKING {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -1360,7 +1597,7 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    super::blobs::in_play(|| p.make(0));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1560,7 +1797,7 @@ fn queue(p: &Arc<Pending>) -> QueueOutcome {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    if queue_skips_warmed(p.warmed(), p.world.load(Ordering::Relaxed)) {
         return QueueOutcome::Skipped;
     }
     let keep_graphics = keep_graphics_pipelines();
@@ -1592,10 +1829,10 @@ fn queue(p: &Arc<Pending>) -> QueueOutcome {
     // Only the blocking stretch (the menu's hold and the render phases) leaves
     // them out; in play the title's creations are queued as before.
     if !PHASES_DONE.load(Ordering::Relaxed) && !should_queue_unasked(policy) {
-        start(p, BACKGROUND);
+        start(p, BACKGROUND, false);
         return QueueOutcome::DeferredUnseen;
     }
-    start(p, QUEUED);
+    start(p, QUEUED, false);
     QueueOutcome::Queued
 }
 
@@ -1612,6 +1849,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if crate::cardzones::times() && p.title_frame.load(Ordering::Relaxed) == u32::MAX
+        && let Ok(frame) = u32::try_from(crate::frame::current())
+    {
+        p.title_frame.fetch_min(frame, Ordering::Relaxed);
+    }
     // The world's load (after the menu's hold, before the render phases):
     // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
@@ -1630,7 +1872,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    // A shared, published result is final (including a refusal). Released
+    // warmups have no result and still go through the full queue policy.
+    if p.made.get().is_none() {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -2106,8 +2352,20 @@ fn progress() {
             // what it says changes and four times a second for what moves on
             // it ([`wait_due`]): each picture is a whole output's upload.
             if hold {
-                let first_run = !loading_cache;
-                let minutes_left = first_run
+                let Some(style) = crate::overlay::wait_style() else {
+                    if wait_from.take().is_some() {
+                        wait_said = None;
+                        crate::overlay::hide_wait();
+                    }
+                    continue;
+                };
+                // Display only. No history reads from disk and no change to
+                // cache_rebuilt, queue decisions or the rate sampler.
+                let reused = super::blobs::PASSED_OVER.load(Ordering::Relaxed) != 0;
+                let history = reused || DRAWN.get().is_some_and(|set| !set.is_empty());
+                let loading_cache = loading_cache || (compiled == 0 && reused);
+                let first_run = wait_initial(loading_cache, loaded, history);
+                let minutes_left = (!loading_cache && waiting > 0 && made > 0)
                     .then(|| {
                         let (at, from) = rate_samples.front().copied().unwrap_or((Instant::now(), made));
                         minutes_left(made.saturating_sub(from), waiting, at.elapsed())
@@ -2115,7 +2373,7 @@ fn progress() {
                     .flatten();
                 let ms = wait_from.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
                 let wait = crate::overlay::Wait { made, of, loading_cache, first_run, minutes_left, ms };
-                let says = WaitSays::of(&wait);
+                let says = WaitSays::of(&wait, style, crate::overlay::wait_dpi());
                 let due = wait_due(wait_said.as_ref().map(|(said, at)| (said, at.elapsed())), &says);
                 if !due || crate::overlay::show_wait(wait) {
                     if due {
@@ -2125,6 +2383,9 @@ fn progress() {
                         crate::overlay::hide_top();
                     }
                     continue;
+                }
+                if wait_said.take().is_some() {
+                    crate::overlay::hide_wait();
                 }
                 wait_from = None;
             } else if wait_from.take().is_some() {
@@ -2175,62 +2436,59 @@ fn ready_text(made: u64, at: std::time::SystemTime) -> String {
 
 /// How often the progress keeps a (when, made) sample for the rate.
 const RATE_STEP: Duration = Duration::from_secs(10);
-/// The steps of a fade of the wait screen's scenes told apart: more than its
-/// looks while it fades, so that each paints a step of it.
-const WAIT_FADE_STEPS: f32 = 16.0;
-/// How often at most the wait screen is painted anew for its count alone.
-const WAIT_COUNT_STEP: Duration = Duration::from_millis(500);
-/// The pace of what moves on the wait screen ([`crate::overlay::WAIT_MOTION_MS`]),
-/// a little under it so that every look of the progress' loop paints.
-const WAIT_MOTION_STEP: Duration = Duration::from_millis(crate::overlay::WAIT_MOTION_MS - 20);
+// Classify the displayed preparation, never the validity of a blob.
+fn wait_initial(loading_cache: bool, loaded: u64, history: bool) -> bool {
+    !loading_cache && loaded == 0 && !history
+}
 
-/// What the wait screen says: the whole percent done, the count, whether
-/// from the cache, the minutes left and the tip; and its scene, with the
-/// step of its fade into the next (0 while it does not fade).
+/// Count-only changes keep their own cadence in reduced motion.
+const WAIT_COUNT_STEP: Duration = Duration::from_millis(500);
+const WAIT_MOTION_STEP: Duration = Duration::from_millis(crate::overlay::WAIT_MOTION_MS);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WaitSays {
-    percent: u64,
+    percent: Option<u64>,
     made: u64,
     of: u64,
     loading_cache: bool,
+    first_run: bool,
     minutes_left: Option<u64>,
-    tip: u64,
-    scene: (u64, u64),
+    style: crate::overlay::WaitStyle,
+    dpi: (u32, u32),
 }
 
 impl WaitSays {
-    fn of(w: &crate::overlay::Wait) -> WaitSays {
-        WaitSays {
-            percent: w.made.min(w.of).saturating_mul(100).checked_div(w.of).unwrap_or(0),
+    fn of(w: &crate::overlay::Wait, style: crate::overlay::WaitStyle, dpi: (u32, u32)) -> Self {
+        Self {
+            percent: w.percent(),
             made: w.made,
             of: w.of,
             loading_cache: w.loading_cache,
+            first_run: w.first_run,
             minutes_left: w.minutes_left,
-            tip: w.ms / crate::overlay::WAIT_TIP_MS,
-            scene: match crate::overlay::wait_scene_at(w.ms) {
-                (turns, None) => (turns, 0),
-                (turns, Some(into)) => (turns, (into * WAIT_FADE_STEPS) as u64 + 1),
-            },
+            style,
+            dpi,
         }
     }
 }
 
-/// Whether the wait screen is painted anew, after `said` painted `ago`, to say
-/// `says`: at once for a new percent, total, source, time left, tip or step
-/// of its scenes' fade; for the
-/// count alone once [`WAIT_COUNT_STEP`] has passed; for what moves on it
-/// once [`WAIT_MOTION_STEP`] has; not sooner when nothing changed.
+/// A phase change, total, percentage, estimate or accessibility change
+/// is real information. A pulse or shortcut alone never accelerates uploads.
 fn wait_due(said: Option<(&WaitSays, Duration)>, says: &WaitSays) -> bool {
     let Some((said, ago)) = said else { return true };
-    if ago >= WAIT_MOTION_STEP {
+    if says.style.motion && ago >= WAIT_MOTION_STEP {
         return true;
     }
     if said == says {
         return false;
     }
+    if (said.made == 0) != (says.made == 0) {
+        return true; // first evidence of work, even at zero whole percent
+    }
     let count_only = WaitSays { made: says.made, ..*said } == *says;
     !count_only || ago >= WAIT_COUNT_STEP
 }
+
 /// How far back the rate of the time left looks.
 const RATE_WINDOW: Duration = Duration::from_secs(300);
 
@@ -2422,6 +2680,8 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    // Same QUEUED priority, ahead of ordinary graphics at startup.
+    recent: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// [`BACKGROUND`] pipelines, made after all the others.
@@ -2432,10 +2692,30 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            recent: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             background: VecDeque::new(),
         }
+    }
+
+    /// The blocking draw would immediately try to claim its own queue
+    /// entry. For a released mesh PSO claim it here under the same lock,
+    /// without waking a worker or leaving a stale Arc in the request lane.
+    fn take_warmed_mesh(&mut self, p: &Pending) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            || p.asked.load(Ordering::Relaxed) == u64::MAX
+            || !p.warmed() || p.base.is_some()
+            || !p.shaders.iter().any(|s| s.stage == "mesh")
+        {
+            return false;
+        }
+        if crate::cardzones::times() {
+            p.queued_us.store(crate::host::now_us(), Ordering::Relaxed);
+        }
+        p.maker.store(0, Ordering::Release);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        true
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2444,6 +2724,9 @@ impl Queue {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
+        }
+        if prev == NOT_QUEUED && crate::cardzones::times() {
+            p.queued_us.store(crate::host::now_us(), Ordering::Relaxed);
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
@@ -2454,6 +2737,8 @@ impl Queue {
             return Some(false);
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if !PHASES_DONE.load(Ordering::Relaxed) && recent_mesh(p) {
+            self.recent.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2482,6 +2767,10 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| {
+                std::iter::from_fn(|| self.recent.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             });
@@ -2506,31 +2795,39 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+/// Returns true only if the caller now owes one make_here and its
+/// completion. Budgeted and speculative callers never take ownership.
+fn start(p: &Arc<Pending>, priority: u8, blocking: bool) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         // No workers to make it apart from the title: its first draw does.
         if priority == BACKGROUND {
-            return;
+            return false;
         }
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            if crate::cardzones::times() {
+                p.queued_us.store(crate::host::now_us(), Ordering::Relaxed);
+            }
+            p.make(0);
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    let direct = blocking && priority == REQUESTED && queue.take_warmed_mesh(p);
+    let new = if direct { Some(true) } else { queue.push(p, priority) };
+    if let Some(new) = new {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if !direct { AVAILABLE.notify_one(); }
     }
+    direct
 }
 
 fn next(worker: usize) -> (Arc<Pending>, bool) {
@@ -2759,7 +3056,7 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            p.make(worker_id(i));
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -3016,7 +3313,7 @@ static BOOSTS: AtomicU64 = AtomicU64::new(0);
 /// Gives up a pipeline's maker (`slot`, [`Pending::maker`]) when the worker
 /// whose id it holds (`id`, [`worker_id`]) is done with it, however
 /// [`Pending::make`] ends. Left to another worker that took it since: one
-/// released unasked ([`Pending::release_if_unasked`]) can be asked for,
+/// released unasked ([`Pending::release_warm`]) can be asked for,
 /// queued and taken again before the worker that released it gets here.
 struct Making<'a> {
     slot: &'a AtomicU32,
@@ -3284,6 +3581,24 @@ mod tests {
     }
 
     #[test]
+    fn recent_graphics_follow_real_requests_and_compute_and_skip_stale_entries() {
+        let mut q = Queue::new();
+        let ordinary = pending("mesh", "ordinary");
+        let recent = pending("mesh", "recent");
+        let asked = pending("mesh", "asked");
+        let cs = pending("compute", "cs");
+        q.push(&ordinary, QUEUED);
+        q.push(&cs, QUEUED);
+        for p in [&recent, &asked] {
+            p.queue_state.store(QUEUED, Ordering::Relaxed);
+            q.recent.push_back(p.clone());
+        }
+        assert_eq!(q.push(&asked, REQUESTED), Some(false));
+        assert_eq!(drained(&mut q), ["asked", "cs", "recent", "ordinary"]);
+        assert!(q.recent.is_empty());
+    }
+
+    #[test]
     fn deferred_pipeline_still_queues_as_requested_on_first_draw() {
         let mut queue = Queue::new();
         let compute = pending("compute", "c1");
@@ -3382,7 +3697,7 @@ mod tests {
         for pipeline in [&*base, &quad] {
             pipeline.queue_state.store(MAKING, Ordering::Relaxed);
             assert!(!pipeline.release_if_unasked(true));
-            assert!(!pipeline.warmed.load(Ordering::Relaxed));
+            assert!(!pipeline.warmed());
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
 
             pipeline.asked.store(0, Ordering::Relaxed);
@@ -3391,9 +3706,34 @@ mod tests {
 
             pipeline.asked.store(u64::MAX, Ordering::Relaxed);
             assert!(pipeline.release_if_unasked(false));
-            assert!(pipeline.warmed.load(Ordering::Relaxed));
+            assert!(pipeline.warmed());
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+            for (path, label) in [(WARM_MANIFEST, "manifest"), (WARM_BLOB, "blob"), (WARM_RELEASED, "released")] {
+                for pressed in [false, true] {
+                    pipeline.queue_state.store(MAKING, Ordering::Relaxed);
+                    assert!(pipeline.release_warm(false, path, pressed));
+                    let state = pipeline.warm_state.load(Ordering::Relaxed);
+                    assert_eq!(warm_path(state), label);
+                    assert_eq!(state & WARM_PRESSED != 0, pressed);
+                    assert!(pipeline.warmed());
+                    assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn first_draw_after_blob_pass_cannot_return_to_the_warm_queue() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(p.needs_blob_only(false));
+        assert!(p.release_warm(false, WARM_BLOB, false));
+        p.asked.store(18803, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.needs_blob_only(false));
+        assert!(!p.release_warm(false, WARM_RELEASED, true));
+        assert_eq!(p.warm_state.load(Ordering::Relaxed), WARM_BLOB);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(p.made.get().is_none());
     }
 
     #[test]
@@ -3470,6 +3810,69 @@ mod tests {
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn first_route_and_shared_stamp_do_not_promote_or_claim_a_pipeline() {
+        let p = pending("mesh", "late");
+        p.first_bound.fetch_min(5001, Ordering::Relaxed);
+        p.first_bound.fetch_min(9001, Ordering::Relaxed);
+        let lead = bind_lead(Some(&p.first_bound), true, 5005);
+        assert_eq!(lead, Some(5));
+        assert_eq!(lead_bucket(lead), 1);
+        assert_eq!([None, Some(1000), Some(10000), Some(50000)].map(lead_bucket), [0, 2, 3, 4]);
+        assert_eq!(route_name(route(BudgetedWait::DefaultPath, true)), "blocking");
+        assert_eq!(route_name(route(BudgetedWait::DefaultPath, false)), "frame_budget");
+        assert_eq!(route_name(route(BudgetedWait::Wait(Duration::ZERO), false)), "budget");
+        let quad = Pending::quad_of(&p);
+        assert_eq!(route_name(quad.first_route.load(Ordering::Relaxed)), "unknown");
+        assert_eq!(bind_lead(Some(&quad.first_bound), true, 9000), None);
+        assert_eq!(route_name(route(budgeted_wait(false, true, false, None, false), false)), "quad_fallback");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn published_refusal_stays_terminal_across_repeated_binds() {
+        let p = pending("mesh", "refused");
+        p.asked.store(1, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        for _ in 0..2 {
+            assert!(matches!(ready(&p, None), Err(super::super::PipelineMiss::Unavailable)));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        }
+    }
+
+    #[test]
+    fn warmed_mesh_direct_claim_is_exclusive_and_does_not_enqueue() {
+        let mut q = Queue::new();
+        let p = pending("mesh", "released");
+        assert!(!q.take_warmed_mesh(&p));
+        p.warm_state.store(WARM_RELEASED, Ordering::Relaxed);
+        assert!(!q.take_warmed_mesh(&p));
+        p.asked.store(5, Ordering::Relaxed);
+        assert!(q.take_warmed_mesh(&p));
+        assert!(!q.take_warmed_mesh(&p));
+        assert_eq!(q.push(&p, REQUESTED), None);
+        assert!(q.requested.is_empty());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!claim(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        let other = pending("vertex", "not mesh");
+        other.warm_state.store(WARM_RELEASED, Ordering::Relaxed);
+        other.asked.store(6, Ordering::Relaxed);
+        assert!(!q.take_warmed_mesh(&other));
+        let quad = Pending::quad_of(&p);
+        quad.warm_state.store(WARM_RELEASED, Ordering::Relaxed);
+        quad.asked.store(6, Ordering::Relaxed);
+        assert!(!q.take_warmed_mesh(&quad));
+        let already = pending("mesh", "queued");
+        already.warm_state.store(WARM_RELEASED, Ordering::Relaxed);
+        already.asked.store(6, Ordering::Relaxed);
+        assert_eq!(q.push(&already, QUEUED), Some(true));
+        assert!(!q.take_warmed_mesh(&already));
+        assert!(Arc::ptr_eq(&q.pop(0, false).unwrap().0, &already));
+        assert!(!q.take_warmed_mesh(&already));
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -3551,41 +3954,44 @@ mod tests {
     /// four times a second.
     #[test]
     fn the_wait_screen_is_painted_anew_only_when_what_it_says_changes() {
-        use crate::overlay::{WAIT_TIP_MS, Wait};
-        let at = |made, minutes_left, ms| WaitSays::of(&Wait { made, of: 7300, loading_cache: false, first_run: true, minutes_left, ms });
+        use crate::overlay::{Wait, WaitStyle};
+        assert!(wait_initial(false, 0, false));
+        assert!(!wait_initial(true, 0, false));
+        assert!(!wait_initial(false, 1, false));
+        assert!(!wait_initial(false, 0, true)); // cold driver, known drawings
+        let style = WaitStyle { contrast: false, motion: true, solid: false };
+        let at = |made, minutes_left, ms| WaitSays::of(
+            &Wait { made, of: 7300, loading_cache: false, first_run: true, minutes_left, ms }, style, (96, 1080)
+        );
         let said = at(730, Some(9), 0);
-        assert_eq!(said.percent, 10);
+        assert_eq!(said.percent, Some(10));
+        assert!(wait_due(Some((&at(0, None, 0), Duration::ZERO)), &at(1, None, 0)));
         let soon = Duration::from_millis(100);
-        // The first picture, and nothing new: only for what moves, a look later.
         assert!(wait_due(None, &said));
-        assert!(!wait_due(Some((&said, soon)), &said));
-        assert!(wait_due(Some((&said, WAIT_MOTION_STEP)), &said));
+        for ms in [0, 249, 9000, 18000, 36000] {
+            assert!(!wait_due(Some((&said, Duration::from_millis(249))), &at(730, Some(9), ms)));
+        }
         assert!(wait_due(Some((&said, Duration::from_millis(250))), &said));
-        // The count alone: after half a second.
         assert!(!wait_due(Some((&said, soon)), &at(740, Some(9), 0)));
         assert!(wait_due(Some((&said, WAIT_COUNT_STEP)), &at(740, Some(9), 0)));
-        // The percent, the time left and the tip: at once.
-        assert!(wait_due(Some((&said, soon)), &at(803, Some(9), 0)));
-        assert!(wait_due(Some((&said, soon)), &at(730, Some(8), 0)));
-        assert!(wait_due(Some((&said, soon)), &at(730, Some(9), WAIT_TIP_MS)));
-        assert!(!wait_due(Some((&said, soon)), &at(730, Some(9), WAIT_TIP_MS - 1)));
-        // A scene shown still: not for it; while it fades into the next: at each look.
-        use crate::overlay::{WAIT_FADE_MS, WAIT_SCENE_MS};
-        // From the start of the scene's last tip to its last moment: the same tip and scene.
-        let held = at(730, Some(9), (WAIT_SCENE_MS - 1) / WAIT_TIP_MS * WAIT_TIP_MS);
-        assert!(!wait_due(Some((&held, soon)), &at(730, Some(9), WAIT_SCENE_MS - 1)));
-        let fading = at(730, Some(9), WAIT_SCENE_MS);
-        assert!(wait_due(Some((&held, soon)), &fading));
-        assert!(wait_due(Some((&fading, soon)), &at(730, Some(9), WAIT_SCENE_MS + 250)));
-        assert!(wait_due(Some((&at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS - 1), soon)), &at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS)));
-        assert_eq!(at(730, Some(9), WAIT_SCENE_MS + WAIT_FADE_MS).scene, (1, 0));
-        // From the cache, and the total.
-        let cache = WaitSays { loading_cache: true, ..said };
-        assert!(wait_due(Some((&said, soon)), &cache));
-        assert!(wait_due(Some((&said, soon)), &WaitSays { of: 7400, ..said }));
-        // No total, or more made than it: no division by nothing, at most 100.
-        assert_eq!(WaitSays::of(&Wait { made: 5, of: 0, ..Wait::default() }).percent, 0);
-        assert_eq!(WaitSays::of(&Wait { made: 9000, of: 7300, ..Wait::default() }).percent, 100);
+        for change in [
+            at(803, Some(9), 0), at(730, Some(8), 0), at(730, None, 0),
+            WaitSays { loading_cache: true, ..said }, WaitSays { first_run: false, ..said },
+            WaitSays { of: 7400, ..said }, WaitSays { dpi: (144, 1080), ..said },
+        ] {
+            assert!(wait_due(Some((&said, soon)), &change));
+        }
+        let still = WaitSays { style: WaitStyle { motion: false, ..style }, ..said };
+        assert!(wait_due(Some((&said, soon)), &still));
+        assert!(!wait_due(Some((&still, Duration::from_secs(60))), &still));
+        let count = WaitSays { made: 732, ..still };
+        assert!(!wait_due(Some((&still, WAIT_MOTION_STEP)), &count));
+        assert!(wait_due(Some((&still, WAIT_COUNT_STEP)), &count));
+        let share = |made, of| Wait { made, of, ..Wait::default() }.percent();
+        assert_eq!(share(5, 0), None);
+        assert_eq!(share(9000, 7300), None);
+        assert_eq!(share(u64::MAX - 1, u64::MAX), Some(99));
+        assert_eq!(share(u64::MAX, u64::MAX), Some(100));
     }
 
     #[test]
@@ -4147,7 +4553,7 @@ mod tests {
             || Some("host pipeline"),
         );
         assert_eq!(made, Some(Some("host pipeline")));
-        assert!(!p.warmed.load(Ordering::Relaxed), "not released");
+        assert!(!p.warmed(), "not released");
 
         // Nothing asked: released, nothing made.
         let q = pending("pixel", "warm unasked");
@@ -4155,7 +4561,7 @@ mod tests {
             panic!("not made")
         });
         assert_eq!(made, None);
-        assert!(q.warmed.load(Ordering::Relaxed));
+        assert!(q.warmed());
         assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         // Passed over for its blob on disk without the manifest: the same.
@@ -4240,7 +4646,7 @@ mod tests {
         assert_eq!(v.maker.load(Ordering::Acquire), 0);
     }
 
-    /// A worker that released its pipeline unasked ([`Pending::release_if_unasked`])
+    /// A worker that released its pipeline unasked ([`Pending::release_warm`])
     /// can see it asked for, queued and taken by another worker before its
     /// own guard drops: the guard leaves the new worker's id, so a thread
     /// waiting for the pipeline raises the worker that makes it.

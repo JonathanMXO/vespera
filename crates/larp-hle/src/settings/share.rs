@@ -88,7 +88,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
+    out.push(entry(MENU_SECTION, "look", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -260,7 +260,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match l.value.to_ascii_lowercase().as_str() {
+                // (Earlier versions wrote the classic panel as their default: no choice of anyone's.)
+                "style" => {}
+                "look" => match l.value.to_ascii_lowercase().as_str() {
                     "classic" => plan.menu.push(MenuSet::Style { classic: true }),
                     "new" => plan.menu.push(MenuSet::Style { classic: false }),
                     _ => bad(&mut plan),
@@ -739,7 +741,7 @@ mod tests {
         vec![
             entry(SETTINGS_SECTION, "gamma", "default"),
             entry(SETTINGS_SECTION, "upscaler", "default"),
-            entry(MENU_SECTION, "style", "new"),
+            entry(MENU_SECTION, "look", "new"),
             entry(MENU_SECTION, "see", "30"),
             entry(MENU_SECTION, "text", "large"),
             entry(MENU_SECTION, "advisor", "0"),
@@ -810,7 +812,7 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored_and_invalid_values_are_skipped() {
         let text = "[larp-settings]\nversion = 1\n[settings]\nno_such_option = 3\ngamma = banana\nupscaler = default\n\
-                    [menu]\nsee = 33\nstyle = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
+                    [menu]\nsee = 33\nstyle = classic\nlook = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
                     invert_y = maybe\n[extras]\nx = 1\n";
         let plan = plan(&parse(text).unwrap());
         assert_eq!(plan.settings.len(), 1);
@@ -819,7 +821,7 @@ mod tests {
         let skipped: Vec<&str> = plan.skipped.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             skipped,
-            ["settings.gamma", "menu.see", "menu.style", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
+            ["settings.gamma", "menu.see", "menu.look", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
         );
         assert_eq!(plan.ignored, ["settings.no_such_option", "menu.future_thing", "extras.x"]);
         assert_eq!(plan.count(), 1);

@@ -181,7 +181,7 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polls: stats::Polls::default() },
     );
     put(out, array)
 }
@@ -248,7 +248,15 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = effective;
+        let mut lanes = scheduler.lock();
+        let grew = effective > lanes.staging;
+        lanes.staging = effective;
+        // A blocked front may now fit even before another read retires.
+        // Let start() recheck the winner without resetting its bypasses.
+        if grew && std::mem::take(&mut lanes.starved) {
+            drop(lanes);
+            scheduler.work.notify_all();
+        }
     }
     S_OK
 }
@@ -343,6 +351,7 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    polls: stats::Polls,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -350,17 +359,24 @@ type Array = *mut Instance<StatusArray>;
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
+    read_entry(this, index, false)
+}
+
+fn read_entry(this: Array, index: u32, poll: bool) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    let state = &unsafe { &*this }.state;
+    let Some(entry) = state.entries.get(index as usize) else { return E_INVALIDARG };
+    if poll && index == 0 && stats::enabled() {
+        state.polls.observe(entry)
+    } else {
+        entry.load(Ordering::Acquire)
+    }
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    read_entry(this, index, true) != E_PENDING
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -527,7 +543,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
+    static STARTED: OnceLock<bool> = OnceLock::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
@@ -549,7 +565,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
         })
         .as_ref()?;
-    STARTED.call_once(|| {
+    let ready = STARTED.get_or_init(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
@@ -566,6 +582,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        // Do not hand out a queue that can never retire a read or
+        // publish a status. Partial startup still has forward progress.
+        if started == 0 {
+            tracing::error!("dstorage: no worker could start");
+            return false;
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -573,8 +595,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         if stats::enabled() {
             larp_gpu::on_timed_report(stats::report);
         }
+        true
     });
-    Some(scheduler)
+    (*ready).then_some(scheduler)
 }
 
 impl Scheduler {
@@ -619,11 +642,16 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        if result.is_ok() && matches!(job.into, Some(Destination::Title))
-            && let Some((at, len)) = job.request.address_destination() {
-            larp_gpu::pager::read_completed(at, len);
-        }
+        let result = execute(&job.request, job.into.as_ref()).map(|(served, written)| {
+            // The reservation covers capacity. Only the produced prefix
+            // can supply a watched input, even on a successful request.
+            if written != 0 && matches!(job.into, Some(Destination::Title))
+                && let Some((at, _)) = job.request.address_destination()
+            {
+                larp_gpu::pager::read_completed(at, written, job.lane, job.seq);
+            }
+            served
+        });
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -640,7 +668,7 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into @ Destination::Buffer(_)) = job.into.take() {
-            stats::timed(Phase::Land, || larp_gpu::mips::landed(into, result.is_ok()));
+            stats::timed(Phase::Land, || larp_gpu::mips::landed_request(into, result.is_ok(), Some(job.seq)));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -759,7 +787,7 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(job.lane, Some(job));
         }
     }
 
@@ -789,14 +817,20 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    let queued = now.for_read(lane.reads.len());
+                    lane.reads.push_back((seq, request, queued, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    if status.index == 0 && stats::enabled() {
+                        status.owner().polls.submitted(id, seq);
+                    }
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
-        lane.flush();
+        lane.flush(id, None);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -822,7 +856,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, lane: u64, retiring: Option<&Job>) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -838,7 +872,9 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            stats::published(status.submitted, seq,
+                retiring.filter(|job| job.seq < seq).map(|job| (job.seq, job.queued, lane, self.class)));
+            larp_gpu::pager::read_status(lane, seq, first.is_none());
         }
     }
 }
@@ -889,7 +925,23 @@ fn close_lane(id: u64) {
             dropped.push(into);
         }
     }
-    lane.statuses.clear(); // releases their arrays
+    for (seq, status) in lane.statuses.drain(..) {
+        if status.index == 0 && stats::enabled() {
+            status.owner().polls.cancelled(seq);
+        }
+    }
+    // A cancelled front request may have exhausted the bypass budget.
+    // Reconsider other queues now, even if this lane still has a slow
+    // in-flight read. start() checks the new winner against actual staging.
+    if lanes.blocked.is_some_and(|b| b.lane == id) {
+        lanes.blocked = None;
+        if std::mem::take(&mut lanes.starved) {
+            scheduler.work.notify_all();
+        }
+    }
+    // Enqueuers waiting for room can already observe closed. Only the
+    // closer must wait for the writes still in progress.
+    scheduler.finished.notify_all();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -897,7 +949,6 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
     drop(lanes);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
@@ -935,7 +986,7 @@ impl Request {
     }
 }
 
-/// Whether a read the layer serves, enqueued and not finished or dropped,
+/// Whether a read the layer serves, waiting for room or enqueued and not finished or dropped,
 /// writes title memory in `[at, at + len)` by address: the streaming
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
@@ -987,9 +1038,13 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn owner(&self) -> &StatusArray {
+        // SAFETY: the status holds a reference until dropped.
+        &unsafe { &*self.array }.state
+    }
+
     fn entry(&self) -> &AtomicI32 {
-        // SAFETY: we hold a reference; the index was checked when enqueued.
-        &unsafe { &*self.array }.state.entries[self.index as usize]
+        &self.owner().entries[self.index as usize]
     }
 }
 
@@ -1006,13 +1061,14 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    if index == 0 && stats::enabled() { state.polls.reset(); }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -1056,10 +1112,21 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
+    let mut pressure: Option<stats::Producer> = None;
     let mut lanes = scheduler.lock();
+    // A full queue releases the lock while waiting. Keep the destination
+    // visible to the pager across that wait, including repeated wakeups.
+    // On success this same registration passes to the command in the lane.
+    let destination = match &command {
+        Command::Read(r, _) => r.address_destination(),
+        Command::Status(_) => None,
+    };
+    lanes.destinations.add(destination);
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            lanes.destinations.remove(destination);
             drop(lanes);
+            if let Some(p) = pressure { p.finish(true); }
             drop_unrun(command);
             return; // closed: dropped (a status releases its array; mip reads land failed)
         };
@@ -1067,9 +1134,17 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
-        // Full with commands the title has not submitted: nothing would
-        // ever make room. They go now.
-        if !lane.unsubmitted.is_empty() {
+        // Older reads and their status markers also occupy slots. Let
+        // them retire before exposing a new, possibly still unmapped batch.
+        // Only a queue full of unsubmitted commands cannot drain on its own.
+        let force = lane.unsubmitted.len() + 1 >= lane.capacity.max(2);
+        if stats::enabled() {
+            let p = pressure.get_or_insert_with(|| stats::Producer::new(id,
+                matches!(&command, Command::Status(_)),
+                [lane.unsubmitted.len(), lane.reads.len(), lane.running.len(), lane.statuses.len()]));
+            if force { p.forced = true; } else { p.waits = p.waits.saturating_add(1); }
+        }
+        if force {
             lanes.submit(id);
             scheduler.work.notify_all();
             continue;
@@ -1079,14 +1154,16 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        lanes.destinations.remove(destination);
         drop(lanes);
+        if let Some(p) = pressure { p.finish(true); }
         drop_unrun(command);
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
+    drop(lanes);
+    if let Some(p) = pressure { p.finish(false); }
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1111,7 +1188,8 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Says why a request failed; its result.
+/// Says why a request failed; its result. Never follow the borrowed
+/// debug name on a worker after the enqueue call has returned.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
@@ -1120,7 +1198,6 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         destination_size = request.destination_size,
         intermediate_size = request.intermediate_size,
         tag = request.tag,
-        name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
@@ -1129,7 +1206,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>) -> Result<(Served, usize), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1139,7 +1216,6 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             tracing::error!(
                 options = format_args!("{options:#x}"),
                 destination_size = request.destination_size,
-                name = text(request.name),
                 "dstorage: requests that name their destination by physical pages are not supported: they fail \
                  with their destinations unwritten"
             );
@@ -1184,7 +1260,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 Ok(size)
             })
         })
-        .map(|()| Served::Plain)
+        .map(|written| (Served::Plain, written))
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1208,11 +1284,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 Ok(n)
             })
         })?;
-        return Ok(Served::Stored);
+        return Ok((Served::Stored, n));
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
+    let written = stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
@@ -1230,7 +1306,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         size,
         "dstorage: request done"
     );
-    Ok(Served::Decoded)
+    Ok((Served::Decoded, written))
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1383,7 +1459,8 @@ fn read_exact_at(file: &std::fs::File, offset: u64, out: &mut [u8]) -> Result<()
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], offset + done as u64) {
+        let at = offset.checked_add(done as u64).ok_or(E_INVALIDARG)?;
+        match file.seek_read(&mut out[done..], at) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1404,7 +1481,7 @@ fn into_destination(
     into: Option<&Destination>,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: into the destination");
     match into {
         Some(Destination::Title) => {}
@@ -1413,7 +1490,7 @@ fn into_destination(
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
             let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            return fill(out);
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1431,7 +1508,7 @@ fn into_destination(
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    done
 }
 
 /// Slots by the 2020 order, which the argument shapes at

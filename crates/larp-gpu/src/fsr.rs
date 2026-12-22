@@ -398,10 +398,11 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, dispatch: u64) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, dispatch: u64, history_id: u64) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let camera = crate::dlssfg::dispatch_camera();
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
@@ -440,8 +441,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved[i].is_some() { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                *resource = match &host[i] {
+                    Some(h) => ffx::resource(&h.texture, stated),
                     None => ffx::Resource::NONE,
                 };
             }
@@ -488,14 +489,26 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for (i, from, to) in transition_slots(&moved) {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        // On success keep depth and vectors in their readable layouts
+        // through the FG copies. Restore once, in the original slot order.
+        let restore = || {
+            for (i, from, to) in transition_slots(&moved) {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        };
+        if result != Some(ffx::OK) {
+            restore();
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
-        list.hold(Box::new(runtime.clone()));
+        if result == ffx::OK && runtime.library == ffx::Library::Amd {
+            let keep = runtime.clone();
+            list.hold_upscale(move |_| keep.history.enqueued(dispatch, reset));
+        } else {
+            list.hold(Box::new(runtime.clone()));
+        }
         if result != ffx::OK {
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
@@ -503,12 +516,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        if runtime.library == ffx::Library::Amd {
+            runtime.history.recorded_on(title_list, dispatch);
+        }
+        let [Some(color), Some(depth), Some(vectors), Some(output)] =
+            [0usize, 1, 2, OUTPUT].map(|i| host[i].as_ref())
+        else {
+            crate::dlssfg::missing_dispatch(title_list);
+            restore();
+            return;
+        };
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(
             list,
             title_list,
             &crate::dlssfg::Dispatched {
+                dispatch, history_id, upscaler: runtime.library.name(),
+                sr: [color, depth, vectors, output],
+                camera, frame_ms: title.frame_ms,
                 depth: named[1],
                 vectors: named[2],
                 render: title.render,
@@ -523,8 +549,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        restore();
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
+    if ran && code != ffx::OK {
+        crate::dlssfg::missing_dispatch(title_list);
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
     }

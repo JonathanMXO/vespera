@@ -384,6 +384,18 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    // Only for grouped phase 67 timing. Include null slots and actual
+    // description words, never dereference or log the title address.
+    pub(crate) fn timing_key(&self, prior: u64) -> u64 {
+        let mut key = prior.rotate_left(17) ^ self.resource as u64 ^ u64::from(self.described);
+        if self.described != 0 {
+            for word in self.desc {
+                key = key.rotate_left(11) ^ u64::from(word);
+            }
+        }
+        key
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -1521,6 +1533,35 @@ pub(crate) struct Record {
     pub(crate) i: u32,
     pub(crate) generation: u32,
     pub(crate) carried: [u32; 5],
+}
+
+impl Record {
+    // Placed and mip records can pack address bits or handles here.
+    // Only the live view found by this record can confirm the final word.
+    // This identifies a table entry, never a physical allocation lifetime.
+    pub(crate) fn timing_entry(&self, live: Option<u32>, word: u32) -> Option<(u32, u32)> {
+        (live == Some(word) && (1..=GENERATIONS).contains(&self.generation))
+            .then_some((self.i, self.generation))
+    }
+}
+
+#[test]
+fn timing_exposes_only_plain_generations_and_distinguishes_requested_subviews() {
+    let mut record = Record { i: 0, generation: 42, carried: [0; 5] };
+    assert_eq!(record.timing_entry(Some(7), 7), Some((0, 42)));
+    assert_eq!(record.timing_entry(None, 7), None);
+    assert_eq!(record.timing_entry(Some(6), 7), None);
+    record.generation = 0;
+    assert_eq!(record.timing_entry(Some(7), 7), None);
+    for kind in [PLACED, MIP, CONSTANT] {
+        record.generation = (kind << KIND_SHIFT) | 42;
+        assert_eq!(record.timing_entry(Some(7), 7), None);
+    }
+    let mut target = RtvRecord { tag: RTV_TAG, resource: std::ptr::null(), described: 1, desc: [0; 6] };
+    let key = target.timing_key(0);
+    target.desc[2] = 1;
+    assert_ne!(key, target.timing_key(0));
+    assert_ne!(target.timing_key(0), target.timing_key(key));
 }
 
 /// The record at `handle` (a slot of a view heap), if it names a view that

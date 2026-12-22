@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 /// How much larger the figures (Bahnschrift) are drawn than the size asked.
-pub(crate) const FIGURES: f32 = 1.18;
+pub(crate) const FIGURES: f32 = 1.0;
 
 /// A premultiplied RGBA picture (bytes R, G, B, A).
 pub(crate) struct Canvas {
@@ -33,8 +33,8 @@ impl Face {
     /// The name Windows knows it by, and gives back.
     fn name(self) -> &'static str {
         match self {
-            Face::Plain => "Verdana",
-            Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Plain => "Segoe UI",
+            Face::Names => super::super::SORA_FACE,
         }
     }
 }
@@ -43,6 +43,15 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
+}
+
+/// How much of the pixel with its middle at `(x, y)` is inside a box with corners of radius `r`.
+pub(crate) fn inside((x, y): (f32, f32), (x0, y0, x1, y1): (f32, f32, f32, f32), r: f32) -> f32 {
+    let dx = ((x - (x0 + x1) / 2.0).abs() - (x1 - x0) / 2.0 + r).max(-r);
+    let dy = ((y - (y0 + y1) / 2.0).abs() - (y1 - y0) / 2.0 + r).max(-r);
+    let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - r;
+    (0.5 - out).clamp(0.0, 1.0)
 }
 
 impl Canvas {
@@ -56,8 +65,44 @@ impl Canvas {
         }
     }
 
+    /// The face of a text of `weight`: Sora for figures and headings, where it has their letters.
+    fn face_for(&self, weight: i32, text: &str) -> Face {
+        if weight >= 600 && super::super::has_letters(text) { Face::Names } else { self.face }
+    }
+
+    /// The width [`Canvas::text`] gives `text`.
+    pub fn measure(&self, size: f32, weight: i32, text: &str) -> f32 {
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(self.face_for(weight, text));
+            g.cached(size, weight, text).map_or(0.0, |m| m.0 as f32)
+        })
+    }
+
+    /// `text` standing on `base`, or ending at `x` for [`Align::Right`]; returns its width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write(&mut self, x: f32, base: f32, size: f32, weight: i32, color: [u8; 3], align: Align, text: &str) -> f32 {
+        // (How far the letters' foot is under their cell's top: Sora's, Segoe UI's.)
+        let foot = if self.face_for(weight, text) == Face::Names { 1.22 } else { 1.079 };
+        let x = if align == Align::Right { x - self.measure(size, weight, text) } else { x };
+        self.text(x, base - foot * size, size, weight, color, 1.0, Align::Left, text)
+    }
+
+    /// A box with round ends of radius `r`, its edge smoothed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: [u8; 3], alpha: f32) {
+        let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+        for y in y0.floor() as i32..y1.ceil() as i32 {
+            for x in x0.floor() as i32..x1.ceil() as i32 {
+                let cover = inside((x as f32 + 0.5, y as f32 + 0.5), (x0, y0, x1, y1), r);
+                self.put(x, y, color, alpha * cover);
+            }
+        }
+    }
+
     /// `color` at `alpha` over what is there, at one pixel.
-    fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
+    pub fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
             return;
         }
@@ -94,41 +139,20 @@ impl Canvas {
         let Some(found) = GDI.with(|g| {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
-            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
-                Face::Names
-            } else {
-                self.face
-            });
+            // (As the settings menu: figures and headings in Sora, the rest in Segoe UI.)
+            g.choose(self.face_for(weight, text));
             g.cached(size, weight, text)
         }) else {
             return 0.0;
         };
         let (w, h, mask) = (found.0, found.1, &found.2);
-        let x0 = match align {
-            Align::Left => x,
-        }
-        .round() as i32;
-        // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
-            Face::Names
-        } else {
-            self.face
-        }) {
-            size * 0.08
-        } else {
-            0.0
-        };
-        let y0 = (y + lower).round() as i32;
-        // A dark halo first (below and to the right, and a lighter one on the other sides), so that
-        // small text reads over a bright picture and over a grey one (no backdrop).
+        let x0 = if align == Align::Right { x - w as f32 } else { x }.round() as i32;
+        let y0 = y.round() as i32;
+        // A faint shadow first: the softened glass under the letters does the rest.
         let off = (size / 14.0).round().max(1.0) as i32;
         for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
+            (off, off, [0u8, 0, 0], 0.30 * alpha),
+            (0, off, [0u8, 0, 0], 0.22 * alpha),
             (0, 0, color, alpha),
         ] {
             for yy in 0..h {
@@ -149,16 +173,6 @@ impl Canvas {
     }
 }
 
-/// Whether this thread's GDI draws `face` in one of Bahnschrift's.
-fn narrow_here(face: Face) -> bool {
-    face != Face::Plain
-        && GDI.with(|g| {
-            g.borrow()
-                .as_ref()
-                .is_some_and(|g| g.found.get(&face) == Some(&true))
-        })
-}
-
 fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
@@ -166,7 +180,7 @@ fn is_digit(unit: u16) -> bool {
 /// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
 /// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
 fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
+    weight >= 600
         && wide.iter().any(|&u| is_digit(u))
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
@@ -212,6 +226,7 @@ impl Gdi {
         let (bw, bh) = (4096u32, 512u32);
         // SAFETY: a memory DC and a DIB section of our own, selected into it for the run.
         unsafe {
+            super::super::letters();
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
             bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -271,7 +286,9 @@ impl Gdi {
                         0,
                         0,
                         0,
-                        weight,
+                        // (Sora's file is its one heavier weight, called regular: asked for more,
+                        // Windows would thicken it again.)
+                        if self.face == Face::Names { 400 } else { weight },
                         0,
                         0,
                         0,
@@ -365,7 +382,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                tabular(weight, &wide).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

@@ -1367,6 +1367,10 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    drop(regions);
+    if (kind, flags, protect) == POOL {
+        crate::poolheap::placed_anew();
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {

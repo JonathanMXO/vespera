@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod blend;
 mod font;
 pub mod perf;
 mod painted;
@@ -174,7 +175,57 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    Painted(Painter, Glass),
+}
+
+/// How a painted picture lies over the frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Glass {
+    /// The alpha of the picture's background: the frame under it shows through softened, and what
+    /// is less solid is the picture's edge. 0: blended over the frame as it is.
+    pub ground: u8,
+    /// Against the right edge, so that the middle of the frame stays in sight; else in the middle.
+    pub right: bool,
+}
+
+/// The alpha of a background `solid` (0 to 1): at least a trace, which keeps it glass.
+pub fn ground(solid: f32) -> u8 {
+    (solid * 255.0).round().clamp(1.0, 255.0) as u8
+}
+
+/// Sora in one weight, Vespera's letters (SIL Open Font License 1.1, `assets/fonts`).
+static SORA: &[u8] = include_bytes!("../../../assets/fonts/VesperaSora.ttf");
+/// The name Windows knows it by once [`letters`] ran.
+pub const SORA_FACE: &str = "Vespera Sora";
+
+/// Whether Sora writes all of `text`: it has the Latin letters and their marks, not the Cyrillic
+/// or Chinese ones, which Windows would give as empty boxes. Such a text is for Segoe UI.
+pub fn has_letters(text: &str) -> bool {
+    text.chars().all(|c| match c {
+        '\u{124}' | '\u{125}' | '\u{132}' | '\u{133}' | '\u{138}' | '\u{13f}' | '\u{140}' | '\u{149}' => false,
+        '\0'..='\u{17e}' | '–' | '—' | '‘'..='‚' | '“'..='„' | '†'..='•' | '…' | '€' | '™' | '−' => true,
+        _ => false,
+    })
+}
+
+/// Makes Sora known to this process alone (nothing is installed); once.
+pub fn letters() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let mut fonts = 0u32;
+        // SAFETY: the font's bytes, which live as long as the process, and their length.
+        let handle = unsafe {
+            windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                SORA.as_ptr().cast(),
+                SORA.len() as u32,
+                std::ptr::null(),
+                &mut fonts,
+            )
+        };
+        if handle.is_null() || fonts == 0 {
+            tracing::warn!("overlay: the panels' own letters could not be loaded, Windows' are used");
+        }
+    });
 }
 
 static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
@@ -212,8 +263,8 @@ pub fn show(panel: Panel) {
 
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
-pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+pub fn show_painted(painter: Painter, glass: Glass) {
+    put_content(Place::Middle, Content::Painted(painter, glass));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -229,37 +280,49 @@ pub struct Wait {
     pub of: u64,
     /// Read from the cache rather than made anew.
     pub loading_cache: bool,
-    /// Made anew on a first run (or a new driver), with the minutes left
-    /// when known.
+    /// Initial preparation of this batch, with no prior use observed.
+    /// False without loading_cache indicates a rebuild.
     pub first_run: bool,
     pub minutes_left: Option<u64>,
-    /// Milliseconds since the screen first showed: the painter's clock for
-    /// its tips, which turn every [`WAIT_TIP_MS`], and its scenes
-    /// ([`wait_scene_at`]).
+    /// Elapsed since the first picture. Never used to infer progress.
     pub ms: u64,
 }
 
-/// How long each of the wait screen's tips shows: the screen is painted
-/// anew when the tip turns, and otherwise only when what it says changes.
-pub const WAIT_TIP_MS: u64 = 6000;
-/// How long the wait screen shows each of its scenes before it fades into
-/// the next, and how long the fade takes: the screen is painted anew at each
-/// look while it fades, and not for its scene while it does not.
-pub const WAIT_SCENE_MS: u64 = 15_000;
-pub const WAIT_FADE_MS: u64 = 3_000;
-/// How often the wait screen is painted anew for what moves on it (its painter's glints, boat,
-/// gulls, stars and neon): a look every quarter second, the progress' own pace. A look at 1080p
-/// is a few milliseconds of one thread and an upload of the output, beside the workers'
-/// compiles.
+impl Wait {
+    /// A changing total may briefly be inconsistent. Never announce
+    /// completion by rounding up, saturating a product or assuming a total.
+    pub fn percent(&self) -> Option<u64> {
+        (self.of > 0 && self.made <= self.of)
+            .then(|| (100 * u128::from(self.made) / u128::from(self.of)) as u64)
+    }
+}
+
+pub const WAIT_TIP_MS: u64 = 9_000;
 pub const WAIT_MOTION_MS: u64 = 250;
 
-/// The wait screen's scene at `ms`: how many it has turned through (the
-/// painter takes it modulo its number of scenes) and, while it fades into the
-/// next, how far (0 to 1).
-pub fn wait_scene_at(ms: u64) -> (u64, Option<f32>) {
-    let period = WAIT_SCENE_MS + WAIT_FADE_MS;
-    let (turns, into) = (ms / period, ms % period);
-    (turns, (into >= WAIT_SCENE_MS).then(|| (into - WAIT_SCENE_MS) as f32 / WAIT_FADE_MS as f32))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitStyle {
+    pub contrast: bool,
+    pub solid: bool,
+    pub motion: bool,
+}
+
+static WAIT_STYLE: std::sync::OnceLock<fn() -> Option<WaitStyle>> = std::sync::OnceLock::new();
+
+/// The native painter can also tell the progress thread the title is exiting.
+pub fn set_wait_style(style: fn() -> Option<WaitStyle>) {
+    let _ = WAIT_STYLE.set(style);
+}
+
+pub(crate) fn wait_style() -> Option<WaitStyle> {
+    match WAIT_STYLE.get() {
+        Some(style) => style(),
+        None => Some(WaitStyle { contrast: false, solid: true, motion: false }),
+    }
+}
+
+pub fn wait_dpi() -> (u32, u32) {
+    crate::host::shown_dpi().unwrap_or((96, 0))
 }
 
 /// Paints the wait screen for an output `width` x `height` (as a [`Painter`]).
@@ -275,7 +338,7 @@ pub fn set_wait_painter(painter: WaitPainter) {
 }
 
 /// What lets go of what the wait screen's painter keeps between its
-/// pictures (the scene it paints once), called when the wait ends.
+/// pictures (one static background), called when the wait ends.
 pub fn set_wait_release(release: fn()) {
     let _ = WAIT_RELEASE.set(release);
 }
@@ -284,8 +347,76 @@ pub fn set_wait_release(release: fn()) {
 /// next present on; false without a painter.
 pub(crate) fn show_wait(wait: Wait) -> bool {
     let Some(&paint) = WAIT_PAINTER.get() else { return false };
-    put_content(Place::Backdrop, Content::Painted(std::sync::Arc::new(move |w, h| paint(&wait, w, h))));
+    put_content(Place::Backdrop, Content::Painted(std::sync::Arc::new(move |w, h| {
+        paint(&wait, w, h).or_else(|| wait_reserve(wait, w, h))
+    }), Glass::default()));
     true
+}
+
+/// A failed allocation or drawing surface can occur after registration.
+fn wait_reserve(wait: Wait, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let key = match wait.percent() {
+        Some(100) => "wait.finishing",
+        _ if wait.loading_cache => "wait.loading",
+        _ => "wait.preparing",
+    };
+    let count = match wait.percent() {
+        Some(pct) => format!("{} / {}  {pct} %", wait.made, wait.of),
+        None if wait.made > 0 => wait.made.to_string(),
+        None => "…".to_owned(),
+    };
+    let line = |text, tone| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] };
+    let panel = Panel {
+        columns: 1,
+        rows: vec![line(larp_core::i18n::text(key).to_owned(), Tone::Text), line(count, Tone::Value)],
+    }.fit(1);
+    let s = scale(&panel, w, h);
+    if s == 0 { return None; }
+    let p = raster(&panel, Look::menu(s));
+    Some((p.width, p.height, p.pixels.into_iter().map(|[r, g, b]| [r, g, b, 255]).collect()))
+}
+
+/// [`has_letters`] promises only what the font file has, in every language's texts.
+#[test]
+fn sora_has_every_letter_promised() {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    letters();
+    assert!(has_letters("Przygotowywanie · Şağ ı: 100 % − 2×"));
+    assert!(!has_letters("Загрузка") && !has_letters("正在准备") && !has_letters("a → b"));
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../locales");
+    let mut all = std::collections::BTreeSet::new();
+    for file in std::fs::read_dir(folder).unwrap().flatten() {
+        all.extend(std::fs::read_to_string(file.path()).unwrap().chars().filter(|c| !c.is_control()));
+    }
+    let promised: Vec<u16> = all.iter().filter(|c| has_letters(&c.to_string())).map(|&c| c as u16).collect();
+    assert!(promised.len() > 100);
+    let name: Vec<u16> = SORA_FACE.encode_utf16().chain([0]).collect();
+    let mut glyphs = vec![0u16; promised.len()];
+    // SAFETY: a DC and a font of our own, both let go of; the buffers and their length.
+    let n = unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let font = CreateFontW(-32, 0, 0, 0, 400, 0, 0, 0, u32::from(DEFAULT_CHARSET), 0, 0, 0, 0, name.as_ptr());
+        let old = SelectObject(dc, font);
+        let n = GetGlyphIndicesW(dc, promised.as_ptr(), promised.len() as i32, glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteDC(dc);
+        n
+    };
+    assert_eq!(n as usize, promised.len());
+    let missing: Vec<_> = promised.iter().zip(&glyphs).filter(|(_, g)| **g == 0xFFFF).map(|(c, _)| char::from_u32(u32::from(*c))).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn wait_reserve_is_opaque_and_bounded_even_without_a_total() {
+    for (made, of) in [(3, 0), (2, 2), (5, 3), (4, 8)] {
+        let wait = Wait { made, of, ..Wait::default() };
+        assert!(wait_reserve(wait, 1, 1).is_none());
+        let (w, h, pixels) = wait_reserve(wait, 1280, 720).unwrap();
+        assert!(w <= 1280 && h <= 720 && pixels.len() == (w * h) as usize);
+        assert!(pixels.iter().all(|p| p[3] == 255));
+    }
 }
 
 /// Whether the wait screen shows: its painter keeps what it paints once only
@@ -300,20 +431,16 @@ pub fn wait_shown() -> bool {
 pub(crate) fn hide_wait() {
     take_away(Place::Backdrop);
     *SLOTS[Place::Backdrop as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // No slot or painter lock held while a concurrent recording finishes.
+    copy::release_wait();
     if let Some(release) = WAIT_RELEASE.get() {
         release();
     }
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
-pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+pub(crate) fn show_painted_in_corner(painter: Painter, ground: u8) {
+    put_content(Place::Corner, Content::Painted(painter, Glass { ground, right: false }));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -545,6 +672,7 @@ pub(crate) struct Picture {
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    glass: Glass,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -716,6 +844,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+        glass: Glass::default(),
     }
 }
 
@@ -820,13 +949,13 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint, glass) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels), glass };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
     }
@@ -893,7 +1022,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+    Picture { width: nw as u32, height: nh as u32, pixels, rgba, glass: picture.glass }
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -911,193 +1040,6 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 
 pub(crate) use copy::{record, record_present};
 
-/// A painted picture blended over the back buffer by each pixel's alpha:
-/// one triangle whose pixel shader reads the picture from an upload
-/// buffer (after Darner's see-through pass, host/overlay.rs).
-mod blend {
-    use std::sync::{Mutex, OnceLock};
-
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::core::s;
-
-    use crate::host::{Host, transition};
-
-    const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
-ByteAddressBuffer picture : register(t0);
-static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
-static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
-static const float3x3 BT709_TO_BT2020 = {
-    0.6274039, 0.3292830, 0.0433131,
-    0.0690973, 0.9195404, 0.0113623,
-    0.0163914, 0.0880133, 0.8955953,
-};
-[RootSignature(RS)]
-float4 corner(uint i : SV_VertexID) : SV_Position {
-    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
-}
-[RootSignature(RS)]
-float4 shade(float4 at : SV_Position) : SV_Target {
-    // Kept inside the picture: helper lanes past its edge must not read
-    // outside the buffer (a root view has no bounds check).
-    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
-    uint word = picture.Load(p.y * pitch + p.x * 4);
-    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
-    if (linear_light != 0) {
-        float3 lo = c.rgb / 12.92;
-        float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
-        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
-    }
-    if (pq != 0) {
-        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
-        float3 q = pow(saturate(c.rgb), PQ_M1);
-        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
-    }
-    return c;
-}
-"#;
-
-    struct Pass {
-        root: ID3D12RootSignature,
-        vs: Vec<u8>,
-        ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
-    }
-    // SAFETY: D3D12 objects are free-threaded.
-    unsafe impl Send for Pass {}
-    // SAFETY: as above.
-    unsafe impl Sync for Pass {}
-
-    fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-        PASS.get_or_init(|| {
-            let made = || -> windows::core::Result<Pass> {
-                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
-            };
-            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
-        })
-        .as_ref()
-    }
-
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
-        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
-            return p.clone();
-        }
-        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
-        let mut blend = D3D12_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D12_BLEND_SRC_ALPHA,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
-            ..Default::default()
-        };
-        let mut formats = [DXGI_FORMAT(0); 8];
-        formats[0] = format;
-        // SAFETY: the description points at live data and never releases its pointer.
-        let p = unsafe {
-            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&pass.root),
-                VS: code(&pass.vs[..]),
-                PS: code(&pass.ps[..]),
-                BlendState: blend,
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    DepthClipEnable: true.into(),
-                    ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
-                RTVFormats: formats,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            };
-            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
-        }
-        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
-        .ok();
-        made.push((format.0, p.clone()));
-        p
-    }
-
-    fn takes(format: DXGI_FORMAT) -> bool {
-        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
-            .contains(&format)
-    }
-
-    /// Whether a picture can be blended over a back buffer of `format`.
-    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
-    }
-
-    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw(
-        host: &Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        (width, height): (u32, u32),
-        picture: &ID3D12Resource,
-        pitch: u32,
-        at: (u32, u32),
-        size: (u32, u32),
-    ) -> bool {
-        if !takes(format) || at.0 >= width || at.1 >= height {
-            return false;
-        }
-        let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
-        let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
-        let rect = RECT {
-            left: at.0 as i32,
-            top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
-        };
-        // SAFETY: an open list; live resources; the pass lives as long as the process.
-        unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]);
-            list.RSSetScissorRects(&[rect]);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-            list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
-        true
-    }
-}
-
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -1105,7 +1047,8 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::blend::{Behind, Shown};
+    use super::{Glass, Look, PLACES, Panel, Place, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1120,6 +1063,10 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        glass: Glass,
+        /// What the frame under glass goes through, for the title's own presents and for frame
+        /// generation's (which run on lists of their own).
+        behind: [Behind; 2],
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1137,6 +1084,12 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
+
+    /// Retire only the slot's own reference. Recorded lists keep theirs.
+    pub(super) fn release_wait() {
+        let old = DRAWN[Place::Backdrop as usize].lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1161,7 +1114,7 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        record_present(host, list, back, format, (width, height), false)
+        record_on(host, list, back, format, (width, height), false, 1)
     }
 
     pub(crate) fn record_present(
@@ -1172,11 +1125,24 @@ mod copy {
         (width, height): (u32, u32),
         screenshot_frame: bool,
     ) -> Option<Vec<ID3D12Resource>> {
+        record_on(host, list, back, format, (width, height), screenshot_frame, 0)
+    }
+
+    fn record_on(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        screenshot_frame: bool,
+        path: usize,
+    ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| super::visible_on(place, screenshot_frame))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, path))
+            .flatten()
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1192,14 +1158,15 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+        path: usize,
+    ) -> Option<Vec<ID3D12Resource>> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, glass: Glass::default(), behind: Default::default() });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1245,7 +1212,8 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                d.glass = picture.glass;
+                return blended(host, list, back, format, (width, height), d, place, path);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1269,7 +1237,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, (width, height), d, place, path);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1299,20 +1267,21 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(vec![buffer.clone()])
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over its place in the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
-        d: &Drawn,
+        (width, height): (u32, u32),
+        d: &mut Drawn,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+        path: usize,
+    ) -> Option<Vec<ID3D12Resource>> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
@@ -1320,10 +1289,24 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            _ if d.glass.right => (
+                (width - f.Width).saturating_sub((28 * height).div_ceil(1080)),
+                (height - f.Height) / 2,
+            ),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        let shown = Shown {
+            format,
+            output: (width, height),
+            picture: buffer,
+            pitch: f.RowPitch,
+            at,
+            size: (f.Width, f.Height),
+            ground: d.glass.ground,
+        };
+        let mut used = super::blend::draw(host, list, back, shown, &mut d.behind[path])?;
+        used.push(buffer.clone());
+        Some(used)
     }
 
 }

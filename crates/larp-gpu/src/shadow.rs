@@ -2111,6 +2111,23 @@ impl Shadow {
         self.id
     }
 
+    pub(crate) fn trace_slab(&self) -> Option<(u64, u64)> {
+        self.slab.as_ref().map(crate::ownedslab::Placed::location)
+    }
+
+    // Allocation path only. The current WDDM segment may differ.
+    pub(crate) fn trace_placement(&self) -> &'static str {
+        if self.in_pc { "pc_upload" }
+        else if self.dedicated_uav { "dedicated" }
+        else if self.pool.is_some() { "pool_buffer" }
+        else if self.slab.is_some() { "slab" }
+        else if self.fed { "fed" }
+        else if self.mapped { "mapped" }
+        else if self.card.is_some() { "card" }
+        else if self.owned { "owned" }
+        else { "buffer" }
+    }
+
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.

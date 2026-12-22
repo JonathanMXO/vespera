@@ -159,13 +159,21 @@ struct Noted {
 }
 
 impl Noted {
+    #[cfg(test)]
     fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-        if self.keys.insert(key.to_owned()) {
-            self.fresh.push((key.to_owned(), record.body()));
-            for shader in shaders {
-                if self.shaders.insert(shader.hash.clone()) {
-                    self.fresh_shaders.push(Arc::clone(shader));
-                }
+        self.note_with(key, shaders, || record.body());
+    }
+
+    fn note_with(&mut self, key: &str, shaders: &[Arc<Shader>], body: impl FnOnce() -> Vec<u8>) {
+        if self.keys.contains(key) {
+            return;
+        }
+        self.keys.insert(key.to_owned());
+        self.fresh.push((key.to_owned(), body()));
+        for shader in shaders {
+            if !self.shaders.contains(&shader.hash) {
+                self.shaders.insert(shader.hash.clone());
+                self.fresh_shaders.push(Arc::clone(shader));
             }
         }
     }
@@ -177,12 +185,19 @@ static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 /// `shaders`: put aside for the next save, with the containers of its
 /// shaders, if this run has not seen the key. Nothing is kept without a
 /// cache folder.
-pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
+pub(crate) fn note(key: &str, mut record: Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.get_or_insert_with(Noted::default).note(key, record, shaders);
+    // Encode the stages only for a new recipe. Keep the same order and
+    // the same critical section for the key, body and shader references.
+    noted.get_or_insert_with(Noted::default).note_with(key, shaders, || {
+        for shader in shaders {
+            record.shader(shader);
+        }
+        record.body()
+    });
 }
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
@@ -825,11 +840,37 @@ pub(crate) fn quads() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
-pub(crate) fn drawn() -> HashSet<String> {
+/// The existing drawn history and a bounded subset newly appended near
+/// its end. This is an order hint, never a source of PSO descriptions.
+pub(crate) fn drawn() -> (HashSet<String>, HashSet<String>) {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+        .map_or_else(Default::default, |bytes| drawn_and_recent(&bytes))
+}
+
+fn drawn_and_recent(bytes: &[u8]) -> (HashSet<String>, HashSet<String>) {
+    let (all, whole) = drawn_index(bytes);
+    let tail = bytes[..whole].rsplit(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        .take(96).map(str::to_owned).collect();
+    (all, tail)
+}
+
+#[test]
+fn recent_order_hint_is_bounded_and_ignores_a_torn_last_key() {
+    let mut data = (0..100).map(|i| format!("{i:032x}\r\n")).collect::<String>();
+    data.push_str("1234");
+    let (all, tail) = drawn_and_recent(data.as_bytes());
+    assert_eq!(all.len(), 100);
+    assert_eq!(tail.len(), 96);
+    assert!(tail.is_subset(&all));
+    assert!(!tail.contains(&format!("{:032x}", 3)));
+    assert!(tail.contains(&format!("{:032x}", 4)));
+    assert!(tail.contains(&format!("{:032x}", 99)));
+    let (_, one) = drawn_and_recent(b"0123456789abcdef0123456789abcdef");
+    assert_eq!(one.len(), 1);
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
@@ -1098,6 +1139,18 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_recipe_never_rebuilds_its_body() {
+        let mut notes = Noted::default();
+        let shader = super::super::shader("pixel", b"same");
+        let stages = std::slice::from_ref(&shader);
+        notes.note_with("a", stages, || vec![1]);
+        notes.note_with("a", stages, || panic!("duplicate recipe"));
+        notes.note_with("b", stages, || vec![2]);
+        assert_eq!(notes.fresh, [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])]);
+        assert_eq!(notes.fresh_shaders.len(), 1);
+    }
 
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {

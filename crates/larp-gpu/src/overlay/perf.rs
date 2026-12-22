@@ -6,7 +6,7 @@
 //! textures / budget), what of the card's memory each of the layer's pools holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
+//! and the 1 % low), medium (this panel, its rows painted by [`super::painted`]) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
 //! beside it.
 //!
@@ -321,7 +321,7 @@ mod sampler {
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        super::super::painted::medium(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {

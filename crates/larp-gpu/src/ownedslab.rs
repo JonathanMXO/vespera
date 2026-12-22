@@ -36,6 +36,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
+const _: () = assert!(HEAP <= u32::MAX as u64);
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -59,6 +60,7 @@ static COUNTS: Counts = Counts {
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
 struct Book {
+    serial: u64,
     counts: &'static Counts,
 }
 
@@ -72,12 +74,21 @@ impl Drop for Book {
 /// and its heap as kept until the copy is let go.
 pub(crate) struct Placed {
     book: Arc<Book>,
-    bytes: u64,
+    offset: u32,
+    bytes: u32,
+}
+
+impl Placed {
+    // A distinct token per newly allocated heap, independent of reused
+    // COM addresses. Neither the heap nor the resource escapes the list.
+    pub(crate) fn location(&self) -> (u64, u64) {
+        (self.book.serial, u64::from(self.offset))
+    }
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
-        self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+        self.book.counts.live.fetch_sub(u64::from(self.bytes), Relaxed);
     }
 }
 
@@ -131,7 +142,8 @@ impl<H: Clone> Slabs<H> {
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: n.book.clone(),
-                bytes,
+                offset: at as u32,
+                bytes: bytes as u32,
             };
             return Some((n.heap.clone(), at, placed));
         }
@@ -142,12 +154,14 @@ impl<H: Clone> Slabs<H> {
         }
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let book = Arc::new(Book { counts, serial: SERIAL.fetch_add(1, Relaxed) });
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
-            bytes,
+            offset: at as u32,
+            bytes: bytes as u32,
         };
         self.now = Some(Now {
             heap: heap.clone(),
@@ -248,12 +262,17 @@ mod tests {
             (3 * ALIGN, HEAP)
         );
         assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        let serial = a.2.location().0;
+        assert_eq!(a.2.location(), (serial, 0));
+        assert_eq!(b.2.location(), (serial, ALIGN));
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+        let fresh = slabs.place(1, || Some(1)).unwrap();
+        assert_ne!(fresh.2.location().0, serial);
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies

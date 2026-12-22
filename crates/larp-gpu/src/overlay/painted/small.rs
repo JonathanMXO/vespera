@@ -1,9 +1,10 @@
-//! The small performance panel: one line in the style of the others, the frame rate (and with frame
-//! generation the rate shown), then unless hidden the frame time and the 1 % low.
+//! The small performance panel: a pill of glass with one line, the frame rate (and with frame
+//! generation the rate shown), then unless hidden the frame time, the 1 % low and the card's
+//! memory.
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_AMBER, O_CORAL, O_CYAN, O_LABEL, O_WHITE, Snapshot};
+use super::paint::{O_AMBER, O_CORAL, O_GLOW, O_LABEL, O_WHITE, Snapshot};
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -14,95 +15,63 @@ pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
 }
 
-/// The small panel: one line in the medium panel's style, the frame rate (and with frame
-/// generation the rate shown), then unless hidden the frame time, 1 % low and compact VRAM.
+/// The colour of the card's memory in use, by its share of the budget.
+fn memory(used: u64, budget: u64) -> [u8; 3] {
+    match used as f64 / budget as f64 {
+        r if r > 1.04 => O_CORAL,
+        r if r > 0.94 => O_AMBER,
+        _ => O_WHITE,
+    }
+}
+
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
-    let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE),
-        ("FPS".into(), 400, O_LABEL),
-    ];
+    // Groups of a figure and its unit; a wider gap between groups than inside them.
+    let mut groups: Vec<Vec<(String, bool, [u8; 3])>> =
+        vec![vec![(format!("{:.0}", s.fps), true, O_WHITE), ("FPS".into(), false, O_LABEL)]];
     if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        groups.push(vec![("FG".into(), false, O_LABEL), (format!("{:.0}", s.screen_fps), true, O_GLOW)]);
     }
     if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
-        parts.push(("ms".into(), 400, O_LABEL));
+        groups.push(vec![(format!("{:.1}", s.frame_ms), true, O_WHITE), ("ms".into(), false, O_LABEL)]);
         if s.counted {
-            parts.push(("1%".into(), 400, O_LABEL));
-            parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
+            groups.push(vec![("1 %".into(), false, O_LABEL), (format!("{:.0}", s.low1_fps), true, O_WHITE)]);
         }
         if let Some((used, budget)) = s.vram
             && budget > 0
         {
             let gb = used as f64 / f64::from(1u32 << 30);
-            let ratio = used as f64 / budget as f64;
-            let colour = if ratio > 1.04 {
-                O_CORAL
-            } else if ratio > 0.94 {
-                O_AMBER
-            } else {
-                O_CYAN
-            };
-            parts.push(("VRAM".into(), 400, O_LABEL));
-            parts.push((format!("{gb:.1}"), 600, colour));
-            parts.push(("GB".into(), 400, O_LABEL));
+            groups.push(vec![
+                ("VRAM".into(), false, O_LABEL),
+                (format!("{gb:.1}"), true, memory(used, budget)),
+                ("GB".into(), false, O_LABEL),
+            ]);
         }
     }
-    let size = 18.0;
-    let pad = 14.0;
-    let gaps: Vec<f32> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i == 0 {
-                0.0
-            } else if p.1 == 400 && matches!(p.0.as_str(), "FG" | "1%" | "VRAM") {
-                14.0
-            } else if p.1 == 600
-                && parts[i - 1].1 == 400
-                && !matches!(parts[i - 1].0.as_str(), "FG" | "1%" | "VRAM")
-            {
-                14.0
-            } else {
-                6.0
-            }
-        })
-        .collect();
-    // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
-    let h = ((16.0 + 18.0) * k).ceil() as u32;
-    let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
+    let (pad, h, base) = (15.0, 32.0, 21.5);
+    // The first figure is the one looked for: larger than the rest.
+    let size = |group: usize, figure: bool| match (group, figure) {
+        (0, true) => 20.0,
+        (_, true) => 15.0,
+        _ => 13.5,
+    };
+    let mut c = Canvas::new(1, 1);
+    let mut places = Vec::new();
+    let mut x = pad * k;
+    for (n, group) in groups.iter().enumerate() {
+        x += if n > 0 { 15.0 * k } else { 0.0 };
+        for (i, (text, figure, colour)) in group.iter().enumerate() {
+            x += if i > 0 { 4.5 * k } else { 0.0 };
+            let (size, weight) = (size(n, *figure) * k, if *figure { 600 } else { 400 });
+            places.push((x, size, weight, *colour, text));
+            // (A mask is four pixels wider than its letters.)
+            x += c.measure(size, weight, text) - 4.0;
+        }
+    }
+    c = Canvas::new((x + pad * k).ceil() as u32, (h * k).ceil() as u32);
     c.k = k;
-    let mut x = pad;
-    for (i, (t, weight, colour)) in parts.iter().enumerate() {
-        x += gaps[i];
-        // (Each text's middle on the box's: the figures are drawn larger than the size asked,
-        // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
-        let (drawn, lift) = if *weight >= 600 {
-            (size * super::canvas::FIGURES, 1.5)
-        } else {
-            (size, 0.0)
-        };
-        let mid = (8.0 + 9.0) - lift;
-        x += c.text(
-            x * k,
-            (mid - drawn * 0.62) * k,
-            size * k,
-            *weight,
-            *colour,
-            1.0,
-            Align::Left,
-            t,
-        ) / k;
+    for (x, size, weight, colour, text) in places {
+        c.write(x, base * k, size, weight, colour, Align::Left, text);
     }
-    let w = (((x + pad) * k).ceil() as u32).min(c.w);
-    let mut out = Canvas::new(w, h);
-    out.k = k;
-    for row in 0..h {
-        let from = (row * c.w * 4) as usize;
-        let to = (row * w * 4) as usize;
-        out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
-    }
-    out
+    c
 }

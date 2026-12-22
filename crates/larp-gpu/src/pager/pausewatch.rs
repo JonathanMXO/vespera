@@ -59,13 +59,24 @@ static CHANGES_ALL: AtomicU64 = AtomicU64::new(0);
 /// Changes said one by one at most: after them only the window line counts.
 const SAY_AT_MOST: u64 = 256;
 
+// Only line()'s card-timing section consumes these window counters.
+// Keep the probes available to the existing isolated pager fixtures.
+#[inline]
+pub(super) fn enabled() -> bool {
+    cfg!(test) || crate::cardzones::times()
+}
+
 /// A budget refusal with the pause byte `byte` at its time.
 pub(super) fn refused(byte: u8) {
+    if !enabled() { return; }
     REFUSED[class(byte)].fetch_add(1, Relaxed);
-    STRETCH_REFUSED.fetch_add(1, Relaxed);
+    // Unlike REFUSED, this counter is never reset by the reporting
+    // thread. Both this update and seen() run under the title pager lock.
+    STRETCH_REFUSED.store(STRETCH_REFUSED.load(Relaxed).wrapping_add(1), Relaxed);
 }
 
 pub(super) fn lent(outcome: Lend) {
+    if !enabled() { return; }
     LENDS[outcome as usize].fetch_add(1, Relaxed);
 }
 
@@ -184,8 +195,13 @@ pub(super) fn sample_refused(slot: usize, frame: u32, byte: u8, first: bool) {
     LAST_REFUSED[slot].store(frame.max(1), Relaxed);
     if first {
         SEEN_REFUSED[slot].store(byte, Relaxed);
-    } else {
-        SEEN_REFUSED[slot].fetch_or(byte, Relaxed);
+    } else if byte != 0 {
+        // The title lock serializes sample writers. A repeat with no new
+        // pause reasons still refreshes LAST_REFUSED above for open().
+        let seen = SEEN_REFUSED[slot].load(Relaxed);
+        if seen & byte != byte {
+            SEEN_REFUSED[slot].fetch_or(byte, Relaxed);
+        }
     }
 }
 
@@ -265,25 +281,29 @@ pub(super) fn gate7_room(pool_used: u64, pool_budget: u64, used7: u64, budget7: 
 /// Category 7's room at each hand-out decided since the window line: the
 /// least (KiB), the hand-outs, those with under 1 MiB, those with the 16 MiB.
 static GATE7_LEAST_KIB: AtomicU64 = AtomicU64::new(u64::MAX);
-static GATE7: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+// Joint buckets keep the three counts together with one increment per
+// attempt. Bit 0 is tight room, bit 1 is the category bonus.
+static GATE7: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(super) fn sample_gate7(room: u64, bonus: bool) {
-    GATE7_LEAST_KIB.fetch_min(room >> 10, Relaxed);
-    GATE7[0].fetch_add(1, Relaxed);
-    if room < 1 << 20 {
-        GATE7[1].fetch_add(1, Relaxed);
+    // Repeated refusals often see the same room. A non-improving
+    // sample linearizes at the load, just as a no-op fetch_min would.
+    // A competing lower sample still wins. Never cache across window resets.
+    let kib = room >> 10;
+    if kib < GATE7_LEAST_KIB.load(Relaxed) {
+        GATE7_LEAST_KIB.fetch_min(kib, Relaxed);
     }
-    if bonus {
-        GATE7[2].fetch_add(1, Relaxed);
-    }
+    let index = usize::from(room < 1 << 20) | (usize::from(bonus) << 1);
+    GATE7[index].fetch_add(1, Relaxed);
 }
 
 /// The least room (KiB, none without a hand-out), hand-outs, those under
 /// 1 MiB, those with the 16 MiB; taken back to zero.
 pub(super) fn gate7_window() -> (Option<u64>, [u64; 3]) {
     let least = GATE7_LEAST_KIB.swap(u64::MAX, Relaxed);
-    let n = GATE7.each_ref().map(|c| c.swap(0, Relaxed));
-    ((n[0] != 0).then_some(least), n)
+    let [normal, tight, extra, both] = GATE7.each_ref().map(|c| c.swap(0, Relaxed));
+    let total = normal + tight + extra + both;
+    ((total != 0 && least != u64::MAX).then_some(least), [total, tight + both, extra + both])
 }
 
 #[cfg(test)]
@@ -344,6 +364,20 @@ mod tests {
         assert_eq!(w.now, 0);
         assert!(window().is_empty());
         reset();
+    }
+
+    #[test]
+    fn same_frame_pause_bits_accumulate_until_a_new_shape() {
+        let _serial = crate::pager::tests::serial();
+        reset();
+        sample_refused(0, 71, 1, true);
+        sample_refused(0, 71, 1, false);
+        sample_refused(0, 71, 2, false);
+        sample_refused(0, 72, 0, false);
+        assert_eq!(sample_seen(0), 3);
+        assert_eq!(LAST_REFUSED[0].load(Relaxed), 72);
+        sample_refused(0, 72, 0, true);
+        assert_eq!(sample_seen(0), 0);
     }
 
     #[test]
@@ -415,6 +449,16 @@ mod tests {
         sample_gate7(6 * M, false);
         sample_gate7(M / 2, true);
         assert_eq!(gate7_window(), (Some(512), [2, 1, 1]));
+        sample_gate7(M, true);
+        sample_gate7(0, false);
+        sample_gate7(M - 1, false);
+        assert_eq!(gate7_window(), (Some(0), [3, 2, 1]));
+        // Repeated and larger samples still count, including after
+        // the preceding window reached zero.
+        sample_gate7(M / 2, false);
+        sample_gate7(M / 2 + 1, true);
+        sample_gate7(M, false);
+        assert_eq!(gate7_window(), (Some(512), [3, 2, 1]));
         assert_eq!(gate7_window(), (None, [0; 3]));
     }
 }

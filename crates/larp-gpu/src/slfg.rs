@@ -735,7 +735,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], batch: &mut crate::dlssfg::FrameInputs) {
     if !live() {
         return;
     }
@@ -749,15 +749,24 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        crate::dlssfg::invalidate_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
+        crate::dlssfg::invalidate_streamline_history();
+        switch(functions, state, false, wanted, size);
         once!(warn, frame, "Streamline: no frame token");
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let sample = crate::cardzones::times() && frame % 256 < 4 && wanted != 0;
+    let inputs = if wanted != 0 {
+        crate::dlssfg::for_streamline(batch, sample.then_some(frame))
+    } else {
+        if state.on { crate::dlssfg::invalidate_streamline_history(); }
+        None
+    };
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
@@ -766,6 +775,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             if code != 0 {
                 once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             }
+            let constants_ok = code == 0;
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
             let tags = [
@@ -775,6 +785,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            if sample {
+                tracing::info!(frame = crate::frame::current(), presentation = frame, route = "streamline",
+                    constants_ok, tags_ok = code == 0, "fg tag sample");
+            }
             if code != 0 {
                 once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
@@ -792,9 +806,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 mvec_scale = ?constants.mvec_scale,
                 "Streamline: the first frame with depth and motion vectors tagged"
             );
-            code == 0
+            // Even valid resource tags cannot repair missing constants.
+            // Keep the resources alive below, but disable this interval.
+            if !constants_ok || code != 0 {
+                crate::dlssfg::invalidate_streamline_history();
+            }
+            constants_ok && code == 0
         }
         None => {
+            if sample {
+                tracing::info!(frame = crate::frame::current(), presentation = frame, route = "streamline",
+                    reason = "no_inputs", "fg tag sample");
+            }
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
@@ -814,6 +837,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+    if tagged && !state.on {
+        // Constants were prepared but enabling the feature failed.
+        crate::dlssfg::invalidate_streamline_history();
+    }
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -933,6 +960,13 @@ pub(crate) fn after_present() {
     if code != 0 {
         return;
     }
+    if crate::cardzones::times() {
+        let presentation = crate::reflex::presenting();
+        if presentation != 0 && presentation % 256 < 4 {
+            tracing::info!(frame = crate::frame::current(), presentation, route = "streamline",
+                shown = state.num_frames_actually_presented, status = state.status, "fg output sample");
+        }
+    }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
@@ -950,6 +984,7 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
+    crate::dlssfg::invalidate_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {

@@ -238,6 +238,33 @@ fn pix_change_preserves_both_blob_sets() {
 }
 
 #[test]
+fn released_warmup_never_grants_a_different_windows_scope_a_first_draw_hit() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let a = disk(&scratch.0, A);
+    assert!(!driver.request(&a, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&a, BLOB_A);
+    drop(a);
+    let warm = disk(&scratch.0, A);
+    assert!(driver.request(&warm, BLOB_A, true));
+    driver.assert_calls(&[]);
+    for identity in [
+        WindowsIdentity { adapter: [0xb2; 32], ..A },
+        WindowsIdentity { driver: 20, ..A },
+        WindowsIdentity { pix: true, ..A },
+    ] {
+        let other = disk(&scratch.0, identity);
+        assert!(!other.on_disk(PSO));
+        assert!(!driver.request(&other, BLOB_B, false));
+        driver.assert_calls(&[Call::Compiled]);
+        await_persistence(&other, BLOB_B);
+    }
+    assert!(!driver.request(&warm, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
+#[test]
 fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
     let scratch = Scratch::new();
     let driver = Driver::default();

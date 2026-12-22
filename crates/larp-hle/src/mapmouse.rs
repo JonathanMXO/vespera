@@ -191,6 +191,9 @@ static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Ownership alone can precede a map update or survive a blocked helper.
+// Suppress the OS cursor only after the game accepted the cursor calls.
+static CURSOR_FED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 /// Test-only override for [`is_map_active`]: 0 = live hooks, 1 = false, 2 = true.
 static TEST_MAP_ACTIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -385,6 +388,12 @@ pub(crate) fn cursor_active() -> bool {
     CURSOR_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+pub(crate) fn cursor_driven() -> bool {
+    cursor_active() && CURSOR_FED.load(Ordering::Acquire) && *ON && *MODE == MapMouse::Full
+}
+
+
 /// Activates the map cursor after real mouse motion released gameplay capture.
 pub(crate) fn activate_cursor() {
     if !wheel_only() {
@@ -397,6 +406,7 @@ pub(crate) fn activate_cursor() {
 /// (adapted from vodka-0.7.3 `menumouse.rs::on_pad_activity`).
 pub(crate) fn on_pad_activity() {
     let was_cursor = CURSOR_ACTIVE.swap(false, Ordering::Relaxed);
+    CURSOR_FED.store(false, Ordering::Release);
     let had_wheel = WHEEL_DELTA.swap(0, Ordering::Relaxed) != 0;
     if !was_cursor && !had_wheel {
         return;
@@ -413,6 +423,7 @@ fn forget_map() {
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_FED.store(false, Ordering::Release);
     *lock(&SFX) = MapSfx::new();
 }
 
@@ -759,10 +770,14 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     // While the map is still opening, keep what was queued.
     // SAFETY: `rax` is a validated live `MapCam*`.
     if unsafe { ((rax + 0x450) as *const u32).read_unaligned() } != 0 {
+        CURSOR_FED.store(false, Ordering::Release);
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
     let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    if !mouse_cursor {
+        CURSOR_FED.store(false, Ordering::Release);
+    }
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         // SAFETY: the title's map thread, with a validated live map.
         unsafe { feed_map_sfx(base, 0.0, None) };
@@ -785,6 +800,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                 set_norm(handler, &norm);
                 set_active(handler, 1);
+                CURSOR_FED.store(true, Ordering::Release);
             }
 
             if let Some(drag) = drag_step {
@@ -1225,6 +1241,7 @@ fn wheel_press(delta: i32) -> Option<Press> {
 
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
+    CURSOR_FED.store(false, Ordering::Release);
     let mut ui = lock(&UI);
     let on_map = ui.on_map;
     *ui = Ui::new();

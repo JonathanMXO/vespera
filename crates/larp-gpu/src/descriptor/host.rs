@@ -184,8 +184,92 @@ impl Drop for HostHeap {
 /// false: the title released what it viewed, or never wrote it since a
 /// slot free) and what it keeps lies in a heap let go (`held_away`). A
 /// slot made away from its record ([`REMADE_AWAY`]) is left alone.
-fn stale(made: u64, view_alive: bool, held_away: bool) -> bool {
-    held_away && made != REMADE_AWAY && !view_alive
+/// `whole`: so is a slot whose record names its view whole ([`why_left`]).
+fn stale(made: u64, view_alive: bool, held_away: bool, whole: bool) -> bool {
+    held_away && made != REMADE_AWAY && (!view_alive || (whole && matches!(why_left(made), 2 | 3)))
+}
+
+/// Why a slot that keeps a resource of a heap let go was left as it is by
+/// [`let_go_stale`], by the record it was made from: an index into [`LEFT`].
+/// A record that names its view whole (a constant view, a placed one) never
+/// ends: `view_at` finds the view whether or not anything lies at its
+/// address any more.
+fn why_left(made: u64) -> usize {
+    if made == REMADE_AWAY {
+        return 1;
+    }
+    match (made >> 32) as u32 >> super::KIND_SHIFT {
+        super::CONSTANT => 2,
+        super::PLACED => 3,
+        super::MIP => 4,
+        _ => 0,
+    }
+}
+
+/// The reasons of [`why_left`], and a single slot of a list's.
+const LEFT: [&str; 6] = [
+    "view of an object not released",
+    "made away from its record",
+    "constant view named whole",
+    "placed view named whole",
+    "view of a mip handle",
+    "a list's own slot",
+];
+
+/// What [`let_go_stale`] did, and what it left.
+#[derive(Default)]
+pub(crate) struct LetGo {
+    /// The slots made null and the resources they kept.
+    pub(crate) slots: u64,
+    pub(crate) resources: u64,
+    /// The slots left that keep a resource of a heap let go, by [`LEFT`],
+    /// their distinct resources, and the first few of those named.
+    left: [u64; LEFT.len()],
+    left_resources: std::collections::HashSet<usize>,
+    named: Vec<String>,
+}
+
+impl LetGo {
+    /// The distinct resources the slots left keep.
+    pub(crate) fn left_resources(&self) -> u64 {
+        self.left_resources.len() as u64
+    }
+
+    /// The slots left, by why, and the first of their resources.
+    pub(crate) fn left(&self) -> String {
+        let by: Vec<String> =
+            LEFT.iter().zip(self.left).filter(|&(_, n)| n > 0).map(|(why, n)| format!("{n} {why}")).collect();
+        if by.is_empty() { "none".to_owned() } else { format!("{} ({})", by.join(", "), self.named.join("; ")) }
+    }
+
+    fn leave(&mut self, why: usize, index: u32, made: u64, kept: &ID3D12Resource) {
+        use windows::core::Interface;
+        self.left[why] += 1;
+        if !self.left_resources.insert(kept.as_raw() as usize) || self.named.len() >= 6 {
+            return;
+        }
+        let (i, generation) = (made as u32, (made >> 32) as u32);
+        let address = match why {
+            2 => match super::constant_of(i, generation) {
+                View::Constant(address, _) => Some(address),
+                _ => None,
+            },
+            3 => super::placed_address(i, generation),
+            _ => None,
+        };
+        let there = address.map_or("", |a| {
+            if crate::regions::pool_range_of(a as usize).is_some() {
+                ", its address in the pool now"
+            } else {
+                ", its address in no pool now"
+            }
+        });
+        let d = description(kept);
+        self.named.push(format!(
+            "slot {index}: {}, dimension {} {}x{}x{} f{} flags {:#x}{there}",
+            LEFT[why], d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0
+        ));
+    }
 }
 
 /// Makes null the title's view slots whose view ended and that still keep
@@ -196,12 +280,18 @@ fn stale(made: u64, view_alive: bool, held_away: bool) -> bool {
 /// last one the heap. A slot the title wrote at start-up and never again
 /// kept the first placement's heap for the run (Test #22, RTX 4050 6 GB:
 /// 511 MB held by 37 resources, none of them a copy's of ours, 2026-12-10).
-/// Returns the slots made null and the resources they kept.
-pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool) -> (u64, u64) {
+/// Returns the slots made null and the resources they kept, and what the
+/// slots it left keep of those heaps.
+///
+/// `whole`: the title has just freed the memory under those heaps and the
+/// card runs nothing (`crate::poolheap::placed_anew`), so a view that names
+/// an address of it whole, which never ends, shows nothing either. Any
+/// making of such a slot makes it again.
+pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool, whole: bool) -> LetGo {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::core::Interface;
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut slots, mut resources) = (0u64, std::collections::HashSet::new());
+    let (mut done, mut resources) = (LetGo::default(), std::collections::HashSet::new());
     for &at in live.iter() {
         // SAFETY: a host heap in its title heap's place; its drop takes
         // `LIVE`'s lock first, which this holds.
@@ -209,11 +299,16 @@ pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool) -> (u64, u64)
         if h.sampler {
             continue;
         }
-        for index in 0..h.count {
+        for index in 0..h.kept.len() as u32 {
             let Some(kept) = h.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone()) else {
                 continue;
             };
             if !away(&kept) {
+                continue;
+            }
+            // Past the title's slots: a list's, given back with it.
+            if index >= h.count {
+                done.leave(LEFT.len() - 1, index, 0, &kept);
                 continue;
             }
             let _made_guard = h.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
@@ -224,18 +319,23 @@ pub(crate) fn let_go_stale(away: &dyn Fn(&ID3D12Resource) -> bool) -> (u64, u64)
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|k| k.as_raw() == kept.as_raw());
-            if !still || !stale(made, alive, true) {
+            if !still {
+                continue;
+            }
+            if !stale(made, alive, true, whole) {
+                done.leave(why_left(made), index, made, &kept);
                 continue;
             }
             h.made[index as usize].store(0, Relaxed);
             h.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, Relaxed);
             h.make_null(index);
             h.note_buffer(index, None);
-            slots += 1;
+            done.slots += 1;
             resources.insert(kept.as_raw() as usize);
         }
     }
-    (slots, resources.len() as u64)
+    done.resources = resources.len() as u64;
+    done
 }
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
@@ -2230,7 +2330,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), &view, found.take(), None);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3468,7 +3568,7 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
 
 // The immutable description of the actual host resource, including any
 // substituted format, plane twin or driver-resolved level count.
-fn description(texture: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
+pub(crate) fn description(texture: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
     // SAFETY: a live resource.
     unsafe { texture.GetDesc() }
 }
@@ -3790,6 +3890,14 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with_srv(view, at, None)
+}
+
+pub(super) fn make_with_srv(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    staged: Option<&mut Option<MipSrv>>,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3948,7 +4056,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return make_event(view, at).map(|(kept, _)| (kept, 0));
+                return make_event(view, at, staged).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make(&view, at);
@@ -3996,8 +4104,67 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
 fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    staged: Option<&mut Option<MipSrv>>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, view, crate::texevents::lookup(view), staged)
+}
+
+// Only the fields affected by the level and format adjustments, from the
+// descriptor given to CreateShaderResourceView. Keep the clamp bit-exact.
+// Seven bytes including the None case, next to Kept::met. No truncation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MipSrv {
+    pub(crate) first: u8,
+    count: std::num::NonZeroU8,
+    pub(crate) format: u8,
+    pub(crate) clamp: [u8; 4],
+}
+
+impl MipSrv {
+    pub(crate) fn capture(words: [u32; 10]) -> Option<Self> {
+        let clamp = match words[1] {
+            4 => words[7],
+            5 => words[9],
+            _ => return None,
+        };
+        let count = match words[5] {
+            u32::MAX => u8::MAX,
+            n @ 1..=254 => n as u8,
+            _ => return None,
+        };
+        Some(Self {
+            first: words[4].try_into().ok()?,
+            count: std::num::NonZeroU8::new(count)?,
+            format: words[0].try_into().ok()?,
+            clamp: clamp.to_ne_bytes(),
+        })
+    }
+
+    pub(crate) fn levels(self) -> u32 {
+        match self.count.get() {
+            u8::MAX => u32::MAX,
+            n => u32::from(n),
+        }
+    }
+}
+
+#[test]
+fn staged_mip_srv_preserves_final_fields_and_rejects_lossy_values() {
+    assert_eq!(std::mem::size_of::<Option<MipSrv>>(), 7);
+    let mut words = [28, 4, 0, 0, 2, u32::MAX, 0, 1.5f32.to_bits(), 0, 0];
+    let srv = MipSrv::capture(words).unwrap();
+    assert_eq!((srv.format, srv.first, srv.levels()), (28, 2, u32::MAX));
+    assert_eq!(u32::from_ne_bytes(srv.clamp), words[7]);
+    words[1] = 5;
+    words[5] = 3;
+    words[9] = 0.75f32.to_bits();
+    let array = MipSrv::capture(words).unwrap();
+    assert_eq!((array.levels(), u32::from_ne_bytes(array.clamp)), (3, words[9]));
+    for (i, bad) in [(0, 256), (1, 8), (4, 256), (5, 255), (5, 0)] {
+        let mut invalid = words;
+        invalid[i] = bad;
+        assert!(MipSrv::capture(invalid).is_none());
+    }
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -4005,12 +4172,18 @@ fn make_event(
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    view: &View,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    staged: Option<&mut Option<MipSrv>>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
+    let note = |result: &'static str| {
+        if crate::cardzones::times() { crate::pager::late::srv_attempt(view, result); }
+    };
     let (hosted, words) = match found {
         Ok(found) => found,
         Err(_miss) => {
+            note("registry_miss");
             #[cfg(feature = "diagnostics")]
             crate::nullviews::made(match _miss {
                 crate::texevents::Miss::NoEntry => crate::nullviews::NO_ENTRY,
@@ -4024,6 +4197,7 @@ fn make_event_found(
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+        note("no_texture");
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -4031,6 +4205,7 @@ fn make_event_found(
     let mut desc = srv_desc(&words);
     let actual = description(texture);
     if !fits(&actual, Some(&mut desc.Format), false, &[]) || !in_description(&actual, &view_words(&desc), 4, false) {
+        note("invalid_view");
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -4039,6 +4214,18 @@ fn make_event_found(
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    note("created");
+    if crate::cardzones::times() {
+        if let Some(out) = staged
+            && let View::Placed(false, _, d) = view
+            && crate::mips::is_handle(u64::from(d[10]) | (u64::from(d[11]) << 32))
+        {
+            *out = MipSrv::capture(view_words(&desc));
+        }
+        if let Some((handle, requested)) = crate::pager::late::watched_view(view) {
+            crate::pager::late::made(handle, requested, view_words(&desc), hosted.ready());
+        }
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
@@ -5511,7 +5698,7 @@ mod tests {
 
 #[cfg(test)]
 mod stale_tests {
-    use super::{REMADE_AWAY, stale};
+    use super::{REMADE_AWAY, stale, view_at, why_left};
 
     /// A slot is let go only where its view ended and what it keeps lies in
     /// a heap let go: a live view, a resource of a heap still in use and a
@@ -5521,11 +5708,34 @@ mod stale_tests {
     #[test]
     fn only_ended_views_of_heaps_let_go_are_made_null() {
         let record = 7u64 << 32 | 3;
-        assert!(stale(record, false, true), "ended view, heap let go");
-        assert!(stale(0, false, true), "a slot freed since, heap let go");
-        assert!(!stale(record, true, true), "a view the title still has");
-        assert!(!stale(record, false, false), "a heap still in use");
-        assert!(!stale(REMADE_AWAY, false, true), "made away from its record");
+        assert!(stale(record, false, true, false), "ended view, heap let go");
+        assert!(stale(0, false, true, false), "a slot freed since, heap let go");
+        assert!(!stale(record, true, true, false), "a view the title still has");
+        assert!(!stale(record, true, true, true), "a view of an object the title still has, its pool freed");
+        assert!(!stale(record, false, false, true), "a heap still in use");
+        assert!(!stale(REMADE_AWAY, false, true, true), "made away from its record");
+    }
+
+    /// A record that names its view whole is found for good, though nothing
+    /// lies at its address: the slot made from it is left, and said why
+    /// (test 61: the alias pool's first heap held by 2 after a frame reset,
+    /// none of them a slot whose view had ended).
+    #[test]
+    fn a_slot_left_says_by_what_record() {
+        let key = |[i, generation]: [u32; 2]| u64::from(generation) << 32 | u64::from(i);
+        let words = super::super::constant_words(0x7_0000, 256).unwrap();
+        let alive = view_at(words[0], words[1]).is_some();
+        assert!(alive, "nothing registered at the address, and the view is there");
+        assert!(!stale(key(words), alive, true, false));
+        // The pool under it freed and the card idle: nothing is there.
+        assert!(stale(key(words), alive, true, true));
+        assert!(stale(key(super::super::placed_words(5, 0x7_0000)), true, true, true));
+        assert!(!stale(key(super::super::kind_words(super::super::MIP, 9)), true, true, true));
+        assert_eq!(why_left(key(words)), 2);
+        assert_eq!(why_left(key(super::super::placed_words(5, 0x7_0000))), 3);
+        assert_eq!(why_left(key(super::super::kind_words(super::super::MIP, 9))), 4);
+        assert_eq!(why_left(7u64 << 32 | 3), 0);
+        assert_eq!(why_left(REMADE_AWAY), 1);
     }
 }
 

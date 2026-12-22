@@ -375,6 +375,17 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// HUD visibility for the map shortcut. Unlike the camera hook, this
+/// build check also runs when direct mouse look is disabled.
+pub(crate) fn map_pause_visible() -> crate::mousehook::PauseProbe {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return crate::mousehook::PauseProbe { issue: Some("no image"), ..Default::default() };
+    }
+    // SAFETY: install validated the mapped 1.0.2.1 image.
+    unsafe { crate::mousehook::pause_visible(base) }
+}
+
 /// Whether the title's pause menu or front-end UI is currently open (build 1.0.2.1).
 pub fn is_pause_menu_open() -> bool {
     let base = BASE.load(Ordering::Acquire);

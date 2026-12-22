@@ -32,8 +32,79 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// The scenes followed at once (the list held 1–3 in the bytes' callers).
+// Keep the entire original prefix. Only pointer words are scanned beyond
+// the body budget. The reported lists of 252 and 289 fit in one snapshot.
 const MOST: usize = 16;
+const POINTERS: usize = 512;
+const KEEP: usize = 8;
+const ROTATE: usize = 4;
+
+// Observed both playing and ending unresolved. Prefer continuity after
+// focus scenes, without giving this hash a director or animation ticket.
+const DICTIONARY: u32 = 0x7c6254b0;
+
+// Seen across a camera hand-off. Retain context without arming an
+// animation ticket or identifying this body as a camera.
+const COMPANION: u32 = 0x5ce43e96;
+
+fn focus(hash: u32) -> bool {
+    matches!(hash, 0x5cac7127 | 0x48f96baf | 0x38a237c5 | 0x4d3987cb | 0x26832057)
+}
+
+#[derive(Default)]
+struct Scan {
+    listed: usize,
+    addresses: Vec<usize>,
+    selected: Vec<usize>,
+    pinned: usize,
+    rotated: usize,
+}
+
+impl Scan {
+    fn select(&mut self, was: &[Followed], cursor: &mut usize) {
+        let head = self.addresses.len().min(MOST);
+        self.selected.extend_from_slice(&self.addresses[..head]);
+        let tail = &self.addresses[head..];
+        if tail.is_empty() {
+            *cursor = 0;
+            return;
+        }
+        // Hash orders reads only. Identity still requires address AND hash.
+        for priority in [2, 1, 0] {
+            for f in was {
+                if self.pinned == KEEP { break; }
+                let l = f.last;
+                let rank = if focus(l.hash) { 2 } else { u8::from(matches!(l.hash, DICTIONARY | COMPANION)) };
+                if l.state == 10 || rank != priority || self.selected.contains(&l.at) {
+                    continue;
+                }
+                if tail.contains(&l.at) {
+                    self.selected.push(l.at);
+                    self.pinned += 1;
+                }
+            }
+        }
+        // Advance even over nulls and repeated pointers. Limit index probes
+        // too, so a degenerate array cannot cause a quadratic walk.
+        for _ in 0..tail.len().min(KEEP + ROTATE) {
+            let at = tail[*cursor % tail.len()];
+            *cursor = (*cursor % tail.len() + 1) % tail.len();
+            if at != 0 && !self.selected.contains(&at) {
+                self.selected.push(at);
+                self.rotated += 1;
+                if self.rotated == ROTATE { break; }
+            }
+        }
+    }
+
+    fn loss(&self, at: usize, now: &[Look]) -> &'static str {
+        if now.iter().any(|l| l.at == at) { "replaced" }
+        else if self.selected.contains(&at) { "invalid_entry" }
+        else if self.addresses.contains(&at) { "sampling_gap" }
+        else if self.addresses.len() < self.listed { "partial_list" }
+        else { "missing" }
+    }
+}
 
 /// The part of a scene read each frame: from +0x40 to +0xB00.
 const FROM: usize = 0x40;
@@ -90,50 +161,103 @@ pub(super) enum Event {
     Ended { hash: u32, from: u32 },
 }
 
+/// A span is consecutive positive samples, not a measured clip duration.
+/// The end of a span may itself be unobserved.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stamp {
+    frame: u64,
+    clock: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlayLoad {
+    start: Stamp,
+    from: u32,
+    partial: bool,
+}
+
+// Accept wrap at 2^32 ms but never turn a backwards clock into a 49-day wait.
+fn elapsed(clock: u32, from: u32) -> Option<u32> {
+    let ms = clock.wrapping_sub(from);
+    (ms <= i32::MAX as u32).then_some(ms)
+}
+
 /// One scene followed: its last look.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Followed {
     last: Look,
+    instance: u64,
+    stamp: Stamp,
+    // Start of the observed run, even if changes inside it were suppressed.
+    state_since: Stamp,
+    loading_since: Stamp,
+    overlap: Option<PlayLoad>,
 }
 
 /// The steps between the last looks (`was`) and these (`now`), with the
 /// title's clock `clock`; `was` becomes `now`. A scene gone from the list is
 /// dropped with nothing said.
+#[cfg(test)]
 pub(super) fn step(was: &mut Vec<Followed>, now: &[Look], clock: u32, out: &mut Vec<Event>) {
+    *was = advance(was, now, Stamp { frame: 0, clock }, false, |_, e| out.push(e));
+}
+
+fn advance(
+    was: &[Followed], now: &[Look], stamp: Stamp, partial: bool, mut emit: impl FnMut(u64, Event),
+) -> Vec<Followed> {
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
     let mut next = Vec::with_capacity(now.len());
     for l in now {
-        let prev = was.iter().find(|f| f.last.at == l.at && f.last.hash == l.hash).map(|f| f.last);
-        if let Some(p) = prev {
-            let since = |from: u64| clock.wrapping_sub(from as u32);
+        // A terminal entry can linger, then the same storage and hash can be reused.
+        let prev = was.iter().find(|f| f.last.at == l.at && f.last.hash == l.hash
+            && (f.last.state != 10 || l.state == 10));
+        let instance = prev.map_or_else(|| SERIAL.fetch_add(1, Relaxed), |f| f.instance);
+        if let Some(p) = prev.map(|f| f.last) {
             if p.state != l.state {
-                match p.state {
-                    4 => out.push(Event::LeftWait {
+                match (p.state, elapsed(stamp.clock, p.wait_from)) {
+                    (4, Some(waited)) => emit(instance, Event::LeftWait {
                         hash: l.hash,
                         to: l.state,
-                        waited: since(u64::from(p.wait_from)),
+                        waited,
                         forced: l.forced,
                         was_loading: p.loading,
                         loading: l.loading,
                     }),
-                    8 => out.push(Event::Sectioned {
-                        hash: l.hash,
-                        to: l.state,
-                        waited: since(u64::from(p.wait_from)),
-                        loading: p.loading,
+                    (8, Some(waited)) => emit(instance, Event::Sectioned {
+                        hash: l.hash, to: l.state, waited, loading: l.loading,
                     }),
                     _ => {}
                 }
                 if l.state == 10 {
-                    out.push(Event::Ended { hash: l.hash, from: p.state });
+                    emit(instance, Event::Ended { hash: l.hash, from: p.state });
                 }
             }
-            if p.hold_from != 0 && l.hold_from != p.hold_from {
-                out.push(Event::Held { hash: l.hash, held: since(p.hold_from), loading: p.loading });
+            if p.state == 6 && p.hold_from != 0 && l.hold_from != p.hold_from
+                && let Some(held) = elapsed(stamp.clock, p.hold_from as u32)
+            {
+                emit(instance, Event::Held { hash: l.hash, held, loading: p.loading });
             }
         }
-        next.push(Followed { last: *l });
+        let overlap = (l.state == 6 && l.loading).then(|| {
+            let mut span = prev.and_then(|f| f.overlap).unwrap_or(PlayLoad {
+                start: stamp, from: prev.map_or(0, |f| f.last.state), partial: false,
+            });
+            span.partial |= partial;
+            span
+        });
+        let state_since = prev.filter(|f| f.last.state == l.state).map_or(stamp, |f| f.state_since);
+        let loading_since = prev.filter(|f| f.last.loading == l.loading).map_or(stamp, |f| f.loading_since);
+        next.push(Followed { last: *l, instance, stamp, state_since, loading_since, overlap });
     }
-    *was = next;
+    next
+}
+
+// Entry to 6, already in 6 when first seen, load resumed in 6, cleared
+// while still playing, ended in 10, other exits, lost observations, muted lines.
+static PLAY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(super) fn play_window() -> [u64; 8] {
+    PLAY.each_ref().map(|c| c.swap(0, Relaxed))
 }
 
 /// Counts of a window of the log line.
@@ -269,18 +393,107 @@ fn may_say(e: &Event) -> bool {
 }
 
 fn routine_line(quota: &AtomicU64) -> bool {
+    limited_line(quota, SAY_ROUTINE_A_MINUTE)
+}
+
+fn limited_line(quota: &AtomicU64, limit: u32) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let minute = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 60) as u32;
     let mut said = false;
     let _ = quota.fetch_update(Relaxed, Relaxed, |was| {
-        let (ok, next) = routine_quota(was, minute);
+        let (_, next) = routine_quota(was, minute);
+        let ok = next as u32 <= limit;
         said = ok;
         ok.then_some(next)
     });
     said
 }
 
-static FOLLOWED: Mutex<Vec<Followed>> = Mutex::new(Vec::new());
+// Keep the last observed exit even when the next sample contains no scenes.
+// Global marks remain context. Only a ticketed command can close as dispatch.
+const EXIT_LIMIT: u64 = 180;
+static EXIT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+// At most one additional observation per exit. An ordinary long wait
+// always has priority, and expiry applies even if sampling stops.
+pub(super) fn claim_loan(frame: u64) -> Option<u64> {
+    claim(&EXIT_FRAME, frame)
+}
+
+fn claim(window: &AtomicU64, frame: u64) -> Option<u64> {
+    let end = window.load(Relaxed);
+    if end == 0 || frame.checked_sub(end)? >= EXIT_LIMIT { return None; }
+    window.compare_exchange(end, 0, Relaxed, Relaxed).ok()
+}
+
+struct Exit {
+    ended: Vec<(u64, u32)>,
+    trace_id: u64,
+    end_us: u64,
+    end_thread: u32,
+    start: Stamp,
+    last: Stamp,
+    baseline: [u64; 4],
+    first: [Option<(u64, u32)>; 4],
+}
+
+impl Exit {
+    fn observe(&mut self, stamp: Stamp, marks: [u64; 4], superseded: bool)
+        -> Option<(&'static str, &'static str)>
+    {
+        let gap = !matches!(stamp.frame.checked_sub(self.last.frame), Some(0 | 1))
+            || elapsed(stamp.clock, self.last.clock).is_none();
+        if !gap {
+            self.last = stamp;
+            for (i, token) in marks.into_iter().enumerate() {
+                if token > self.baseline[i] && token >= self.start.frame && token <= stamp.frame {
+                    self.first[i].get_or_insert((token, stamp.clock));
+                }
+            }
+        }
+        let limit = stamp.frame.saturating_sub(self.start.frame) >= EXIT_LIMIT;
+        let phase = crate::draw::animation::finish_return(self.trace_id, gap || limit || superseded)?;
+        // A break in sampling prevents attribution even if a send was seen.
+        let reason = match phase {
+            _ if gap => "sample_gap",
+            "sent" => "dispatch",
+            "failed" | "zero" | "reset" | "replaced" => "incomplete_command",
+            _ if limit => "limit",
+            _ => "superseded",
+        };
+        Some((reason, phase))
+    }
+}
+
+// Keep dominance separate from render/blend state. A cinematic
+// director can be blending out while gameplay already owns the view.
+// Store neither pointers nor scene ownership for these global slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Directors {
+    dominant: &'static str,
+    // Local equality only. Never emit the address or this process-specific key.
+    key: u64,
+    // Gameplay, cinematic, alternate cinematic. (render state, paused)
+    states: [Option<(u32, bool)>; 3],
+}
+
+#[derive(Clone, Copy)]
+struct DirectorSpan {
+    camera: Directors,
+    since: Stamp,
+    last: Stamp,
+    last_us: u64,
+    from: Option<&'static str>,
+}
+
+struct Tracking {
+    scenes: Vec<Followed>,
+    exit: Option<Exit>,
+    directors: Option<DirectorSpan>,
+}
+static FOLLOWED: Mutex<Tracking> = Mutex::new(Tracking {
+    scenes: Vec::new(), exit: None, directors: None,
+});
 
 /// Reads `len` bytes of title memory at `at` into `dst`, false if a page
 /// faulted.
@@ -288,9 +501,49 @@ fn read(at: usize, dst: &mut [u8]) -> bool {
     at != 0 && crate::safecopy::copy_known(at as *const u8, dst.as_mut_ptr(), dst.len())
 }
 
+/// The only installed StreamPager table (larp-game/hooks, b99f876b74d4a77f)
+/// supplies both relocated globals after image hash and entry checks in
+/// apps/larp/hooks. Require both to agree on that layout. Director slots,
+/// pointer checks and fields follow larp-hle/vehicle.rs, build 1.0.2.1.
+fn directors(list: usize, clock_at: usize) -> Option<Directors> {
+    let base = list.checked_sub(0xA9E_CAC8)?;
+    if base == 0 || base.checked_add(0xA94_3768)? != clock_at { return None }
+    let slot = |offset| {
+        let mut bytes = [0; 8];
+        if !read(base.checked_add(offset)?, &mut bytes) { return None }
+        let at = u64::from_le_bytes(bytes);
+        (at >= 0x1_0000 && at >> 47 == 0 && at & 3 == 0).then_some(at as usize)
+    };
+    let dominant = slot(0x098c_14e8)?;
+    let known = [0x099f_ece8, 0x098c_1470, 0x098c_1478].map(slot);
+    let name = match known.iter().position(|&at| at == Some(dominant)) {
+        Some(0) => "gameplay",
+        Some(1) => "cinematic",
+        Some(2) => "cinematic_alt",
+        _ if known.iter().all(Option::is_some) => "other",
+        _ => "unknown",
+    };
+    let states = known.map(|at| {
+        let mut bytes = [0; 7];
+        if !read(at?.checked_add(0x258)?, &mut bytes) { return None }
+        let state = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        (state <= 3).then_some((state, bytes[6] != 0))
+    });
+    // No atomic snapshot across title globals. Reject an observed handoff
+    // during the copy rather than pairing the two different directors.
+    if slot(0x098c_14e8)? != dominant { return None }
+    // Different directors can both be "other" throughout a handoff.
+    use std::hash::{BuildHasher, RandomState};
+    static KEYS: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let key = KEYS.get_or_init(RandomState::new).hash_one(dominant);
+    Some(Directors { dominant: name, key, states })
+}
+
 /// The scenes in the title's list now, as read (`list`: the list's pointer
 /// in the image).
-fn looks(list: usize) -> Vec<Look> {
+fn looks(list: usize, losses: &mut [usize; 4], scan: &mut Scan, was: &[Followed], cursor: &mut usize) -> Vec<Look> {
+    // Header/array unreadable, past cap, bad entry, duplicate pointer.
+    losses[0] = 1;
     let mut head = [0u8; 8];
     if !read(list, &mut head) {
         return Vec::new();
@@ -300,22 +553,39 @@ fn looks(list: usize) -> Vec<Look> {
     if !read(at, &mut hdr) {
         return Vec::new();
     }
-    let n = (u32::from_le_bytes(hdr[0x1C..0x20].try_into().unwrap()) as usize).min(MOST);
+    let listed = u32::from_le_bytes(hdr[0x1C..0x20].try_into().unwrap()) as usize;
+    scan.listed = listed;
+    let mut n = listed.min(POINTERS);
     let array = usize::from_le_bytes(hdr[0x20..0x28].try_into().unwrap());
-    let mut ptrs = [0u8; MOST * 8];
-    if n == 0 || !read(array, &mut ptrs[..n * 8]) {
-        return Vec::new();
+    let mut ptrs = [0u8; POINTERS * 8];
+    if n != 0 && !read(array, &mut ptrs[..n * 8]) {
+        // A fault in the extension must not cost the original prefix.
+        if n <= MOST || !read(array, &mut ptrs[..MOST * 8]) {
+            return Vec::new();
+        }
+        n = MOST;
     }
-    let mut out = Vec::with_capacity(n);
+    losses[0] = 0;
+    scan.addresses = ptrs[..n * 8].chunks_exact(8)
+        .map(|p| usize::from_le_bytes(p.try_into().unwrap())).collect();
+    scan.select(was, cursor);
+    losses[1] = listed - scan.selected.len();
+    let mut out: Vec<Look> = Vec::with_capacity(scan.selected.len());
     let mut b = [0u8; LEN];
-    for i in 0..n {
-        let scene = usize::from_le_bytes(ptrs[i * 8..i * 8 + 8].try_into().unwrap());
-        if scene == 0 || !read(scene + FROM, &mut b) {
+    for (i, &scene) in scan.selected.iter().enumerate() {
+        if scene != 0 && scan.selected[..i].contains(&scene) {
+            losses[3] += 1;
+            continue;
+        }
+        if scene == 0 || scene.checked_add(0xB00).is_none() || !read(scene + FROM, &mut b) {
+            losses[2] += 1;
             continue;
         }
         let l = Look::from_bytes(scene, &b);
         if (1..=10).contains(&l.state) {
             out.push(l);
+        } else {
+            losses[2] += 1;
         }
     }
     out
@@ -329,67 +599,347 @@ pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64,
     if list == 0 || clock_at == 0 {
         return;
     }
-    let Ok(mut was) = FOLLOWED.try_lock() else { return };
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    static HEALTH: AtomicU64 = AtomicU64::new(0);
+    static CHANGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let Ok(mut tracking) = FOLLOWED.try_lock() else {
+        MISSED.fetch_add(1, Relaxed);
+        return;
+    };
+    let Tracking { scenes: was, exit, directors: last_directors } = &mut *tracking;
+    let frame = crate::frame::current();
     let mut clock = [0u8; 4];
     if !read(clock_at, &mut clock) {
+        MISSED.fetch_add(1, Relaxed);
         return;
     }
     let clock = u32::from_le_bytes(clock);
-    let now = looks(list);
-    if now.is_empty() && was.is_empty() {
+    let mut losses = [0; 4];
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let mut cursor = CURSOR.load(Relaxed) as usize;
+    let mut scan = Scan::default();
+    let now = looks(list, &mut losses, &mut scan, was, &mut cursor);
+    let camera = if exit.is_some() || now.iter().chain(was.iter().map(|f| &f.last))
+        .any(|l| focus(l.hash) && matches!(l.state, 4..=6))
+    {
+        directors(list, clock_at)
+    } else { None };
+    if crate::frame::current() != frame {
+        MISSED.fetch_add(1, Relaxed);
+        return;
+    }
+    CURSOR.store(cursor as u64, Relaxed);
+    let missed = MISSED.swap(0, Relaxed);
+    if (losses != [0; 4] || missed != 0) && routine_line(&HEALTH) {
+        tracing::info!(frame, missed, listed = scan.listed, scanned = scan.addresses.len(),
+            pinned = scan.pinned, rotated = scan.rotated, cursor, unreadable = losses[0], truncated = losses[1],
+            invalid = losses[2], duplicate = losses[3], "cutscene: incomplete sample");
+    }
+    if losses[0] != 0 {
+        // An unreadable list is not evidence that every scene disappeared.
+        MISSED.fetch_add(missed.saturating_add(1), Relaxed);
+        return;
+    }
+    // Preserve the first sample of a new owner even when a context line
+    // was suppressed. A blend change alone must not restart this clock.
+    let stamp = Stamp { frame, clock };
+    let prior_camera = last_directors.filter(|p| missed == 0
+        && matches!(frame.checked_sub(p.last.frame), Some(0 | 1))
+        && elapsed(clock, p.last.clock).is_some());
+    // Frame-origin observations, after the controller snapshot. These
+    // are not present timestamps. Keep only consecutive controller reads.
+    let observed_us = camera.map(|_| crate::host::now_us());
+    let origin_gap_us = prior_camera.and_then(|p| observed_us?.checked_sub(p.last_us));
+    let changed = camera.is_some() && prior_camera.map(|p| p.camera) != camera;
+    *last_directors = camera.map(|camera| {
+        let same = prior_camera.filter(|p| p.camera.key == camera.key);
+        DirectorSpan {
+            camera, last: stamp, last_us: observed_us.unwrap_or_default(),
+            since: same.map_or(stamp, |p| p.since),
+            from: same.map_or_else(|| prior_camera.map(|p| p.camera.dominant), |p| p.from),
+        }
+    });
+    let director_span = last_directors.map(|p| (p.since.frame, p.since.clock, p.from));
+    let director = camera.map_or("unknown", |c| c.dominant);
+    let director_states = camera.map(|c| c.states);
+    if now.is_empty() && was.is_empty() && exit.is_none() {
         return;
     }
     // A scene can already be in 5 or 6 when first sampled. Leaving 4
     // does not date playback, and ending a different scene cannot date it
     // either. Keep these observations apart from the wait/timeout counts.
     static SAID_STATES: AtomicU64 = AtomicU64::new(0);
-    let mut states = Vec::new();
-    for l in now.iter().filter(|l| matches!(l.state, 5 | 6)) {
-        let from = was.iter().find(|f| f.last.at == l.at && f.last.hash == l.hash).map_or(0, |f| f.last.state);
-        if from != l.state && routine_line(&SAID_STATES) {
-            states.push((l.hash, from, l.state, l.loading));
+    static BOUNDARIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let partial = losses != [0; 4];
+    // Do not infer transitions or continuous loading across unreadable frames.
+    let gap = was.first().and_then(|f| {
+        if !matches!(frame.checked_sub(f.stamp.frame), Some(0 | 1)) {
+            Some("frame_gap")
+        } else if elapsed(clock, f.stamp.clock).is_none() {
+            Some("clock_reset")
+        } else {
+            None
+        }
+    });
+    let mut events = Vec::new();
+    let prior: &[Followed] = if gap.is_some() { &[] } else { was };
+    let next = advance(prior, &now, stamp, partial, |id, e| events.push((id, e)));
+    let previous = std::mem::replace(was, next);
+    let mut changes = Vec::new();
+    for f in was.iter() {
+        let prev = previous.iter().find(|p| p.instance == f.instance);
+        if prev.is_none_or(|p| p.last != f.last) {
+            changes.push((*f, prev.copied(), None));
         }
     }
-    let mut events = Vec::new();
-    step(&mut was, &now, clock, &mut events);
-    drop(was);
-    for (hash, from, state, loading) in states {
-        tracing::info!(
-            frame = crate::frame::current(), scene = %format_args!("{hash:#010x}"), from, state, loading,
-            title_clock_ms = clock,
-            "cutscene: state observed (from 0 means first seen, 6 is playing)"
-        );
+    for p in &previous {
+        if p.last.state != 10 && !was.iter().any(|f| f.instance == p.instance) {
+            // Missing means absent from a complete pointer snapshot, even
+            // when only a subset of the bodies could be sampled.
+            let reason = gap.unwrap_or_else(|| scan.loss(p.last.at, &now));
+            changes.push((*p, Some(*p), Some(reason)));
+        }
     }
-    for e in &events {
+    // Pose/matrix requests can stop and resume without a scene transition.
+    // Snapshot only instances already read. These CPU tokens are global;
+    // a request is not evidence of an individual actor's draw.
+    static OPEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static EDGES: AtomicU64 = AtomicU64::new(0);
+    let relevant = |f: &Followed| focus(f.last.hash) && matches!(f.last.state, 4..=6);
+    let mut edges = [None; 2];
+    if gap.is_some() || !was.iter().any(relevant) {
+        for slot in &OPEN { slot.store(0, Relaxed); }
+    } else {
+        let asked = crate::draw::animation::pose_and_matrix_requests();
+        for (i, &token) in asked.iter().enumerate() {
+            let open = OPEN[i].load(Relaxed);
+            if open != 0 && token > open {
+                OPEN[i].store(0, Relaxed);
+                edges[i] = Some(("resumed", open, token));
+            } else if open == 0 && token != 0 && frame.saturating_sub(token) > 20 {
+                OPEN[i].store(token, Relaxed);
+                edges[i] = Some(("quiet", token, token));
+            }
+        }
+    }
+    let mut snapshots = Vec::new();
+    if edges.iter().any(Option::is_some) {
+        snapshots.extend(was.iter().filter(|f| relevant(f)).copied());
+    }
+    // One outstanding correlation, independent of OPEN and the scene log quota.
+    // A lost sample or a different exit ends it explicitly, without attributing
+    // a dispatch to the old instance. Keep the observation clock beside each token.
+    static EXITS: AtomicU64 = AtomicU64::new(0);
+    let ended: Vec<_> = changes.iter().filter_map(|(f, prev, loss)| {
+        (loss.is_none() && f.last.state == 10 && prev.as_ref().is_some_and(relevant))
+            .then_some((f.instance, f.last.hash))
+    }).collect();
+    let mut finished = None;
+    let open = !ended.is_empty() && limited_line(&EXITS, 32);
+    if exit.is_some() || open {
+        let [asked, recorded, sent] = crate::draw::animation::last_tokens()[2];
+        let marks = [crate::draw::animation::selection_tokens()[2], asked, recorded, sent];
+        if let Some(old) = exit.as_mut()
+            && let Some((reason, phase)) = old.observe(stamp, marks, !ended.is_empty())
+        {
+            EXIT_FRAME.store(0, Relaxed);
+            finished = exit.take().map(|e| (e, reason, phase));
+        }
+        // The quota only gates new tickets. A later observed end always
+        // cuts off the old correlation, even if it cannot open a new one.
+        if open {
+            let end_us = crate::host::now_us();
+            let trace_id = crate::draw::animation::arm_return();
+            EXIT_FRAME.store(frame, Relaxed);
+            *exit = Some(Exit { ended, trace_id, end_us, end_thread: crate::host::thread_id(),
+                start: stamp, last: stamp, baseline: marks, first: [None; 4] });
+        }
+    }
+    // Date activity before silence, including periods with unchanged flags.
+    // Reuse only the bodies already sampled, never a memory walk per dispatch.
+    static CONTEXT: AtomicU64 = AtomicU64::new(0);
+    // A long interval within the same director can hide a cut. Spend
+    // at most four existing context slots per minute on those gaps.
+    static LONG: AtomicU64 = AtomicU64::new(0);
+    let context = (exit.is_some() || was.iter().any(relevant))
+        && (changed || frame % 64 == 0
+            || (origin_gap_us.is_some_and(|us| us >= 150_000) && limited_line(&LONG, 4)))
+        && limited_line(&CONTEXT, 32);
+    // Earliest continuously observed state 2 alongside a wait. This is
+    // temporal context only: the scene list does not encode a dependency.
+    let unresolved = (context || events.iter().any(|(_, e)| matches!(e, Event::LeftWait { .. })))
+        .then(|| {
+            let mut count = 0usize;
+            let first = was.iter().filter(|f| f.last.state == 2).inspect(|_| count += 1)
+                .min_by_key(|f| f.state_since.frame)
+                .map(|f| (f.instance, f.last.hash, f.state_since.frame, f.state_since.clock));
+            (count, first)
+        });
+    let active: Vec<_> = if context || finished.is_some() {
+        was.iter().filter(|f| {
+            relevant(f) || (f.last.hash == COMPANION && matches!(f.last.state, 2..=8))
+        }).map(|f| {
+            let l = f.last;
+            (f.instance, l.hash, l.state, l.loading, l.forced, l.hold_from,
+                (f.state_since.frame, f.state_since.clock), (f.loading_since.frame, f.loading_since.clock))
+        }).collect()
+    } else { Vec::new() };
+    drop(tracking);
+    if let Some((e, reason, command_phase)) = finished {
+        tracing::info!(frame, title_clock_ms = clock, ended = ?e.ended, end_frame = e.start.frame,
+            end_clock_ms = e.start.clock, end_us = e.end_us, end_thread = e.end_thread,
+            sample_us = crate::host::now_us(), trace_id = e.trace_id, command_phase,
+            reason, matrix_at_end = ?e.baseline, director, ?director_states, ?director_span,
+            first_matrix_token_clock = ?e.first, ?active, partial, missed, ?losses,
+            "cutscene: matrix activity after observed end");
+    }
+    if context {
+        let (used, budget, starved) = pool();
+        tracing::info!(frame, title_clock_ms = clock, sample_us = crate::host::now_us(),
+            thread = crate::host::thread_id(), ?active, partial, missed, ?losses, director, ?director_states, ?director_span,
+            ?observed_us, ?origin_gap_us, ?unresolved,
+            pool_used_mb = used >> 20, pool_budget_mb = budget >> 20, pool_starved = starved,
+            animation_tokens = ?crate::draw::animation::last_tokens(),
+            selected_tokens = ?crate::draw::animation::selection_tokens(),
+            late_map = ?super::late::context(), "cutscene: active scene sample");
+    }
+    if !snapshots.is_empty() {
+        let activity = crate::draw::animation::last_tokens();
+        let selected = crate::draw::animation::selection_tokens();
+        let (used, budget, starved) = pool();
+        for f in snapshots {
+            if !limited_line(&EDGES, 32) { break; }
+            let l = f.last;
+            tracing::info!(frame, title_clock_ms = clock, pose_edge = ?edges[0], matrix_edge = ?edges[1],
+                instance = f.instance, scene = %format_args!("{:#010x}", l.hash), director, ?director_states, ?director_span,
+                state = l.state, loading = l.loading, forced = l.forced, hold_from = l.hold_from,
+                state_since = ?(f.state_since.frame, f.state_since.clock),
+                loading_since = ?(f.loading_since.frame, f.loading_since.clock),
+                partial, missed, ?losses, pool_used_mb = used >> 20, pool_budget_mb = budget >> 20,
+                pool_starved = starved, late_map = ?super::late::context(), animation_tokens = ?activity, selected_tokens = ?selected,
+                "cutscene: animation request gap snapshot");
+        }
+    }
+    // One observation for all changes in this snapshot. Keep the CPU
+    // tokens separate from the title clock and any inferred scene timing.
+    let animation = changes.iter().any(|(f, _, _)| focus(f.last.hash))
+        .then(crate::draw::animation::last_tokens);
+    let selected = animation.map(|_| crate::draw::animation::selection_tokens());
+    for (f, prev, loss) in changes {
+        let l = f.last;
+        let instance = f.instance;
+        // Reserve part of the existing quotas against churn in the tail.
+        let priority = usize::from(focus(l.hash));
+        let activity = animation.filter(|_| priority != 0);
+        let from = prev.map_or(0, |p| p.last.state);
+        let missing = loss.is_some();
+        // Keep eight of the ordinary change slots for first observations
+        // and entries into dictionary resolution. Tail churn can hide both.
+        let change_slot = if l.hash == DICTIONARY && !missing && (from == 0 || (from != 2 && l.state == 2)) {
+            2
+        } else {
+            priority
+        };
+        if !missing && matches!(l.state, 5 | 6) && from != l.state && routine_line(&SAID_STATES) {
+            tracing::info!(frame, instance, scene = %format_args!("{:#010x}", l.hash),
+                from, state = l.state, loading = l.loading, title_clock_ms = clock,
+                "cutscene: state observed (from 0 means first seen, 6 is playing)");
+        }
+        let before = prev.and_then(|p| p.overlap);
+        let after = if missing { None } else { f.overlap };
+        let boundary = before.is_some() != after.is_some();
+        let reason = loss.unwrap_or(if l.state == 10 { "ended" } else { "observed" });
+        if boundary {
+            let (span, last, phase, index) = if let Some(span) = after {
+                let (phase, index) = match span.from {
+                    0 => ("first_seen", 1),
+                    6 => ("resumed", 2),
+                    _ => ("entered", 0),
+                };
+                (span, stamp, phase, index)
+            } else if let Some(p) = prev && let Some(span) = p.overlap {
+                let (phase, index) = match loss {
+                    Some(why) => (why, 6),
+                    None if l.state == 6 => ("cleared", 3),
+                    None if l.state == 10 => ("ended", 4),
+                    None => ("left_play", 5),
+                };
+                (span, p.stamp, phase, index)
+            } else {
+                continue;
+            };
+            PLAY[index].fetch_add(1, Relaxed);
+            if !limited_line(&BOUNDARIES[priority], [96, 32][priority]) {
+                PLAY[7].fetch_add(1, Relaxed);
+                continue;
+            }
+            // Only a sampled change provides a right boundary. On loss,
+            // state/loading are last known, never a synthetic load completion.
+            let until_ms = (!missing && before.is_some())
+                .then(|| elapsed(clock, span.start.clock)).flatten();
+            tracing::info!(frame, instance, scene = %format_args!("{:#010x}", l.hash),
+                phase, from, state = l.state, loading = l.loading, forced = l.forced,
+                title_clock_ms = clock, hold_from = l.hold_from, wait_from = l.wait_from,
+                origin_state = span.from, start_frame = span.start.frame, start_clock_ms = span.start.clock,
+                last_frame = last.frame, last_clock_ms = last.clock,
+                observed_ms = ?elapsed(last.clock, span.start.clock), ?until_ms,
+                missing, partial = span.from == 0 || span.partial || partial || missing, missed, ?losses,
+                director, ?director_states, ?director_span, animation_tokens = ?activity, selected_tokens = ?selected.filter(|_| priority != 0),
+                "cutscene: playing while loading");
+        } else if limited_line(&CHANGES[change_slot], [184, 64, 8][change_slot]) {
+            let suppressed = SUPPRESSED.swap(0, Relaxed);
+            tracing::info!(frame, suppressed, instance, scene = %format_args!("{:#010x}", l.hash),
+                from, state = l.state, loading = l.loading, forced = l.forced, hold_from = l.hold_from,
+                wait_from = l.wait_from, title_clock_ms = clock, missing, reason, partial, missed, ?losses,
+                previous_state_since = ?prev.map(|p| (p.state_since.frame, p.state_since.clock)),
+                loading_since = ?(f.loading_since.frame, f.loading_since.clock),
+                late_map = ?(if priority != 0 { super::late::context() } else { None }),
+                director, ?director_states, ?director_span, animation_tokens = ?activity, selected_tokens = ?selected.filter(|_| priority != 0),
+                "cutscene: instance change (missing carries last values)");
+        } else {
+            SUPPRESSED.fetch_add(1, Relaxed);
+        }
+    }
+    for &(instance, ref e) in &events {
         count(e);
         if !may_say(e) {
             continue;
         }
         let (used, budget, starved) = pool();
         let mb = |b: u64| b >> 20;
-        let frame = crate::frame::current();
         match *e {
             Event::LeftWait { hash, to, waited, forced, was_loading, loading } => tracing::info!(
-                frame, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, forced, was_loading, loading,
+                frame, instance, title_clock_ms = clock, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, forced, was_loading, loading,
                 pool_used_mb = mb(used), pool_budget_mb = mb(budget), pool_starved = starved,
+                ?observed_us, ?origin_gap_us, ?unresolved, partial, missed, ?losses,
                 "cutscene: a scene left its wait for what it needs ({}; the title starts it anyway past {} ms)",
                 if forced { "forced, the wait ran out" } else { "no timeout flag" }, READY_WAIT_MS
             ),
             Event::Held { hash, held, loading } => tracing::info!(
-                frame, scene = %format_args!("{hash:#010x}"), held_ms = held, loading,
+                frame, instance, title_clock_ms = clock, scene = %format_args!("{hash:#010x}"), held_ms = held, loading,
                 pool_used_mb = mb(used), pool_budget_mb = mb(budget), pool_starved = starved,
-                "cutscene: a playing scene held its time for late data ({}; the title lets it run past {} ms)",
-                if held > HOLD_MS { "let go" } else { "the data came" }, HOLD_MS
+                "cutscene: a playing scene's hold marker changed (title threshold {} ms)", HOLD_MS
             ),
             Event::Sectioned { hash, to, waited, loading } => tracing::info!(
-                frame, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, loading,
+                frame, instance, title_clock_ms = clock, scene = %format_args!("{hash:#010x}"), to, waited_ms = waited, loading,
                 pool_used_mb = mb(used), pool_budget_mb = mb(budget), pool_starved = starved,
                 "cutscene: a scene stepped to another section"
             ),
+            Event::Ended { hash, from: 2 } => {
+                let since = previous.iter().find(|f| f.instance == instance)
+                    .map(|f| (f.state_since.frame, f.state_since.clock, f.stamp.frame, f.stamp.clock));
+                let concurrent_wait = previous.iter().filter(|f| focus(f.last.hash) && f.last.state == 4)
+                    .min_by_key(|f| f.state_since.frame)
+                    .map(|f| (f.instance, f.last.hash, f.last.wait_from, f.last.loading));
+                tracing::info!(frame, instance, title_clock_ms = clock, scene = %format_args!("{hash:#010x}"),
+                    from = 2, unresolved_span = ?since, ?concurrent_wait, ?observed_us, ?origin_gap_us,
+                    partial, missed, ?losses, director, ?director_span,
+                    "cutscene: a scene ended before it loaded (it did not resolve)");
+            }
             Event::Ended { hash, from } => tracing::info!(
-                frame, scene = %format_args!("{hash:#010x}"), from,
-                "cutscene: a scene ended{}",
-                if from == 2 { " before it loaded (it did not resolve)" } else { "" }
+                frame, instance, title_clock_ms = clock, scene = %format_args!("{hash:#010x}"), from,
+                "cutscene: a scene ended"
             ),
         }
     }
@@ -397,15 +947,91 @@ pub(super) fn sample(list: usize, clock_at: usize, pool: impl Fn() -> (u64, u64,
 
 #[cfg(test)]
 pub(super) fn reset() {
-    for c in &COUNTS {
+    for c in COUNTS.iter().chain(&PLAY) {
         c.store(0, Relaxed);
     }
-    FOLLOWED.lock().unwrap().clear();
+    let mut tracking = FOLLOWED.lock().unwrap();
+    EXIT_FRAME.store(0, Relaxed);
+    if let Some(exit) = tracking.exit.take() {
+        let _ = crate::draw::animation::finish_return(exit.trace_id, true);
+    }
+    tracking.scenes.clear();
+    tracking.directors = None;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_loan_is_single_use_and_expires_even_without_samples() {
+        let window = AtomicU64::new(40);
+        assert_eq!(claim(&window, 39), None);
+        assert_eq!(claim(&window, 40 + EXIT_LIMIT - 1), Some(40));
+        assert_eq!(claim(&window, 40 + EXIT_LIMIT - 1), None);
+        window.store(80, Relaxed);
+        assert_eq!(claim(&window, 80 + EXIT_LIMIT), None);
+    }
+
+    #[test]
+    fn companion_keeps_context_without_opening_a_camera_ticket() {
+        let mut scan = Scan { listed: 40, addresses: (1..=40).collect(), ..Default::default() };
+        let mut was: Vec<_> = (17..=28).map(|at| Followed {
+            last: Look { at, ..look(4) }, ..Default::default()
+        }).collect();
+        was[9].last.hash = COMPANION;
+        was[10].last.hash = DICTIONARY;
+        was[11].last.hash = 0x26832057;
+        scan.select(&was, &mut 0);
+        assert_eq!(&scan.selected[MOST..MOST + 3], &[28, 26, 27]);
+        assert_eq!(scan.pinned, KEEP);
+        assert!(!focus(COMPANION));
+    }
+
+    #[test]
+    fn rotation_keeps_prefix_and_follows_moved_instances() {
+        let a = Followed { last: Look { at: 35, hash: 0x48f96baf, ..look(6) },
+            instance: 77, ..Default::default() };
+        let mut cursor = 0;
+        let mut seen = [false; 41];
+        for _ in 0..8 {
+            let mut scan = Scan { listed: 40, addresses: (1..=40).collect(), ..Default::default() };
+            scan.select(&[a], &mut cursor);
+            assert_eq!(&scan.selected[..MOST], &scan.addresses[..MOST]);
+            assert_eq!(scan.selected[MOST], 35);
+            assert!(scan.selected.len() <= MOST + KEEP + ROTATE);
+            for i in scan.selected { seen[i] = true; }
+        }
+        assert!(seen[1..].iter().all(|&v| v));
+        let mut moved = Scan { listed: 40, addresses: (1..=40).rev().collect(), ..Default::default() };
+        moved.select(&[a], &mut cursor);
+        assert_eq!(moved.selected.iter().filter(|&&v| v == 35).count(), 1);
+        let next = advance(&[a], &[a.last], Stamp::default(), false, |_, _| unreachable!());
+        assert_eq!(next[0].instance, 77);
+    }
+
+    #[test]
+    fn tail_budget_and_loss_reasons_are_distinct() {
+        let mut scan = Scan { listed: 40, addresses: (1..=40).collect(), ..Default::default() };
+        let mut was: Vec<_> = (17..=28).map(|at| Followed {
+            last: Look { at, ..look(6) }, ..Default::default()
+        }).collect();
+        was.last_mut().unwrap().last.hash = 0x38a237c5;
+        let mut cursor = 0;
+        scan.select(&was, &mut cursor);
+        assert_eq!(scan.selected[MOST], 28);
+        assert_eq!(scan.pinned, KEEP);
+        assert_eq!(scan.rotated, ROTATE);
+        assert_eq!(scan.loss(28, &[]), "invalid_entry");
+        assert_eq!(scan.loss(40, &[]), "sampling_gap");
+        assert_eq!(scan.loss(41, &[]), "missing");
+        scan.listed = 41;
+        assert_eq!(scan.loss(41, &[]), "partial_list");
+        scan.addresses.clear();
+        scan.selected.clear();
+        scan.select(&was, &mut cursor);
+        assert_eq!(cursor, 0);
+    }
 
     fn look(state: u32) -> Look {
         Look { at: 0x1000, hash: 0xABCD, state, ..Look::default() }
@@ -471,6 +1097,25 @@ mod tests {
 
     /// Another scene at a freed scene's address is another scene; one gone
     /// from the list is dropped.
+    #[test]
+    fn playback_loading_tracks_the_instance_through_clock_wrap_and_reuse() {
+        let first = Look { loading: true, ..look(6) };
+        let prior = advance(&[], &[look(5)], Stamp { frame: 1, clock: u32::MAX - 3 }, false, |_, _| {});
+        let entered = advance(&prior, &[first], Stamp { frame: 2, clock: u32::MAX - 1 }, false, |_, _| {});
+        let again = advance(&entered, &[first], Stamp { frame: 3, clock: 3 }, true, |_, _| {});
+        let span = again[0].overlap.unwrap();
+        assert_eq!(span.from, 5);
+        assert!(span.partial);
+        assert_eq!(elapsed(again[0].stamp.clock, span.start.clock), Some(5));
+        assert_eq!(elapsed(7, 8), None);
+        let end = advance(&again, &[look(10)], Stamp { frame: 4, clock: 5 }, false, |_, _| {});
+        assert!(end[0].overlap.is_none());
+        assert_eq!(end[0].instance, prior[0].instance);
+        let reused = advance(&end, &[first], Stamp { frame: 5, clock: 6 }, false, |_, _| {});
+        assert_ne!(end[0].instance, reused[0].instance);
+        assert_eq!(reused[0].overlap.unwrap().from, 0);
+    }
+
     #[test]
     fn a_new_scene_at_the_same_address_starts_over() {
         let mut was = Vec::new();

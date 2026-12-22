@@ -160,13 +160,32 @@ pub(crate) fn gather_view(committed: bool, span: (u64, u64), at: u64, bytes: u64
 // or resource recreation. Never grow the budget on failure or retain COM refs.
 pub(crate) fn hint_pair(device: &ID3D12Device, a: &ID3D12Resource, b: &ID3D12Resource) -> bool {
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    hint_pair_once(device, a, b, &ATTEMPTED)
+}
+
+// The same GatherCopy call alternates two dedicated buffers and two
+// 100-page textures. Keep this lifetime cap separate from the atlas cap.
+// Only the verified SRV/UAV pair can reach the one-shot request below.
+pub(crate) fn gather_surface(committed: bool, shape: [u32; 3], flags: u32, bytes: u64) -> bool {
+    committed && shape == [1, 1, 1] && bytes == 100 * 65536
+        && for_texture_flags(flags) == Some(Priority::Elevated)
+}
+
+pub(crate) fn hint_gather_surfaces(device: &ID3D12Device, a: &ID3D12Resource, b: &ID3D12Resource) -> bool {
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    hint_pair_once(device, a, b, &ATTEMPTED)
+}
+
+fn hint_pair_once(
+    device: &ID3D12Device, a: &ID3D12Resource, b: &ID3D12Resource, attempted: &AtomicBool,
+) -> bool {
     if a == b || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return false;
     }
     let (Ok(input), Ok(output)) = (a.cast::<ID3D12Pageable>(), b.cast::<ID3D12Pageable>()) else {
         return false;
     };
-    !ATTEMPTED.swap(true, Ordering::Relaxed)
+    !attempted.swap(true, Ordering::Relaxed)
         && set_pages(device, [Some(input), Some(output)], Priority::Critical)
 }
 
@@ -368,6 +387,19 @@ mod tests {
         assert!(!gather_view(true, (64, size), 68, size));
         assert!(!gather_view(true, (64, size + 4), 64, size));
         assert!(!gather_view(true, (64, size - 4), 64, size - 4));
+    }
+
+    #[test]
+    fn gather_surface_requires_the_observed_committed_uav() {
+        use super::gather_surface;
+        let bytes = 6_553_600;
+        assert!(gather_surface(true, [1; 3], 4, bytes));
+        assert!(!gather_surface(false, [1; 3], 4, bytes));
+        assert!(!gather_surface(true, [2, 1, 1], 4, bytes));
+        assert!(!gather_surface(true, [1; 3], 4, bytes + 65536));
+        for flags in [0, 1, 2, 5, 6] {
+            assert!(!gather_surface(true, [1; 3], flags, bytes));
+        }
     }
 
     #[test]

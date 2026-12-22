@@ -339,7 +339,22 @@ pub(crate) const SPARES_TIGHT: usize = 2;
 /// the layer reads the use against the target once a frame.
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
     let p = crate::texheap::policy();
-    spare_blocks_for(figures, p.room_spares, p.tight_spares)
+    let normal = spare_blocks_for(figures, p.room_spares, p.tight_spares);
+    spares_at_wall(normal, p.adaptive, figures.as_ref().is_some_and(|f| f.used >= f.wall()))
+}
+
+// Only the automatic native small-card policy. Keep one empty block
+// per pool even at the wall: the last spare protects a late title read.
+fn spares_at_wall(normal: usize, adaptive: bool, wall: bool) -> usize {
+    if adaptive && wall { 1 } else { normal }
+}
+
+#[test]
+fn final_spare_survives_full_pressure_and_explicit_overrides_win() {
+    assert_eq!(spares_at_wall(2, true, true), 1);
+    assert_eq!(spares_at_wall(2, true, false), 2);
+    assert_eq!(spares_at_wall(5, false, true), 5);
+    assert_eq!(spares_at_wall(1, true, true), 1);
 }
 
 /// [`spare_blocks`] with the counts `room` and `tight`.

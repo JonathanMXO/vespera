@@ -4,7 +4,8 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
+//! entries as global barriers, folding adjacent identical host globals only
+//! after translation. Each starts with its four values
 //! unchanged (those that order nothing on the host, SyncBefore or
 //! SyncAfter NONE, are dropped), and its texture entries as texture
 //! barriers on the host textures ([`Read::texture`]). A buffer barrier's
@@ -556,6 +557,8 @@ fn layout_name(layout: u32) -> String {
 pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
+    // Adjacent duplicates after widening and host access translation.
+    folded: usize,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
@@ -600,6 +603,7 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
+    read.folded = 0;
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
@@ -686,7 +690,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        stats::add(stats::PASSED, read.kept.len() as u64);
+        stats::add(stats::PASSED, (read.kept.len() + read.folded) as u64);
+        stats::add(stats::ANY_ACCESS, u64::from(read.any_access));
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
         stats::add(stats::CALLS, 1);
@@ -708,32 +713,23 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
-    fn widen(&mut self) {
-        for g in &mut self.kept {
-            let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
-            if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-                g.access[1] |= ACCESS_SHADER_RESOURCE;
-            }
-            self.widened += u32::from(*g != before);
+    fn widen(&mut self, g: &mut Global) {
+        let before = *g;
+        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            g.sync[1] |= SYNC_COMPUTE_SHADING;
         }
+        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        self.widened += u32::from(*g != before);
     }
 
-    /// The kept entries whose access pair D3D12 refuses in a global barrier
-    /// ([`Global::global_takes`]: the title states them of one buffer)
-    /// keep their syncs, which order, and name any access before and
-    /// after.
-    fn host_access(&mut self) {
-        for g in &mut self.kept {
-            if !g.global_takes() {
-                g.access = [ACCESS_COMMON, ACCESS_COMMON];
-                self.any_access += 1;
-            }
+    /// Preserve sync, but use common access for a non-global access pair.
+    fn host_access(&mut self, g: &mut Global) {
+        if !g.global_takes() {
+            g.access = [ACCESS_COMMON, ACCESS_COMMON];
+            self.any_access += 1;
         }
-        #[cfg(feature = "diagnostics")]
-        stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -784,9 +780,18 @@ impl Read {
         self.says.push((at, written_layout(r.layout[1])));
     }
 
-    fn keep(&mut self, g: Global) {
+    // One pass, including fallbacks and the global part of a twin.
+    // These two translations are pointwise. Compare all four final fields
+    // only with the preceding surviving global in this one Barrier call.
+    fn keep(&mut self, mut g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        self.widen(&mut g);
+        self.host_access(&mut g);
+        if self.kept.last() == Some(&g) {
+            self.folded += 1;
+        } else {
+            self.kept.push(g);
+        }
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -873,12 +878,12 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
         }
     }
     let widened = if read.widened > 0 {
-        format!(" ({} given COMPUTE_SHADING / SHADER_RESOURCE for the clamp's read)", read.widened)
+        format!(" ({} input entries given COMPUTE_SHADING / SHADER_RESOURCE for the clamp's read)", read.widened)
     } else {
         String::new()
     };
     let widened = if read.any_access > 0 {
-        format!("{widened} ({} given any access: pairs no global barrier takes)", read.any_access)
+        format!("{widened} ({} input entries given any access: pairs no global barrier takes)", read.any_access)
     } else {
         widened
     };
@@ -1008,6 +1013,65 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+static FOLDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn take_folded() -> u64 {
+    FOLDED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn fold_only_consecutive_final_global_pairs() {
+    let a = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+    let b = Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], ..a };
+    let c = Global { access: [ACCESS_COMMON; 2], ..a };
+    let mut read = Read::default();
+    let batch = [a, a, b, a, c, c, FULL, FULL];
+    for g in batch { read.keep(g); }
+    assert_eq!(read.folded, 3);
+    assert_eq!(read.kept, [a, b, a, c, FULL]);
+    let mut read = Read::default();
+    let indirect = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
+    read.take(indirect);
+    read.take(indirect);
+    let before = read.kept[0];
+    read.keep(before);
+    assert_eq!((read.widened, read.folded), (2, 2));
+    assert_eq!(read.kept, [before]);
+    assert!(read.orders_indirect && before.orders_indirect());
+    assert_ne!(before.sync[1] & SYNC_COMPUTE_SHADING, 0);
+}
+
+#[test]
+fn streaming_globals_match_separate_passes_and_reset_between_calls() {
+    let mut read = Read::default();
+    let mut reference = Vec::new();
+    for sync in [SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT] {
+        for access in [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] {
+            for _ in 0..4 {
+                let g = Global { sync: [SYNC_ALL, sync], access: [ACCESS_COMMON, access] };
+                reference.push(g);
+                read.keep(g);
+            }
+        }
+    }
+    let raw = reference.len();
+    for g in &mut reference {
+        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 { g.sync[1] |= SYNC_COMPUTE_SHADING; }
+        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 { g.access[1] |= ACCESS_SHADER_RESOURCE; }
+    }
+    for g in &mut reference {
+        if !g.global_takes() { g.access = [ACCESS_COMMON; 2]; }
+    }
+    reference.dedup();
+    assert_eq!(read.kept, reference);
+    assert_eq!(read.kept.len() + read.folded, raw);
+    // The invalid group path starts a fresh call with just one full barrier.
+    self::read(1, std::ptr::null(), &mut read);
+    assert_eq!(read.kept, [FULL]);
+    assert_eq!((read.widened, read.any_access, read.folded), (0, 0, 0));
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1022,15 +1086,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        read.widen();
-        read.host_access();
+        let folded = read.folded;
+        if folded != 0 && crate::cardzones::times() {
+            FOLDED.fetch_add(folded as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global ({folded} duplicate entries folded) and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
@@ -1050,6 +1116,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            if crate::cardzones::times() {
+                crate::cardzones::detail::barriers(list, read.kept.len(), read.textures.len(), read.orders_indirect);
+            }
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);

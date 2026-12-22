@@ -1149,12 +1149,12 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// For profiling or per-phase GPU timings, detour the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !larp_hle::cardzones::times() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

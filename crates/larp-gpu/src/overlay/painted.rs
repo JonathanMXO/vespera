@@ -1,9 +1,10 @@
-//! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
+//! The performance panels, painted: the frame thread only records frame times ([`frame`]); a
 //! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
 //! overlay blends over the output. The drawing is the author's own, ported from his panels for
 //! VIctory and Darner (`painted/*`).
 
 mod canvas;
+mod medium;
 mod paint;
 mod small;
 
@@ -82,8 +83,54 @@ pub(super) fn frame(presents: u64) {
     let _ = r.to_paint.send(snapshot);
 }
 
+/// The medium panel's painting thread, while that panel shows.
+static MEDIUM: Mutex<Option<Sender<super::Panel>>> = Mutex::new(None);
+
+/// The medium panel's rows as they stand: painted by a thread of its own, not by the one that
+/// presents.
+pub(super) fn medium(panel: super::Panel) {
+    let mut held = MEDIUM.lock().unwrap_or_else(|e| e.into_inner());
+    if super::perf::size() != super::perf::Size::Medium {
+        return;
+    }
+    let to = held.get_or_insert_with(|| {
+        let (to, from) = std::sync::mpsc::channel::<super::Panel>();
+        let _ = std::thread::Builder::new().name("larp-perf-panel".into()).spawn(move || medium_loop(from));
+        to
+    });
+    let _ = to.send(panel);
+}
+
+fn medium_loop(from: Receiver<super::Panel>) {
+    let mut widest = (0, 0);
+    while let Ok(mut panel) = from.recv() {
+        while let Ok(newer) = from.try_recv() {
+            panel = newer;
+        }
+        // The width holds for one size of the letters.
+        let (_, height) = output();
+        let letters = (height as f32 * super::panels::scale()).round() as u32;
+        if widest.0 != letters {
+            widest = (letters, 0);
+        }
+        let mut canvas = medium::paint(&panel, height, widest.1);
+        widest.1 = canvas.w;
+        let ground = glaze(&mut canvas, 20.0 * small::scale(height) * super::panels::scale());
+        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        // Under the lock a change of size takes: a picture made as the panel is hidden is not
+        // shown after.
+        let held = MEDIUM.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() && super::perf::size() == super::perf::Size::Medium {
+            super::show_painted_in_corner(shows(strip), ground);
+        }
+    }
+}
+
 /// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
 pub(super) fn sized(size: super::perf::Size) {
+    if size != super::perf::Size::Medium {
+        *MEDIUM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
     // the size left is not shown after this.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,43 +206,50 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        let round = canvas.h as f32 / 2.0;
+        let ground = glaze(&mut canvas, round);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
+            super::show_painted_in_corner(shows(strip), ground);
         }
     }
 }
 
-/// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
-/// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
-    // bottom right).
+/// The glass under a premultiplied picture: the colour chosen in the menu as strong as chosen
+/// there, corners of radius `r`, and a hair of light along the edge. Gives the background's alpha.
+fn glaze(canvas: &mut canvas::Canvas, r: f32) -> u8 {
+    let ground = super::ground(0.9 * super::panels::opacity());
+    let solid = f32::from(ground) / 255.0;
+    // At the picture's corners: top left, top right, bottom left, bottom right.
     let colour = super::panels::background();
-    let rows = px.len() / (w as usize * 4).max(1);
-    for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
-        let s = strength(y).clamp(0.0, 1.0);
-        if s <= 0.0 {
-            continue;
-        }
-        let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
+    let (w, h) = (canvas.w as usize, canvas.h as usize);
+    let edge = (0.0, 0.0, w as f32, h as f32);
+    let hair = (h as f32 / 400.0).clamp(1.0, 2.0);
+    let within = (hair, hair, w as f32 - hair, h as f32 - hair);
+    for (y, row) in canvas.px.chunks_exact_mut(w * 4).enumerate() {
+        let fy = y as f32 / h.max(2).saturating_sub(1) as f32;
         for (x, p) in row.chunks_exact_mut(4).enumerate() {
             let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
+            let mid = (x as f32 + 0.5, y as f32 + 0.5);
+            let cover = canvas::inside(mid, edge, r);
+            // (Brighter at the top, where light would fall.)
+            let light = (cover - canvas::inside(mid, within, r - hair)).max(0.0) * (0.30 - 0.18 * fy);
             let a = f32::from(p[3]) / 255.0;
-            let under = s * (1.0 - a);
             for i in 0..3 {
                 let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
                 let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
+                let under = (top + (bottom - top) * fy) * solid * cover;
+                let lit = under * (1.0 - light) + 255.0 * light;
+                p[i] = (f32::from(p[i]) + (1.0 - a) * lit).round().min(255.0) as u8;
             }
-            p[3] = ((a + under) * 255.0).round() as u8;
+            let under = solid * cover;
+            p[3] = ((a + (1.0 - a) * (under * (1.0 - light) + light)) * 255.0).round() as u8;
         }
     }
+    ground
 }
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
@@ -222,6 +276,71 @@ fn shows(strip: Strip) -> super::Painter {
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
         ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
     })
+}
+
+/// The panels with the figures of a run, for pictures of them.
+#[cfg(test)]
+pub(super) fn samples(height: u32) -> Vec<(&'static str, u32, u32, Vec<[u8; 4]>, u8)> {
+    use super::{Band, Panel, Row, Span, Tone};
+    let s = Snapshot {
+        fps: 17.0,
+        frame_ms: 57.2,
+        low1_fps: 9.0,
+        generation: (2, false),
+        screen_fps: 35.0,
+        vram: Some((5047 << 20, 5120 << 20)),
+        counted: true,
+        height,
+    };
+    let span = |column, text: &str, tone| Span { column, text: text.into(), tone };
+    let line = |label: &str, value: &str, tone| Row {
+        band: Band::Plain,
+        spans: vec![span(0, label, Tone::Dim), span(30 - value.chars().count() as u16, value, tone)],
+    };
+    let pool = |label: &str, value: &str, c| Row { band: Band::Plain, spans: vec![span(0, label, Tone::Rgb(c)), span(24, value, Tone::Text)] };
+    let bars = (0..120).map(|i: u32| {
+        let hitch = i % 41 == 23;
+        (if hitch { 235 } else { (92 + i * 37 % 29) as u8 }, if hitch { Tone::Fixed } else { Tone::Value })
+    });
+    let colours = [[86, 156, 255], [255, 146, 72], [184, 124, 255], [255, 98, 124], [84, 92, 110]];
+    let panel = Panel {
+        columns: 30,
+        rows: vec![
+            Row {
+                band: Band::Head,
+                spans: vec![
+                    span(0, "17", Tone::Heading),
+                    span(5, "(35)", Tone::Rgb([132, 204, 148])),
+                    span(10, "fps", Tone::Dim),
+                    span(23, "57.2 ms", Tone::Value),
+                ],
+            },
+            Row { band: Band::Bars(bars.collect()), spans: Vec::new() },
+            line("1% más lento", "  9 fps    111 ms", Tone::Value),
+            line("0.1% más lento", "  7 fps    149 ms", Tone::Value),
+            line("Peor cuadro", "  7 fps    149 ms", Tone::Dim),
+            line("GPU", "100%  48 MB/frame", Tone::Value),
+            line("RAM", "7.5 GB", Tone::Value),
+            line("VRAM", "4.9 / 4.8 / 5.0 GB", Tone::Fixed),
+            Row {
+                band: Band::Meter { parts: colours.iter().zip([13000, 11000, 9000, 2600, 27000]).map(|(&c, n)| (n, c)).collect(), mark: Some(65000), thick: 4 },
+                spans: Vec::new(),
+            },
+            pool("Texturas en streaming", "927 MB", colours[0]),
+            pool("Texturas", "813 MB", colours[1]),
+            pool("Geometría", "692 MB", colours[2]),
+            pool("Trazado de rayos", "197 MB", colours[3]),
+            line("Pipelines", "4824", Tone::Value),
+        ],
+    };
+    let mut made = vec![("f9-discreto", small::paint(&s, height), 0.5), ("f9-completo", medium::paint(&panel, height, 0), 0.0)];
+    made.drain(..)
+        .map(|(name, mut c, pill)| {
+            let round = if pill > 0.0 { c.h as f32 / 2.0 } else { 20.0 * small::scale(height) };
+            let ground = glaze(&mut c, round);
+            (name, c.w, c.h, straight(&c.px), ground)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -253,56 +372,17 @@ mod tests {
         assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
     }
 
-    /// The panel over a grey picture, at several screens' sizes, written where
-    /// `LARP_PANEL_PICTURES` says (nothing is written without it).
+    /// Both panels at several screens' sizes: glass inside, nothing in the round corners.
     #[test]
-    fn pictures() {
-        let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") else {
-            return;
-        };
-        for (w, h) in [
-            (1280u32, 720u32),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-            (2560, 1600),
-        ] {
-            let s = Snapshot {
-                fps: 60.0,
-                frame_ms: 16.7,
-                low1_fps: 56.0,
-                generation: (2, false),
-                screen_fps: 120.0,
-                vram: Some((5 << 30, 5 << 30)),
-                counted: true,
-                height: h,
-            };
-            let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
-            let shown = straight(&canvas.px);
-            let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
-            let (x0, y0) =
-                super::super::panels::place((canvas.w, canvas.h), (w, h), (14 * h).div_ceil(941));
-            for y in 0..canvas.h.min(h.saturating_sub(y0)) {
-                for x in 0..canvas.w.min(w.saturating_sub(x0)) {
-                    let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
-                    let d = &mut px[((y0 + y) * w + x0 + x) as usize];
-                    let mix = |o: u8, c: u8| {
-                        ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255)
-                            as u8
-                    };
-                    *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
-                }
+    fn the_panels_are_glass_with_round_corners() {
+        for height in [720, 1080, 1440, 2160] {
+            for (name, w, h, px, ground) in samples(height) {
+                assert_eq!(px.len(), (w * h) as usize);
+                assert_eq!(px[0][3], 0, "{name} at {height}: its corner");
+                assert!(w < height * 16 / 9 / 2 && h < height * 3 / 4, "{name} at {height}: {w}x{h}");
+                assert!(px.iter().filter(|p| p[3] == ground).count() > px.len() / 4, "{name} at {height}: its ground");
+                assert!(px.iter().any(|p| p[3] > 250), "{name} at {height}: its letters");
             }
-            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
-            out.extend(px.iter().flatten());
-            std::fs::write(
-                std::path::Path::new(&dir).join(format!("small-{w}x{h}.ppm")),
-                out,
-            )
-            .expect("written");
         }
     }
 }

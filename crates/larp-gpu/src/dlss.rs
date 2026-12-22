@@ -49,7 +49,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::object::This;
@@ -1078,10 +1077,38 @@ struct Feature {
 #[derive(Default)]
 pub(crate) struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
-    next_dispatch: AtomicU64,
+    next_dispatch: Arc<AtomicU64>,
+    // The order of actual host lists may differ from recording order.
+    last_enqueued: AtomicU64,
 }
 
 impl History {
+    /// A successful recording is still revocable until its list is submitted.
+    /// Share only the ordinal, never the feature or its device.
+    pub(crate) fn recorded_on(&self, list: This, dispatch: u64) {
+        crate::dlssfg::track_evaluation(list, self.next_dispatch.clone(), dispatch);
+    }
+
+    /// Called in host submission order. Never clobber a newer recording
+    /// merely because an older list was held back. A dependent recording
+    /// already made will be checked in turn when its own list arrives.
+    pub(crate) fn enqueued(&self, dispatch: u64, reset: bool) {
+        // Host submissions are serialized. Zero propagates a broken
+        // chain through any dependent commands already recorded until
+        // one actually starts from reset.
+        let previous = self.last_enqueued.load(Relaxed);
+        let valid = reset || (previous != 0 && previous.wrapping_add(1) == dispatch);
+        self.last_enqueued.store(if valid { dispatch } else { 0 }, Relaxed);
+        if !valid {
+            let _ = self.next_dispatch.compare_exchange(dispatch.wrapping_add(1), 0, Relaxed, Relaxed);
+        }
+        // B then A: if the recording cursor still expects B+1, A has
+        // just overwritten B, even when A itself started with a reset.
+        if dispatch < previous {
+            let _ = self.next_dispatch.compare_exchange(previous.wrapping_add(1), 0, Relaxed, Relaxed);
+        }
+    }
+
     /// Called under the backend lock, together with the evaluation.
     pub(crate) fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
@@ -1106,7 +1133,9 @@ impl History {
 impl Drop for Feature {
     fn drop(&mut self) {
         let Some(ngx) = NGX.get() else { return };
-        let _held = lock();
+        let start = crate::cardzones::times().then(crate::host::now_us);
+        let held = lock();
+        let acquired = start.map(|_| crate::host::now_us());
         // SAFETY: a handle and a map from the core, used by nothing that is
         // still to run (every list that evaluated it held a share).
         unsafe {
@@ -1116,12 +1145,20 @@ impl Drop for Feature {
             }
             (ngx.destroy)(self.params as *mut Params);
         }
+        drop(held);
+        if let (Some(start), Some(acquired)) = (start, acquired) {
+            let end = crate::host::now_us();
+            tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
+                lock_us = acquired.saturating_sub(start), release_and_destroy_us = end.saturating_sub(acquired),
+                "DLSS: feature release timing");
+        }
         RELEASED.fetch_add(1, Relaxed);
     }
 }
 
 /// A context the title made.
 struct Context {
+    history_id: u64,
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
@@ -1322,7 +1359,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         }
         _ => (None, FFX_OK),
     };
+    // Dispatch ordinals restart independently in each upscaler context.
+    static NEXT_HISTORY: AtomicU64 = AtomicU64::new(1);
     let ctx = Context {
+        history_id: NEXT_HISTORY.fetch_add(1, Relaxed),
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
@@ -1332,7 +1372,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         fsr,
     };
     tracing::info!(
-        upscaler = name(upscaler),
+        upscaler = name(upscaler), history_id = ctx.history_id,
         flags = format_args!("{:#x}", ctx.flags),
         hdr = ctx.flags & FFX_HDR != 0,
         depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1494,6 +1534,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    create_us: &mut Option<u64>,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1550,8 +1591,12 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    let start = crate::cardzones::times().then(crate::host::now_us);
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    if let Some(start) = start {
+        *create_us = Some(crate::host::now_us().saturating_sub(start));
+    }
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1581,44 +1626,33 @@ fn make_feature(
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
-fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    input_resource(list, resource).map(ID3D12Resource::as_raw)
-}
-
-/// As [`input`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+pub(crate) fn input_resource(
+    list: &crate::host::HostList, resource: This,
+) -> Option<Arc<crate::resource::HostTexture>> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
     let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let copy = crate::resource::host_copy(resource)?;
     #[cfg(feature = "diagnostics")]
-    if !aliased
-        && let Some(t) = crate::resource::host_resource(resource)
-        && crate::texture::title_written(t)
-    {
+    if !aliased && crate::texture::title_written(&copy.texture) {
         crate::texture::used(resource);
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
-    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
-    crate::resource::host_resource(resource)
+    list.uses(resource, &copy, NON_PIXEL_SHADER_RESOURCE);
+    Some(copy)
 }
 
-/// The output's host copy: the title hands its upscaler an output in the
-/// unordered access layout.
-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
-}
-
-/// As [`output`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+/// Bind the very same host copy for use tracking, SR and sharpening.
+pub(crate) fn output_resource(
+    list: &crate::host::HostList, resource: This,
+) -> Option<Arc<crate::resource::HostTexture>> {
     const UNORDERED_ACCESS: u32 = 0x8;
-    if resource.is_null() {
-        return None;
-    }
-    crate::list::uses(list, resource, UNORDERED_ACCESS);
-    crate::resource::host_resource(resource)
+    let copy = crate::resource::host_copy(resource)?;
+    list.uses(resource, &copy, UNORDERED_ACCESS);
+    Some(copy)
 }
 
 /// What the card's time in the feature's making and evaluation goes under
@@ -1649,6 +1683,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let camera = if ctx.fsr.is_none() { crate::dlssfg::dispatch_camera() } else { None };
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1659,6 +1694,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    let planes = [read::<f32>(desc, 0x19C), read(desc, 0x1A0)];
+    let fov = read::<f32>(desc, 0x1A4);
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1704,7 +1741,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, dispatch);
+        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, dispatch, ctx.history_id);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut code = FFX_ERROR;
@@ -1712,7 +1749,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let found = (input_resource(list, color), input_resource(list, depth),
+            input_resource(list, vectors), output_resource(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1728,7 +1766,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let exposure = input(list, exposure);
+        let exposure = input_resource(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1738,6 +1776,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
+        let mut timing = None;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
@@ -1757,9 +1796,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             } else {
                 made_here = true;
                 crate::cardzones::own(list, CARD_UPSCALING);
+                let start = crate::cardzones::times().then(crate::host::now_us);
+                let mut create_us = None;
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    let acquired = start.map(|_| crate::host::now_us());
+                    let made = make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure,
+                        &mut create_us);
+                    if let (Some(start), Some(acquired)) = (start, acquired) {
+                        let end = crate::host::now_us();
+                        timing = Some((acquired.saturating_sub(start), end.saturating_sub(acquired), create_us));
+                    }
+                    made
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1767,6 +1815,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (feature, old)
             }
         };
+        // Emit outside both NGX and context locks. The create call is
+        // included in make_us. Dropping the prior feature is separate.
+        if let Some((lock_us, make_us, create_us)) = timing {
+            tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
+                dispatch, lock_us, make_us, ?create_us, success = feature.is_some(),
+                "DLSS: feature creation timing");
+        }
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
@@ -1784,8 +1839,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let requested = reset;
         let ngx_motion = scale.map(ngx_scale);
         let ngx_exposure = ngx_scale(pre_exposure);
-        let (result, reset) = {
+        // Only on a timed feature creation. Emit once the NGX lock is free.
+        static COLD_REPORTS: AtomicU64 = AtomicU64::new(0);
+        let start = timing.filter(|_| COLD_REPORTS.fetch_add(1, Relaxed) < 8)
+            .map(|_| crate::host::now_us());
+        let (result, reset, acquired, eval_start, eval_end) = {
             let _held = lock();
+            let acquired = start.map(|_| crate::host::now_us());
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1797,11 +1857,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             let reset = feature.history.needs_reset(dispatch, reset);
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"Color", color.texture.as_raw());
+            map.set_resource(c"Output", out.texture.as_raw());
+            map.set_resource(c"Depth", depth.texture.as_raw());
+            map.set_resource(c"MotionVectors", vectors.texture.as_raw());
+            map.set_resource(c"ExposureTexture", exposure.as_ref().map_or(std::ptr::null_mut(), |e| e.texture.as_raw()));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", ngx_motion[0]);
@@ -1813,15 +1873,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", ngx_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            let eval_start = start.map(|_| crate::host::now_us());
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            let eval_end = start.map(|_| crate::host::now_us());
             feature.history.evaluated(dispatch, result);
-            (result, reset)
+            (result, reset, acquired, eval_start, eval_end)
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
-        list.hold(Box::new(feature));
+        if succeeded(result) {
+            feature.history.recorded_on(title_list, dispatch);
+            list.hold_upscale(move |_| feature.history.enqueued(dispatch, reset));
+        } else {
+            list.hold(Box::new(feature));
+        }
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -1833,13 +1900,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 });
             }
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            let sharpen_start = start.map(|_| crate::host::now_us());
+            crate::sharpen::record(list, state, out.texture.as_raw(), ctx.flags & FFX_HDR != 0);
+            let sharpen_end = start.map(|_| crate::host::now_us());
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
+                    dispatch, history_id: ctx.history_id, upscaler: "DLSS",
+                    sr: [&color, &depth, &vectors, &out],
+                    camera, frame_ms,
                     depth: title_depth,
                     vectors: title_vectors,
                     render,
@@ -1847,18 +1919,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_scale: scale,
                     jitter,
                     reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
+                    planes, fov,
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
             );
+            if let (Some(start_us), Some(acquired_us), Some(eval_start_us), Some(eval_end_us),
+                Some(sharpen_start_us), Some(sharpen_end_us)) =
+                (start, acquired, eval_start, eval_end, sharpen_start, sharpen_end)
+            {
+                tracing::info!(frame = crate::frame::current(), thread = crate::host::thread_id(),
+                    dispatch, history_id = ctx.history_id, start_us, acquired_us, eval_start_us, eval_end_us,
+                    sharpen_start_us, sharpen_end_us, end_us = crate::host::now_us(),
+                    "DLSS cold recording");
+            }
         } else {
             once_failed("evaluating", result);
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
+    if ran && code != FFX_OK {
+        crate::dlssfg::missing_dispatch(title_list);
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);

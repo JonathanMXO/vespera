@@ -162,6 +162,46 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    // Blend-enabled RTV slots after the host format adjustment, and
+    // depth test / depth write mask / stencil test, respectively.
+    fn timing_masks(&self) -> [u8; 2] {
+        if larp_tracy::ON || !crate::cardzones::times() {
+            return [0; 2];
+        }
+        self.render_masks()
+    }
+
+    // PSO formats, in slot order, followed by DSV. Reserve 255 for unknown.
+    fn timing_formats(&self) -> [u8; 9] {
+        let mut out = [0; 9];
+        if !larp_tracy::ON && crate::cardzones::times() {
+            self.fill_formats(&mut out);
+        }
+        out
+    }
+
+    fn fill_formats(&self, out: &mut [u8; 9]) {
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        for (dst, f) in out[..n].iter_mut().zip(&self.targets.RTFormats) {
+            *dst = f.0.try_into().unwrap_or(255);
+        }
+        out[8] = self.depth_format.0.try_into().unwrap_or(255);
+    }
+
+    fn render_masks(&self) -> [u8; 2] {
+        let b = host_blend(&self.blend, &self.targets);
+        let mut mask = 0u8;
+        for slot in 0..(self.targets.NumRenderTargets as usize).min(8) {
+            let i = if b.IndependentBlendEnable.as_bool() { slot } else { 0 };
+            if b.RenderTarget[i].BlendEnable.as_bool() {
+                mask |= 1 << slot;
+            }
+        }
+        let d = &self.depth;
+        [mask, u8::from(d.DepthEnable.as_bool()) | (u8::from(d.DepthWriteMask.0 != 0) << 1)
+            | (u8::from(d.StencilEnable.as_bool()) << 2)]
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -573,6 +613,10 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    // CPU metadata for grouped render timings only. Never serialized.
+    pub(crate) timing_masks: [u8; 2],
+    pub(crate) timing_key: [u8; 16],
+    pub(crate) timing_formats: [u8; 9],
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -911,6 +955,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                timing_masks: [0; 2], timing_key: [0; 16], timing_formats: [0; 9],
                 pso,
                 root,
                 stages: bound,
@@ -968,6 +1013,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                timing_masks: g.timing_masks(), timing_key: [0; 16], timing_formats: g.timing_formats(),
                 pso,
                 root,
                 stages: bound,
@@ -1095,6 +1141,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            timing_masks: g.timing_masks(), timing_key: [0; 16], timing_formats: g.timing_formats(),
             pso,
             root,
             stages: bound,
@@ -1584,6 +1631,33 @@ mod quad_mask_tests {
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
         g.samples.Count = 1;
         g
+    }
+
+    #[test]
+    fn timing_formats_keep_slot_order_depth_and_unknowns() {
+        let mut g = eligible();
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[..4].copy_from_slice(&[28, 0, 300, 42].map(DXGI_FORMAT));
+        g.depth_format = DXGI_FORMAT(40);
+        let mut out = [0; 9];
+        g.fill_formats(&mut out);
+        assert_eq!(out, [28, 0, 255, 0, 0, 0, 0, 0, 40]);
+    }
+
+    #[test]
+    fn timing_masks_follow_host_integer_override_and_depth_state() {
+        let mut g = eligible();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT(28);
+        g.targets.RTFormats[1] = DXGI_FORMAT(42);
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.StencilEnable = true.into();
+        assert_eq!(g.render_masks(), [1, 7]);
+        assert!(g.blend.RenderTarget[0].BlendEnable.as_bool());
+        g.targets.RTFormats[1] = DXGI_FORMAT(28);
+        assert_eq!(g.render_masks(), [3, 7]);
     }
 
     #[test]

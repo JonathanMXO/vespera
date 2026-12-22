@@ -456,7 +456,33 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// Counts attempts, including a refused cached PSO followed by a compile.
+/// Scoped to one Pending::make on this thread. No cache keys or objects.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BuildTimes {
+    pub blob_us: u64,
+    pub driver_us: u64,
+    pub blob_calls: u32,
+    pub compile_calls: u32,
+}
+
+pub(super) fn take_build_times() -> BuildTimes {
+    BUILD_TIMES.take()
+}
+
+fn note_attempt(cached: bool, elapsed: Duration) {
+    if crate::cardzones::times() {
+        let mut t = BUILD_TIMES.get();
+        t.driver_us += elapsed.as_micros() as u64;
+        if cached { t.blob_calls += 1 } else { t.compile_calls += 1 }
+        BUILD_TIMES.set(t);
+    }
+}
+
 thread_local! {
+    static BUILD_TIMES: std::cell::Cell<BuildTimes> = const { std::cell::Cell::new(BuildTimes {
+        blob_us: 0, driver_us: 0, blob_calls: 0, compile_calls: 0,
+    }) };
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
@@ -700,16 +726,23 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let lookup = store.map_or(Found::Absent, |store| read(store, name));
+    if crate::cardzones::times() {
+        let mut t = BUILD_TIMES.get();
+        t.blob_us += began.elapsed().as_micros() as u64;
+        BUILD_TIMES.set(t);
+    }
+    let (found, replace) = match lookup {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            let driver = created.elapsed();
+            note_attempt(true, driver);
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -754,9 +787,11 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
     let driver = created.elapsed();
+    note_attempt(false, driver);
+    let pso = pso?;
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

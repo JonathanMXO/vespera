@@ -324,6 +324,97 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// The layouts of placements before `placement` go, and of reservations the
+/// title freed (not in `live`): their heaps stay with what is still placed
+/// in them (watched: [`earlier`]).
+fn drop_layouts(s: &mut State, placement: u64, live: &[(usize, usize)]) {
+    let (kept, gone): (Vec<Layout>, Vec<Layout>) =
+        std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
+    s.layouts = kept;
+    for l in gone {
+        for heap in l.heaps {
+            // SAFETY: a plain query of a live heap.
+            let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+            s.earlier.push(Earlier { heap, placement: l.placement, bytes, placed: l.placed });
+        }
+    }
+}
+
+/// The longest [`placed_anew`] waits, in all.
+const ANEW_MOST: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Waits until `done`, at most until `end`: whether it was.
+fn by(end: std::time::Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The title has reserved its pool anew, the one before freed (a frame
+/// reset): the heaps of the placement before go now, ahead of the next
+/// one's ([`place`]). Made while the old one is there, the new heap finds a
+/// full card and Windows puts it in the PC's memory: measured on an RTX
+/// 4050 6 GB, 83 GB/s became 12, for as long as the old heap was held and
+/// for seconds after (2026-12-22); lowering the old heap's residency
+/// priority did not help. Tests 51 and 61 fell from 17 fps to under 4.
+///
+/// Called by `crate::regions::reserved` on the title's thread with no lock
+/// of the layer's held. Waits for the submissions running, then for what
+/// they hold, [`ANEW_MOST`] in all; what is still held then is left to
+/// [`let_go_earlier`], as before.
+pub(crate) fn placed_anew() {
+    let held = |s: &mut State| {
+        s.earlier.retain(|e| crate::host::references(&e.heap) > 1);
+        s.earlier.len()
+    };
+    let (away, bytes) = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        drop_layouts(s, crate::regions::pool_placements(), &crate::regions::pool_ranges());
+        if s.earlier.is_empty() {
+            return;
+        }
+        let bytes: u64 = s.earlier.iter().map(|e| e.bytes).sum();
+        held(s);
+        (s.earlier.iter().filter_map(|e| identity(&e.heap)).collect::<Vec<_>>(), bytes)
+    };
+    let began = std::time::Instant::now();
+    let end = began + ANEW_MOST;
+    let idle = by(end, || crate::host::finished() >= crate::host::started());
+    let done = crate::descriptor::host::let_go_stale(
+        &|r: &ID3D12Resource| heap_of(r).is_some_and(|h| away.contains(&h)),
+        idle,
+    );
+    STALE[0].fetch_add(done.slots, Relaxed);
+    STALE[1].fetch_add(done.resources, Relaxed);
+    let gone = by(end, || state().as_mut().is_none_or(|s| held(s) == 0));
+    tracing::info!(
+        mb = bytes >> 20,
+        idle,
+        gone,
+        slots = done.slots,
+        resources = done.resources,
+        us = began.elapsed().as_micros() as u64,
+        "alias pool: the title placed it anew: the heaps of the placement before let go ahead of the next"
+    );
+    if !gone {
+        let held: Vec<(u64, u64)> = state().as_ref().map_or_else(Vec::new, holders_now);
+        say_left(&held, &done);
+    }
+}
+
+/// The heaps of earlier placements: each one's placement and its holders,
+/// less this table's own reference.
+fn holders_now(s: &State) -> Vec<(u64, u64)> {
+    s.earlier.iter().map(|e| (e.placement, u64::from(crate::host::references(&e.heap)).saturating_sub(1))).collect()
+}
+
 /// `kind`: 0 a texture, 1 a buffer (for [`Layout::placed`]).
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3D12Heap, u64, u8)> {
     let range = crate::regions::pool_range_of(address)?;
@@ -334,20 +425,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them (watched: [`earlier`]).
         let live = crate::regions::pool_ranges();
-        let (kept, gone): (Vec<Layout>, Vec<Layout>) =
-            std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
-        s.layouts = kept;
-        for l in gone {
-            for heap in l.heaps {
-                // SAFETY: a plain query of a live heap.
-                let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
-                s.earlier.push(Earlier { heap, placement: l.placement, bytes, placed: l.placed });
-            }
-        }
+        drop_layouts(s, placement, &live);
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
@@ -383,11 +462,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC, kind: usize) -> Option<(ID3
 /// more (once a second: `crate::host` `sweep`), so that watching them keeps
 /// none much past its last resource.
 pub(crate) fn let_go_earlier() {
-    let away: Vec<usize> = {
+    let (away, held): (Vec<usize>, Vec<(u64, u64)>) = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
         s.earlier.retain(|e| crate::host::references(&e.heap) > 1);
-        s.earlier.iter().filter_map(|e| identity(&e.heap)).collect()
+        (
+            s.earlier.iter().filter_map(|e| identity(&e.heap)).collect(),
+            holders_now(s),
+        )
     };
     if away.is_empty() {
         return;
@@ -402,8 +484,11 @@ pub(crate) fn let_go_earlier() {
         }
         *last = Some(std::time::Instant::now());
     }
-    let (slots, resources) =
-        crate::descriptor::host::let_go_stale(&|r: &ID3D12Resource| heap_of(r).is_some_and(|h| away.contains(&h)));
+    let done = crate::descriptor::host::let_go_stale(&|r: &ID3D12Resource| heap_of(r).is_some_and(|h| away.contains(&h)), false);
+    let (slots, resources) = (done.slots, done.resources);
+    if slots == 0 {
+        say_left(&held, &done);
+    }
     if slots > 0 {
         STALE[0].fetch_add(slots, Relaxed);
         STALE[1].fetch_add(resources, Relaxed);
@@ -414,6 +499,36 @@ pub(crate) fn let_go_earlier() {
              earlier placements: made null, so those copies and their heaps can go"
         );
     }
+}
+
+/// The holders of heaps of earlier placements that no view slot accounts
+/// for: `held`, each heap's placement and holders (one for each resource
+/// placed in it: [`hold`]), less the distinct resources the slots keep.
+fn outside_slots(held: &[(u64, u64)], in_slots: u64) -> u64 {
+    held.iter().map(|h| h.1).sum::<u64>().saturating_sub(in_slots)
+}
+
+/// Names what still holds the heaps of earlier placements after a look that
+/// found no slot to make null; said again only when it changes.
+fn say_left(held: &[(u64, u64)], done: &crate::descriptor::host::LetGo) {
+    static SAID: Mutex<String> = Mutex::new(String::new());
+    let outside = outside_slots(held, done.left_resources());
+    let line = format!(
+        "(placement, holders) {held:?}; by view slots left as they are: {}; by no view slot: {outside}",
+        done.left()
+    );
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == line {
+        return;
+    }
+    let [ended, lists] = crate::descriptor::stage::waiting();
+    tracing::info!(
+        ended_views_waiting = ended,
+        live_lists = lists,
+        retired_waiting = crate::host::retired_waiting(),
+        "alias pool: what still holds the heaps of earlier placements: {line}"
+    );
+    *said = line;
 }
 
 /// Since the start: the title's view slots [`let_go_earlier`] made null,
@@ -1201,6 +1316,89 @@ mod overlap_tests {
 #[cfg(test)]
 mod holder_tests {
     use super::*;
+
+    /// The wait ends with what it waits for, or at its end.
+    #[test]
+    fn the_wait_for_the_old_heaps_is_bounded() {
+        let now = std::time::Instant::now();
+        let mut looks = 0;
+        assert!(by(now + ANEW_MOST, || {
+            looks += 1;
+            looks == 3
+        }));
+        assert!(!by(now, || false));
+        assert!(now.elapsed() < ANEW_MOST);
+    }
+
+    /// A placement of a real card: with nothing left in it its heap is gone
+    /// when the next is asked for; one still held is waited for no longer
+    /// than [`ANEW_MOST`] and goes with what held it.
+    #[test]
+    #[ignore = "a card"]
+    fn the_heap_of_the_placement_before_goes_ahead_of_the_next() {
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
+        use windows::Win32::Graphics::Direct3D12::*;
+        // SAFETY: plain creations, each used while alive.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let nvidia = |a: &IDXGIAdapter1| a.GetDesc1().is_ok_and(|d| d.VendorId == 0x10de);
+            let adapter = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(nvidia).expect("an NVIDIA card");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let card: IDXGIAdapter3 = windows::core::Interface::cast(&adapter).unwrap();
+            let used = || {
+                let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                card.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m).unwrap();
+                m.CurrentUsage >> 20
+            };
+            let lay = |keep: bool| {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: 512 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    ..Default::default()
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                device.CreateHeap(&desc, &mut heap).unwrap();
+                let heap = heap.unwrap();
+                let mut made: Option<ID3D12Resource> = None;
+                device.CreatePlacedResource(&heap, 0, &buffer_desc(1 << 20), D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
+                let made = made.unwrap();
+                let layout = Layout { range: (0, 1), placement: u64::MAX, heaps: vec![heap.clone()], places: HashMap::new(), placed: [0, 1] };
+                state().get_or_insert_with(State::default).layouts.push(layout);
+                assert!(hold(&made, &heap));
+                keep.then_some(made)
+            };
+            let before = used();
+            assert!(lay(false).is_none());
+            assert!(used() >= before + 512);
+            let began = std::time::Instant::now();
+            placed_anew();
+            println!("free: {:?}, {} MB over", began.elapsed(), used() - before);
+            assert!(began.elapsed() < ANEW_MOST && used() < before + 64);
+
+            let held = lay(true);
+            let began = std::time::Instant::now();
+            placed_anew();
+            println!("held: {:?}, {} MB over", began.elapsed(), used() - before);
+            assert!(began.elapsed() < 2 * ANEW_MOST && used() >= before + 512);
+            drop(held);
+            let_go_earlier();
+            assert!(used() < before + 64);
+        }
+    }
+
+    /// The two holders of test 61's first placement: both in slots, one, or
+    /// none; more resources in slots than holders counted before the look
+    /// leave none outside.
+    #[test]
+    fn holders_outside_the_slots_are_what_the_slots_do_not_keep() {
+        assert_eq!(outside_slots(&[(1, 2)], 2), 0);
+        assert_eq!(outside_slots(&[(1, 2)], 0), 2);
+        assert_eq!(outside_slots(&[(1, 2), (2, 40)], 41), 1);
+        assert_eq!(outside_slots(&[(1, 2)], 3), 0);
+    }
 
     /// A heap of an earlier placement names the holders still alive of that
     /// placement only, and a holder that drops leaves the count (the 6 GB

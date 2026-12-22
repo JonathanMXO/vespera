@@ -66,15 +66,40 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
     id: u64,
-    /// The host texture copied (its address).
-    target: usize,
+    list_id: u64,
+    recorded: u64,
+    submitted: u64,
+    serial: u64,
+    // Unlike a raw resource address, this identity cannot be reused
+    // while the entry exists. It does not pin the target or GPU memory.
+    target: std::sync::Weak<crate::resource::HostTexture>,
     texture: ID3D12Resource,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+// Select/reserve and pending/submitted handoff must both be atomic with
+// respect to another list choosing its copy destination.
+struct Copies {
+    pending: Vec<Copied>,
+    submitted: Vec<Copied>,
+}
+
+static COPIES: Mutex<Copies> = Mutex::new(Copies { pending: Vec::new(), submitted: Vec::new() });
+
+// Kept by the recording list. An abandoned recording never reaches
+// submitted(), so release its reservation when the list lets go of it.
+struct Reservation(u64);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut copies = lock(&COPIES);
+        if let Some(i) = copies.pending.iter().position(|c| c.id == self.0) {
+            copies.pending.swap_remove(i);
+            HUD_COUNTS[HUD_ABANDONED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the copies go to in turn (a present reads one while later
@@ -91,7 +116,7 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
 // pipelines into a presented texture, copies with no free texture.
-static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static HUD_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -99,6 +124,8 @@ const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
+const HUD_ABANDONED: usize = 7;
+const HUD_SEPARATE: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -121,7 +148,8 @@ pub(crate) const CARD_COPY: &str =
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
-    let Some(texture) = crate::resource::host_resource(target) else { return };
+    let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    let texture = &host_texture.texture;
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
@@ -157,7 +185,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -168,7 +195,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some((copy, reservation)) = hudless_texture(&host_texture, id, list.id()) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -180,14 +207,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     unsafe { list.list.CopyResource(&copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
-    // The host copy outlives the title's release of its resource until the
-    // list has run.
-    list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
-    list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -203,6 +222,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
              interface composite (first time)"
         );
     }
+    // The host copy outlives the title's release of its resource until the
+    // list has run.
+    list.hold(Box::new((host_texture, reservation)));
+    list.mark_hudless(id);
 }
 
 /// One of the four textures the colour without the interface is copied to
@@ -210,7 +233,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(host: &std::sync::Arc<crate::resource::HostTexture>, id: u64, list_id: u64) -> Option<(ID3D12Resource, Reservation)> {
+    let target = &host.texture;
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -246,21 +270,31 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
+    let mut copies = lock(&COPIES);
+    // A destroyed target will never present its copy. Do not let stale
+    // submissions occupy every destination in this ring.
+    copies.submitted.retain(|c| c.target.strong_count() != 0);
     for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
+        let texture = &textures[(id as usize + i) % 4];
+        if copies.pending.iter().chain(&copies.submitted).any(|c| c.texture.as_raw() == texture.as_raw()) {
+            continue;
         }
+        copies.pending.push(Copied {
+            id, target: std::sync::Arc::downgrade(host), texture: texture.clone(), list_id,
+            recorded: crate::frame::current(), submitted: 0, serial: 0,
+        });
+        return Some((texture.clone(), Reservation(id)));
     }
-    drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
+}
+
+// Recording IDs may arrive out of order. Only submission order delimits
+// which HUD copies can belong to an already started presentation.
+static SUBMIT_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn submitted_through() -> u64 {
+    SUBMIT_SERIAL.load(Ordering::Acquire)
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -269,13 +303,12 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
+    let mut copies = lock(&COPIES);
+    if let Some(i) = copies.pending.iter().position(|c| c.id == id) {
+        let mut copied = copies.pending.swap_remove(i);
+        copied.submitted = crate::frame::current();
+        copied.serial = SUBMIT_SERIAL.fetch_add(1, Ordering::Release) + 1;
+        let submitted = &mut copies.submitted;
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
@@ -283,20 +316,39 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+/// No correspondence can be established across a missed present. Keep
+/// reservations for recordings that have not been submitted yet.
+pub(crate) fn missed_present(until: u64) {
+    let mut copies = lock(&COPIES);
+    let count = copies.submitted.partition_point(|c| c.serial <= until);
+    let stale: Vec<_> = copies.submitted.drain(..count).collect();
+    drop(copies);
+    drop(stale);
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    let shown_addr = shown.as_raw() as usize;
+/// The copy id, recording list and CPU tokens at recording and submission
+/// travel with the selected texture. No resource addresses in diagnostics.
+pub(crate) fn presented(shown: &crate::resource::HostTexture, separate: bool, until: u64) -> Option<(ID3D12Resource, [u64; 4])> {
+    let shown_addr = shown.texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
-    if first.is_some() {
+    let mut copies = lock(&COPIES);
+    let submitted = &mut copies.submitted;
+    let same = |c: &Copied| c.serial <= until && std::ptr::eq(c.target.as_ptr(), shown);
+    let first = submitted.iter().position(same).map(|i| submitted.remove(i));
+    submitted.retain(|c| !same(c) && c.target.strong_count() != 0);
+    drop(copies);
+    if separate && wanted() {
+        // This route blends the extra planes after FG. No optional
+        // pre-composite copy is handed to the generator.
+        HUD_COUNTS[HUD_SEPARATE].fetch_add(1, Ordering::Relaxed);
+    } else if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
@@ -309,16 +361,17 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         *report = Some(now);
         drop(report);
         let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
-        tracing::debug!(
-            copies = take(HUD_COPIES),
-            tagged = take(HUD_TAGGED),
-            missing = take(HUD_MISSING),
-            composites = take(HUD_COMPOSITES),
-            again = take(HUD_AGAIN),
-            others = take(HUD_OTHERS),
-            busy = take(HUD_BUSY),
-            "frame generation: hudless copies, last ten seconds"
-        );
+        let (copies, tagged, missing) = (take(HUD_COPIES), take(HUD_TAGGED), take(HUD_MISSING));
+        let (composites, again, others) = (take(HUD_COMPOSITES), take(HUD_AGAIN), take(HUD_OTHERS));
+        let (busy, abandoned) = (take(HUD_BUSY), take(HUD_ABANDONED));
+        let separate_planes = take(HUD_SEPARATE);
+        if crate::cardzones::times() && copies | missing | busy | abandoned | tagged | separate_planes != 0 {
+            tracing::info!(frame = crate::frame::current(), route = "local", copies, tagged, missing,
+                composites, again, others, busy, abandoned, separate_planes, "fg hudless sample");
+        } else {
+            tracing::debug!(copies, tagged, missing, composites, again, others, busy, abandoned, separate_planes,
+                "frame generation: hudless copies, last ten seconds");
+        }
     }
-    first.map(|c| c.texture)
+    first.map(|c| (c.texture, [c.id, c.list_id, c.recorded, c.submitted]))
 }

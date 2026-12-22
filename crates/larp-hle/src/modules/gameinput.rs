@@ -392,10 +392,12 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], hint: &mut mouse::SeatHint) -> PadState {
     if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+        return mouse::mnk_pad(keys, hint);
     }
+    mouse::interrupt_map("route");
+    hint.update(None, false, false);
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -417,6 +419,20 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+#[test]
+fn map_pulses_are_not_queued_across_cancel_or_device_fanout() {
+    let mut slots = [taps::Taps::default(), taps::Taps::default()];
+    for slot in &mut slots {
+        let pad = |buttons| PadState { buttons, ..Default::default() };
+        slot.poll(pad(UP), true, 0);
+        assert_eq!(slot.poll(pad(MENU), false, 8_000).buttons, MENU);
+        assert_eq!(slot.poll(pad(A), false, 500_000).buttons, A);
+        let cancelled = slot.poll(pad(0), true, 508_000);
+        assert_eq!(with_keys(pad(B), &cancelled).buttons, B);
+        assert_eq!(slot.poll(pad(A), true, 516_000).buttons, A);
+    }
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -432,6 +448,175 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+// After a screenshot, report only changes in game actions on the PC
+// route and the state actually copied to a caller of GetGamepadState.
+// No characters, virtual keys or raw movement. Bounded per capture.
+static PROBE_UNTIL: AtomicU64 = AtomicU64::new(0);
+// The three producers still share at most 48 lines per capture.
+// A busy raw mouse must leave room for reads, writes and release.
+struct InputProbe {
+    // 27-bit capture generation, five-bit count and at most 31 flags.
+    packed: AtomicU64,
+    limit: u32,
+}
+
+impl InputProbe {
+    const fn new(limit: u32) -> Self {
+        Self { packed: AtomicU64::new(u32::MAX as u64), limit }
+    }
+
+    fn reset(&self) {
+        let epoch = (self.packed.load(Ordering::Relaxed) >> 37).wrapping_add(1);
+        self.packed.store((epoch << 37) | u64::from(u32::MAX), Ordering::Release);
+    }
+
+    fn changed(&self, ticket: u64, flags: impl Iterator<Item = bool>, motion_mask: u32) -> bool {
+        let mut old = ticket;
+        let state = flags.fold(0u32, |n, flag| (n << 1) | u32::from(flag));
+        loop {
+            if old >> 37 != ticket >> 37 { return false; }
+            let count = ((old >> 32) & 31) as u32;
+            let ignored = if count >= self.limit * 2 / 3 { motion_mask } else { 0 };
+            if count >= self.limit || ((old as u32 ^ state) & !ignored) == 0 {
+                return false;
+            }
+            let next = (old & (u64::MAX << 37)) | (u64::from(count + 1) << 32) | u64::from(state);
+            match self.packed.compare_exchange(old, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(current) => old = current,
+            }
+        }
+    }
+}
+
+static PROBE_ROUTE: InputProbe = InputProbe::new(24);
+static PROBE_READ: InputProbe = InputProbe::new(12);
+static PROBE_LOOK: InputProbe = InputProbe::new(12);
+// The four raw sign bits precede four stick sign bits, ls and rs_keys.
+const RAW_SIGNS: u32 = 0b1111 << 6;
+// Last four read slots can still see a release, even after rapid reversals.
+const READ_SIGNS: u32 = 0b1111;
+
+const PROBE_ARMING: u64 = u64::MAX;
+fn arm_input_probe(down: bool) {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if down && !HELD.swap(true, Ordering::Relaxed)
+        && std::env::var("LARP_CARD_TIMES").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        // Close the window while installing all three generations. A
+        // concurrent press during installation shares this capture.
+        if PROBE_UNTIL.swap(PROBE_ARMING, Ordering::AcqRel) == PROBE_ARMING { return; }
+        PROBE_ROUTE.reset();
+        PROBE_READ.reset();
+        PROBE_LOOK.reset();
+        PROBE_UNTIL.store(now().saturating_add(5_000_000).min(PROBE_ARMING - 1), Ordering::Release);
+    } else if !down && HELD.load(Ordering::Relaxed) {
+        HELD.store(false, Ordering::Relaxed);
+    }
+}
+
+fn input_probe_live(probe: &InputProbe) -> Option<u64> {
+    let until = PROBE_UNTIL.load(Ordering::Acquire);
+    if until == 0 || until == PROBE_ARMING { return None; }
+    if now() >= until {
+        let _ = PROBE_UNTIL.compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return None;
+    }
+    let ticket = probe.packed.load(Ordering::Acquire);
+    (((ticket >> 32) & 31) < u64::from(probe.limit)
+        && PROBE_UNTIL.load(Ordering::Acquire) == until).then_some(ticket)
+}
+
+#[test]
+fn stale_poll_cannot_consume_a_fresh_capture_even_with_the_same_flags() {
+    let probe = InputProbe::new(12);
+    let ticket = probe.packed.load(Ordering::Relaxed);
+    probe.reset();
+    assert!(!probe.changed(ticket, [true].into_iter(), 0));
+    let current = probe.packed.load(Ordering::Relaxed);
+    assert!(probe.changed(current, [true].into_iter(), 0));
+    assert!(!probe.changed(current, [true].into_iter(), 0));
+    assert!(probe.changed(current, [false].into_iter(), 0));
+    assert_eq!((probe.packed.load(Ordering::Relaxed) >> 32) & 31, 2);
+}
+
+fn action_sample(p: &PadState) -> [bool; 6] {
+    [p.left_trigger > 0.5, p.right_trigger > 0.5, p.buttons & LEFT_SHOULDER != 0,
+        p.buttons & RIGHT_SHOULDER != 0, p.buttons & LEFT != 0, p.right_x != 0.0 || p.right_y != 0.0]
+}
+
+#[test]
+fn raw_sign_churn_leaves_room_for_stick_release_and_consumption() {
+    let ticket = |p: &InputProbe| p.packed.load(Ordering::Relaxed);
+    let route = InputProbe::new(24);
+    let read = InputProbe::new(12);
+    let look = InputProbe::new(12);
+    let flags = |moving, stick| [moving, false, false, false, stick, false, false].into_iter();
+    for i in 0..16 {
+        assert!(route.changed(ticket(&route), flags(i % 2 == 0, false), RAW_SIGNS));
+    }
+    assert!(!route.changed(ticket(&route), flags(true, false), RAW_SIGNS));
+    for i in 0..8 {
+        assert!(route.changed(ticket(&route), flags(true, i % 2 == 0), RAW_SIGNS));
+    }
+    assert!(!route.changed(ticket(&route), flags(false, true), RAW_SIGNS));
+    for probe in [&read, &look] {
+        for i in 0..12 {
+            assert!(probe.changed(ticket(probe), [i % 2 == 0].into_iter(), 0));
+        }
+        assert!(!probe.changed(ticket(probe), [true].into_iter(), 0));
+    }
+    read.reset();
+    let axes = |active: bool, left: bool| [active, false, left, !left && active, false, false].into_iter();
+    for i in 0..8 {
+        assert!(read.changed(ticket(&read), axes(true, i % 2 == 0), READ_SIGNS));
+    }
+    assert!(!read.changed(ticket(&read), axes(true, true), READ_SIGNS));
+    assert!(read.changed(ticket(&read), axes(false, false), READ_SIGNS));
+    route.reset();
+    assert!(route.changed(ticket(&route), flags(true, false), RAW_SIGNS));
+}
+
+fn axis_sign(v: f32) -> i8 {
+    (v > 0.0) as i8 - (v < 0.0) as i8
+}
+
+#[test]
+fn camera_samples_distinguish_reversals_and_release() {
+    assert_eq!([-1.0, -0.0, 0.2, 0.0].map(axis_sign), [-1, 0, 1, 0]);
+}
+
+// Same arm, expiry and line budget as the poll/read probes. Record only
+// direction changes after the look block was actually written.
+pub(crate) fn observe_look(heading: f32, pitch: f32) {
+    let Some(ticket) = input_probe_live(&PROBE_LOOK) else { return };
+    let [x, y] = [heading, pitch].map(axis_sign);
+    if PROBE_LOOK.changed(ticket, [x < 0, x > 0, y < 0, y > 0].into_iter(), 0) {
+        tracing::info!(frame = larp_gpu::frame::current(), capture_id = ticket >> 37,
+            heading_sign = x, pitch_sign = y, "input look write");
+    }
+}
+
+fn observe_route(ticket: u64, p: &PadState, context: [bool; 14], motion: [f32; 2], rs_keys: bool) {
+    let actions = action_sample(p);
+    // Direction only. One gate bit, 14 context, 6 actions, 8 signs and 2 route bits.
+    let [dx, dy] = motion;
+    let direction = [dx, dy, p.right_x, p.right_y].map(axis_sign);
+    let ls = p.buttons & LEFT_STICK != 0;
+    let signs = direction.into_iter().flat_map(|v| [v < 0, v > 0]);
+    let flags = [false].into_iter().chain(context).chain(actions).chain(signs).chain([ls, rs_keys]);
+    if !PROBE_ROUTE.changed(ticket, flags, RAW_SIGNS) { return; }
+    let [lt, rt, lb, rb, left, stick] = actions;
+    let [captured, driving, flying, wheel_open, selector, radio, direct, rs_mouse, mouse_lt, mouse_rt,
+        force_on_foot, raw_driver, cinematic, aim_owned] = context;
+    tracing::info!(frame = larp_gpu::frame::current(), phase = "poll", mapped = true, blocked = false,
+        capture_id = ticket >> 37,
+        captured, driving, flying, wheel_open, selector, radio, direct, rs_mouse, mouse_lt, mouse_rt,
+        force_on_foot, raw_driver, cinematic, aim_owned, lt, rt, lb, rb, left, stick,
+        raw_x = direction[0], raw_y = direction[1], rs_x = direction[2], rs_y = direction[3], ls, rs_keys,
+        "input route sample");
+}
+
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`), and the
 /// instant screenshot shortcuts, F12 and PrintScreen.
 /// These shortcuts are consumed before guest input is dispatched.
@@ -440,10 +625,10 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     use larp_gpu::capture::{SCREENSHOT_F12, SCREENSHOT_PRINT_SCREEN};
     // (Both also poll directly when the title is not polling keyboard input.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    larp_gpu::capture::screenshot_keys(
-        keys.iter().any(|k| k.virtual_key == SCREENSHOT_F12),
-        keys.iter().any(|k| k.virtual_key == SCREENSHOT_PRINT_SCREEN),
-    );
+    let f12 = keys.iter().any(|k| k.virtual_key == SCREENSHOT_F12);
+    let print = keys.iter().any(|k| k.virtual_key == SCREENSHOT_PRINT_SCREEN);
+    arm_input_probe(f12 || print);
+    larp_gpu::capture::screenshot_keys(f12, print);
     keys.retain(|k| !matches!(k.virtual_key, F9 | SCREENSHOT_F12 | SCREENSHOT_PRINT_SCREEN));
     keys
 }
@@ -929,6 +1114,7 @@ impl AutoStart {
 }
 
 struct State {
+    seat_hint: mouse::SeatHint,
     mapped: bool,
     auto_start: AutoStart,
     taps: [taps::Taps; FALLBACK + 1],
@@ -986,6 +1172,7 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                seat_hint: Default::default(),
                 mapped: true,
                 auto_start: AutoStart::Idle,
                 taps: Default::default(),
@@ -1150,16 +1337,31 @@ impl State {
         mouse::sync_map_poll();
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
+        if !mapped && let Some(ticket) = input_probe_live(&PROBE_ROUTE)
+            && PROBE_ROUTE.changed(ticket, [true, blocked].into_iter().chain([false; 29]), RAW_SIGNS)
+        {
+            tracing::info!(frame = larp_gpu::frame::current(), phase = "gated", mapped, blocked,
+                capture_id = ticket >> 37,
+                captured = mouse::mouse_captured(), "input route sample");
+        }
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        if !mapped {
+            mouse::interrupt_map(if blocked { "blocked" } else { "route" });
+        }
+        let mut typed = if mapped {
+            fallback(&keys, &mut self.seat_hint)
+        } else {
+            self.seat_hint.update(None, false, false);
+            PadState::default()
+        };
         if auto_pulse {
             typed.buttons |= A;
         }
-        let capture = mapped && mouse::mouse_captured();
+        let capture = mapped && mouse::mouse_captured() && !mouse::map_pulse_pending();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1768,6 +1970,18 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+                if let Some(ticket) = input_probe_live(&PROBE_READ) {
+                let actions = action_sample(state);
+                let [rs_x, rs_y] = [state.right_x, state.right_y].map(axis_sign);
+                let ls = state.buttons & LEFT_STICK != 0;
+                let flags = actions.into_iter().chain([ls, rs_x < 0, rs_x > 0, rs_y < 0, rs_y > 0]);
+                    if PROBE_READ.changed(ticket, flags, READ_SIGNS) {
+                    let [lt, rt, lb, rb, left, stick] = actions;
+                    tracing::info!(frame = larp_gpu::frame::current(), sequence = reading(this).sequence,
+                            capture_id = ticket >> 37,
+                        lt, rt, lb, rb, left, stick, ls, rs_x, rs_y, "input pad sample");
+                }
+            }
             true
         }
         _ => false,
@@ -2058,7 +2272,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
