@@ -74,6 +74,14 @@
 //! made, the frame from 24 to 305 ms on the card). Empty that long, it is
 //! no boundary a frame's buffers cross every frame.
 //!
+//! **Two upload spares on a small card.** The PC's upload heaps are 64 MiB
+//! there, and a burst of textures takes two or three more for a few frames.
+//! With one spare they were made and let go over and over: test 64 had 186
+//! makings of 50 ms or more (65 ms the median one), a quarter of its long
+//! frames. So [`UPLOAD_SPARE`] bytes of empty upload heaps are kept: two such
+//! heaps, or the one of 128 MiB as before on the other cards. Short of the
+//! PC's memory only one is ([`trim_upload_spares`]).
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -720,8 +728,14 @@ fn put_back(slot: usize, heap: usize, at: u64, len: u64, use_kind: u8, frame: u6
             removed.is_none_or(|p| p.use_kind == use_kind && p.frame == frame && p.len == len),
             "piece metadata mismatch on put_back"
         );
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let size = h.state.size;
+        let others = || pool.heaps.iter().enumerate()
+            .filter(|&(i, _)| i != heap)
+            .filter_map(|(_, h)| h.as_ref().filter(|h| h.empty()).map(|h| h.state.size))
+            .sum::<u64>();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty)
+            && !stays_empty(slot, size, others(), PC_SHORT.load(Ordering::Relaxed))
+        {
             pool.heaps[heap].take()
         } else {
             if let Some(h) = pool.heaps[heap].as_mut().filter(|h| h.empty()) {
@@ -734,6 +748,46 @@ fn put_back(slot: usize, heap: usize, at: u64, len: u64, use_kind: u8, frame: u6
     if let Some(h) = released {
         let place = if of_card(slot) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.state.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+}
+
+/// Empty upload heaps kept, in bytes (module comment, "Two upload spares").
+const UPLOAD_SPARE: u64 = HEAP;
+/// The PC's free memory under which only one is kept: as the parked
+/// textures' ring gives its own back (`crate::mips`).
+const PC_SHORT_BELOW: u64 = 1 << 30;
+/// Whether the PC had less than that at the last look, once a second.
+static PC_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a heap of `size` bytes of the pool `slot`, just emptied, stays,
+/// with `others` bytes of heaps empty there already: the only one always.
+fn stays_empty(slot: usize, size: u64, others: u64, pc_short: bool) -> bool {
+    others == 0 || (slot == Kind::Upload as usize && !pc_short && others + size <= UPLOAD_SPARE)
+}
+
+/// Once a second, with the PC's memory free (`None`: not told): short of it,
+/// the empty upload heaps but one go back.
+pub(crate) fn trim_upload_spares(free: Option<u64>) {
+    let short = free.is_some_and(|free| free < PC_SHORT_BELOW);
+    PC_SHORT.store(short, Ordering::Relaxed);
+    if !short {
+        return;
+    }
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        let heaps = &mut pools[Kind::Upload as usize].heaps;
+        let empty = |h: &Option<Heap>| h.as_ref().is_some_and(Heap::empty);
+        let kept = heaps.iter().position(empty);
+        heaps.iter_mut().enumerate()
+            .filter(|(i, h)| Some(*i) != kept && empty(h))
+            .filter_map(|(_, h)| h.take())
+            .collect()
+    };
+    // Dropped outside the lock: the host's release of the heaps.
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.state.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -1216,6 +1270,26 @@ mod tests {
         assert!(spare_goes_back(Some(t0), true, after(SPARE_IDLE)));
         // A heap with a piece taken is not empty: never.
         assert!(!spare_goes_back(None, true, after(Duration::from_secs(600))));
+    }
+
+    #[test]
+    fn a_second_upload_heap_stays_empty_only_on_a_small_card_with_memory_free() {
+        use super::{MOST, stays_empty};
+        let upload = Kind::Upload as usize;
+        let small = 2 * MOST;
+        // The only empty heap of any pool stays, short of memory or not.
+        for slot in 0..SLOTS {
+            assert!(stays_empty(slot, HEAP, 0, true) && stays_empty(slot, small, 0, false));
+        }
+        // A second one of 64 MiB, not a third, and none with the PC short.
+        assert!(stays_empty(upload, small, small, false));
+        assert!(!stays_empty(upload, small, 2 * small, false));
+        assert!(!stays_empty(upload, small, small, true));
+        // Heaps of 128 MiB (the other cards) and the other pools: one, as before.
+        assert!(!stays_empty(upload, HEAP, HEAP, false));
+        for slot in (0..SLOTS).filter(|&s| s != upload) {
+            assert!(!stays_empty(slot, MOST, MOST, false));
+        }
     }
 
     #[test]

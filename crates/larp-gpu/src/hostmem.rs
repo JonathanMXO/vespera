@@ -407,12 +407,14 @@ static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): past the target, the card's spare heap
 /// of placed buffers goes back once it has stayed empty
-/// (`crate::heaps::trim_card_spare`); and the account's line every
+/// (`crate::heaps::trim_card_spare`), and short of the PC's memory all its
+/// empty upload heaps but one; and the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget. The
 /// line is `info`: past the budget, what holds the heaps' free space is
 /// what a release build has to tell (Test #16).
 pub(crate) fn second() {
     crate::heaps::trim_card_spare(crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
+    crate::heaps::trim_upload_spares(crate::host::available_physical_ram());
     if !tracing::enabled!(tracing::Level::INFO) {
         return;
     }
