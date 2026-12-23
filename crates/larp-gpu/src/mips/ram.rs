@@ -16,7 +16,8 @@
 //! memory that the card reads and writes (custom heap, pool L0, write-back:
 //! `crate::sysmem_probe` copies a texture there and back on the card bit
 //! for bit), made as they are needed up to the ceiling ([`ceiling`]) while
-//! the PC keeps [`KEEP_FREE`] of its memory free. Parks are written one
+//! the PC keeps [`KEEP_FREE`] of its memory free, and given back one by one
+//! while it has less than [`GIVE_BACK`] ([`Ram::ease`]). Parks are written one
 //! after another; entering a slab again forgets every texture parked in
 //! it, the oldest first. A texture larger than a slab is not parked.
 //!
@@ -49,9 +50,22 @@ use super::Name;
 /// A slab's bytes.
 pub(super) const SLAB: u64 = 64 << 20;
 /// The ring's ceiling with no `LARP_KEPT_RAM_MB`.
-const DEFAULT_MB: u64 = 1024;
-/// The PC's memory left free: no slab is made past it.
-const KEEP_FREE: u64 = 3 << 30;
+/// (1,024 to test 63.)
+const DEFAULT_MB: u64 = 512;
+/// The PC's memory left free: no slab is made past it. It was 3 GB: a 16 GB
+/// PC with the title running never had that in test 63 (half the time 1.8 GB
+/// or less), so no slab was made, 1.8 million textures were dropped and half
+/// of them asked for again within a second. 1.5 GB was free at 71 % of the
+/// looks.
+const KEEP_FREE: u64 = 1536 << 20;
+/// Under this much free a slab goes back to the PC, one every
+/// [`EASE_FRAMES`]. Far enough under [`KEEP_FREE`] that a slab given back is
+/// not made again at once.
+const GIVE_BACK: u64 = 1 << 30;
+const _: () = assert!(GIVE_BACK + 4 * SLAB <= KEEP_FREE);
+/// Frames between two looks at the PC's free memory for [`Ram::ease`]: about
+/// a second.
+const EASE_FRAMES: u64 = 20;
 /// A park's place in a slab is on this.
 const ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 /// What a frame parks at most: bytes, and subresource copies.
@@ -137,6 +151,8 @@ pub(super) struct Ram {
     no_room_frame: Option<u64>,
     /// A slab could not be made: no more are tried.
     refused: bool,
+    /// The frame from which [`Ram::ease`] looks again.
+    ease_at: u64,
 }
 
 /// Counts for the window line ([`window`]).
@@ -152,6 +168,7 @@ static NOT_YET: AtomicU64 = AtomicU64::new(0);
 static NO_ROOM: AtomicU64 = AtomicU64::new(0);
 static PC_FREE_MB: AtomicU64 = AtomicU64::new(0);
 static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// The window's counts: parked, parked MB, skipped past the frame's bound,
 /// restored, restored MB, forgotten (a slab entered again), asked before
@@ -184,6 +201,17 @@ fn footprints(d: &D3D12_RESOURCE_DESC) -> Option<(Vec<(u32, D3D12_PLACED_SUBRESO
     (total != u64::MAX && total > 0).then(|| (f.into_iter().enumerate().map(|(i, f)| (i as u32, f)).collect(), total))
 }
 
+/// Where the next park goes with `made` slabs left: where it did if that slab
+/// is still there, else past the end of the last, so that a slab is made or
+/// the first entered again.
+fn after_giving_back(at: (usize, u64), made: usize) -> (usize, u64) {
+    match made {
+        0 => (0, 0),
+        _ if at.0 < made => at,
+        _ => (made - 1, SLAB),
+    }
+}
+
 /// Whether two descriptions make the same texture.
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.Layout)
@@ -212,6 +240,35 @@ pub(super) fn place(at: (usize, u64), made: usize, most: usize, len: u64) -> Opt
 }
 
 impl Ram {
+    /// Once a frame: with the PC short of memory ([`GIVE_BACK`]) the last
+    /// slab goes back to it, and what was parked there is forgotten. The
+    /// caller retires the buffer, outside the handles' lock.
+    #[must_use]
+    pub(super) fn ease(&mut self, frame: u64) -> Option<ID3D12Resource> {
+        if self.slabs.is_empty() || frame < self.ease_at {
+            return None;
+        }
+        self.ease_at = frame + EASE_FRAMES;
+        if !pc_free().is_some_and(|free| free < GIVE_BACK) {
+            return None;
+        }
+        let slab = self.slabs.pop()?;
+        self.forget_last();
+        SLAB_BYTES.fetch_sub(SLAB, Relaxed);
+        GIVEN_BACK.fetch_add(1, Relaxed);
+        Some(slab.buffer)
+    }
+
+    /// The slab after the last is gone: its entries too, and the next park
+    /// goes round the slabs left.
+    fn forget_last(&mut self) {
+        let made = self.slabs.len();
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.slab < made);
+        FORGOTTEN.fetch_add((before - self.entries.len()) as u64, Relaxed);
+        self.at = after_giving_back(self.at, made);
+    }
+
     fn ceiling(&mut self) -> u64 {
         *self.ceiling.get_or_insert_with(|| {
             let c = ceiling(std::env::var("LARP_KEPT_RAM_MB").ok().as_deref());
@@ -219,6 +276,7 @@ impl Ram {
                 ceiling_mb = c >> 20,
                 slab_mb = SLAB >> 20,
                 keep_free_mb = KEEP_FREE >> 20,
+                give_back_mb = GIVE_BACK >> 20,
                 "mip kept textures: dropped ones are parked in the PC's memory up to this (LARP_KEPT_RAM_MB, 0 parks nothing)"
             );
             c
@@ -377,8 +435,18 @@ impl Ram {
     }
 }
 
+/// Slabs given back to the PC since the last asking.
+pub(crate) fn given_back() -> u64 {
+    GIVEN_BACK.swap(0, Relaxed)
+}
+
 /// Whether the PC has more than [`KEEP_FREE`] and a slab of its memory free.
 fn pc_has_room() -> bool {
+    pc_free().is_some_and(|free| free >= KEEP_FREE + SLAB)
+}
+
+/// The PC's memory free now, where the system tells.
+fn pc_free() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
     // SAFETY: a sized structure.
@@ -386,7 +454,7 @@ fn pc_has_room() -> bool {
     if known {
         PC_FREE_MB.store(s.ullAvailPhys >> 20, Relaxed);
     }
-    known && s.ullAvailPhys >= KEEP_FREE + SLAB
+    known.then_some(s.ullAvailPhys)
 }
 
 #[cfg(test)]
@@ -395,11 +463,26 @@ mod tests {
 
     #[test]
     fn the_ceiling_is_whole_slabs_and_zero_parks_nothing() {
-        assert_eq!(ceiling(None), 1024 << 20);
+        assert_eq!(ceiling(None), 512 << 20);
         assert_eq!(ceiling(Some("0")), 0);
         assert_eq!(ceiling(Some("100")), 64 << 20);
         assert_eq!(ceiling(Some(" 512 ")), 512 << 20);
-        assert_eq!(ceiling(Some("x")), 1024 << 20);
+        assert_eq!(ceiling(Some("x")), 512 << 20);
+    }
+
+    #[test]
+    fn a_slab_given_back_leaves_the_next_park_in_the_ring() {
+        let most = 8;
+        // Written in a slab still there: goes on there.
+        assert_eq!(after_giving_back((1, 700), 3), (1, 700));
+        // It was the one given back: the next is made in its place, by its
+        // own number, or with no room the first is entered again.
+        let at = after_giving_back((3, 700), 3);
+        assert_eq!(place(at, 3, most, 4096), Some(((3, 0), true, false)));
+        assert_eq!(place(at, 3, 3, 4096), Some(((0, 0), false, true)));
+        // None left: as at the start.
+        assert_eq!(after_giving_back((0, 700), 0), (0, 0));
+        assert_eq!(place((0, 0), 0, most, 4096), Some(((0, 0), true, false)));
     }
 
     #[test]

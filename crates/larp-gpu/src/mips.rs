@@ -3170,6 +3170,11 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
     let frame = crate::frame::current();
     if claims_pass(&EVACUATED_FRAME, frame) {
+        // A slab of parked textures, where the PC is short of memory.
+        let slab = with_mips(|m| m.store.ram.ease(frame));
+        if let Some(slab) = slab {
+            crate::host::retire_resource(slab);
+        }
         evacuate(frame);
     }
 }
@@ -5178,9 +5183,10 @@ pub(crate) fn line(frames: f64) {
         }
         let [parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb, no_pc_room, pc_free_mb] =
             ram::window();
-        if parked | skipped | restored | forgotten | not_yet | no_pc_room != 0 {
+        let given_back = ram::given_back();
+        if parked | skipped | restored | forgotten | not_yet | no_pc_room | given_back != 0 {
             tracing::info!(parked, parked_mb, skipped, restored, restored_mb, forgotten, not_yet, ring_mb, no_pc_room,
-                pc_free_mb,
+                pc_free_mb, given_back,
                 "mip kept textures in the PC's memory: dropped ones parked there (skipped past the frame's bound), \
                  asked for again and copied back instead of read, forgotten as the ring went round, asked for \
                  before their park had run; the ring's size; given up with no ring for want of the PC's free \
