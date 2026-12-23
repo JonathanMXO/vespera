@@ -1,5 +1,7 @@
 //! A sparse second partition inside the original grouped marks. One selected
-//! mark per recording at most. Never split a lighting, Tracy or layer mark.
+//! mark per recording at most. Never split a Tracy or layer mark. Lighting's
+//! dispatches are cut too: in tests 63 and 64 their time rose with no program
+//! named for it. Its marks stay whole, a cut only adds a timestamp inside one.
 //! Reuse the mark's edges when possible. Interior timestamps live after the
 //! irradiance queries and their data. No new fence, mapping or read at submit.
 use super::{GROUP_CS, GROUP_GRAPHICS, HostList, Mark, Stamps, irradiance, timestamp_bytes};
@@ -9,20 +11,23 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_TYPE_TIMESTAMP as TIME, ID3D12GraphicsCommandList,
 };
 
-pub(super) const PHASES: [&str; 4] = [
+pub(super) const PHASES: [&str; 5] = [
     "phase 58",
     "phase 67",
     "phase 76: g-buffer, trees",
     "phase 77: g-buffer, grass",
+    "phase 1: lighting",
 ];
+/// Dispatches and graphics of each phase, but lighting's dispatches alone.
+pub(super) const LANES: usize = 2 * PHASES.len() - 1;
 const RUNS: usize = 6;
 pub(super) const TIMES: u32 = RUNS as u32 + 1;
 const KEYS: usize = 32;
-static SELECTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static COLLISIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static TURN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static PREVIOUS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static SELECTED: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
+static COLLISIONS: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
+static TURN: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
+static REPORTED: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
+static PREVIOUS: [AtomicU32; LANES] = [const { AtomicU32::new(0) }; LANES];
 
 // One recorder per open list. Zero off, one counting binds only, two
 // inside the band, three inside with the first table attempt still due.
@@ -52,20 +57,20 @@ pub(crate) fn want_shape(list: &HostList) -> bool {
 }
 
 pub(super) fn coverage(frame: u64) {
-    let take = |a: &[AtomicU64; 8]| -> [u64; 8] { std::array::from_fn(|i| a[i].swap(0, Relaxed)) };
-    let eligible: [u64; 8] = std::array::from_fn(|i| {
+    let take = |a: &[AtomicU64; LANES]| -> [u64; LANES] { std::array::from_fn(|i| a[i].swap(0, Relaxed)) };
+    let eligible: [u64; LANES] = std::array::from_fn(|i| {
         let n = TURN[i].load(Relaxed);
         n.wrapping_sub(REPORTED[i].swap(n, Relaxed))
     });
     let selected = take(&SELECTED);
     let conflicts = take(&COLLISIONS);
-    if eligible != [0; 8] || selected != [0; 8] || conflicts != [0; 8] {
+    if eligible != [0; LANES] || selected != [0; LANES] || conflicts != [0; LANES] {
         tracing::info!(
             frame,
             ?eligible,
             ?selected,
             ?conflicts,
-            "gpu sampled recordings (CS, graphics for 58, 67, 76, 77)"
+            "gpu sampled recordings (CS, graphics for 58, 67, 76, 77; CS for 1)"
         );
     }
 }
@@ -81,6 +86,7 @@ fn lane(scope: Option<&str>, name: &str) -> Option<usize> {
         .iter()
         .position(|&s| s == phase)
         .map(|i| 2 * i + kind)
+        .filter(|&i| i < LANES)
 }
 
 // Rotate the sampled band of binds. A short previous mark can bias the
@@ -512,7 +518,9 @@ impl Window {
         let compute = i % 2 == 0;
         let mut top = self.costs.iter().collect::<Vec<_>>();
         top.sort_unstable_by_key(|c| std::cmp::Reverse(c.ticks));
-        let shown: u64 = top.iter().take(2).map(|c| c.ticks).sum();
+        // Lighting: enough of them to name one that grows, not only the largest.
+        let lines = if i == LANES - 1 { 12 } else { 2 };
+        let shown: u64 = top.iter().take(lines).map(|c| c.ticks).sum();
         tracing::info!(
             frame,
             queue,
@@ -530,7 +538,7 @@ impl Window {
             omitted_ms = ms(self.covered - shown),
             "gpu sampled phase coverage"
         );
-        for c in top.into_iter().take(2) {
+        for c in top.into_iter().take(lines) {
             let p = c.program;
             let v = &c.volume;
             tracing::info!(frame, queue, phase, compute,
@@ -548,7 +556,7 @@ impl Window {
     }
 }
 
-pub(super) fn collect(s: &Stamps, windows: &mut [Window; 8], marks: &[Mark], t: &[u64]) {
+pub(super) fn collect(s: &Stamps, windows: &mut [Window; LANES], marks: &[Mark], t: &[u64]) {
     let Some((k, i)) = s.detail.selected else {
         return;
     };
@@ -584,7 +592,10 @@ mod tests {
         assert_eq!(lane(Some(PHASES[3]), GROUP_GRAPHICS), Some(7));
         assert_eq!(lane(Some(PHASES[1]), "layer"), None);
         assert_eq!(lane(Some("phase 580"), GROUP_CS), None);
-        assert_eq!(lane(Some("phase 1: lighting"), GROUP_CS), None);
+        assert_eq!(lane(Some("phase 1: lighting"), GROUP_CS), Some(LANES - 1));
+        assert_eq!(PHASES[(LANES - 1) / 2], "phase 1: lighting");
+        assert_eq!(lane(Some("phase 1: lighting"), GROUP_GRAPHICS), None);
+        assert_eq!(lane(Some("phase 10"), GROUP_CS), None);
         assert_eq!(lane(None, GROUP_CS), None);
         assert_eq!(tail(4097) % 8, 0);
         assert!(tail(4097) > timestamp_bytes(4097 + irradiance::EXTRA_TIMES));

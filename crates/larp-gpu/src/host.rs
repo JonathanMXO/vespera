@@ -8444,6 +8444,8 @@ impl Host {
             };
             (pieces, owned, up, heap)
         });
+        // (A copy made since this submission began may be among them.)
+        crate::ownedhot::send(self, false);
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
@@ -8591,6 +8593,8 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // (A copy made since this submission began may be among them.)
+        crate::ownedhot::send(self, false);
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
@@ -8855,7 +8859,7 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
+    pub(crate) fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -11113,7 +11117,7 @@ impl Host {
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
-    fn copies_behind_tiles(&self) {
+    pub(crate) fn copies_behind_tiles(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
@@ -11508,6 +11512,9 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // The lighting buffers' memory (`crate::ownedhot`): mapped, or moved,
+        // ahead of everything this submission sends.
+        prep_inside(PREP_TILES, || crate::ownedhot::send(self, true));
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -11833,7 +11840,10 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        prep_inside(PREP_TILES, || crate::sparse::send(self));
+        prep_inside(PREP_TILES, || {
+            crate::ownedhot::send(self, false);
+            crate::sparse::send(self);
+        });
         laps.lap(PREP_UPLOADS);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);

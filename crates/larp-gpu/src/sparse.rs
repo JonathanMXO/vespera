@@ -74,7 +74,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 /// D3D12's tile.
-const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+pub(crate) const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
@@ -212,7 +212,7 @@ static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+pub(crate) fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -496,11 +496,11 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
-struct Op {
-    resource: ID3D12Resource,
-    tile: u32,
-    tiles: u32,
-    heap: Option<(ID3D12Heap, u32)>,
+pub(crate) struct Op {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) tile: u32,
+    pub(crate) tiles: u32,
+    pub(crate) heap: Option<(ID3D12Heap, u32)>,
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
@@ -722,7 +722,7 @@ struct Moved {
 }
 
 /// A buffer of `len` bytes over the memory of `heap` at `at`.
-fn placed(device: &ID3D12Device, heap: &ID3D12Heap, at: u64, len: u64) -> Option<ID3D12Resource> {
+pub(crate) fn placed(device: &ID3D12Device, heap: &ID3D12Heap, at: u64, len: u64) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: len,
@@ -810,7 +810,7 @@ fn plan_moves(
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+pub(crate) fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {

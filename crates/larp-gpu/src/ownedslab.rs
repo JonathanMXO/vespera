@@ -209,6 +209,12 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // As a copy committed on its own is (`Host::owned_title_buffer`). Left
+    // at NORMAL, the streamed textures' tier, until test 62: there every
+    // measured dispatch over one of these heaps went from 0.03 to 2.4 ms
+    // for the rest of the run, and none over the heap beside it.
+    // A priority is a hint: it does not promise the heap stays on the card.
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,

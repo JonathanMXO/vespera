@@ -1054,7 +1054,7 @@ struct Totals {
     by_name: std::collections::HashMap<String, Sum>,
     phases: PhaseTicks,
     mix: [PhaseMix; GROUPED_PHASES.len()],
-    detail: [detail::Window; 8],
+    detail: [detail::Window; detail::LANES],
     focus: std::collections::HashMap<(Option<&'static str>, &'static str), (Sum, DispatchWindow)>,
     irradiance: [irradiance::Stats; irradiance::COUNT],
 }
@@ -1600,6 +1600,18 @@ impl DispatchWindow {
         if let Some((binding, ticks)) = self.linked {
             tracing::info!(frame, queue, phase, program, sample = binding.sample, id = binding.id,
                 dispatch_ms = ms(ticks), matches = self.links, "gpu dispatch binding");
+            // One line a change: which buffer a lighting program went slow over.
+            static SLOW: Mutex<std::collections::BTreeSet<(String, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+            let mut held = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (program.to_owned(), binding.id);
+            if let Some(slow) = slow_change(held.contains(&key), ms(ticks)) {
+                if slow { held.insert(key); } else { held.remove(&key); }
+                tracing::info!(frame, program, id = binding.id, slow, dispatch_ms = ms(ticks),
+                    slow_buffers = held.len(), "lighting buffer speed changed");
+                if slow && crate::ownedhot::slow(binding.id) {
+                    tracing::info!(frame, program, id = binding.id, "lighting buffers: a move to new memory asked for");
+                }
+            }
         }
         // Durations are totals in ms, except the peak. Keep the original
         // program window intact. Zero observations mean unavailable.
@@ -1610,6 +1622,24 @@ impl DispatchWindow {
             prev_count = self.previous.0, prev_ms = ms(self.previous.1),
             next_count = self.next.0, next_ms = ms(self.next.1), "gpu dispatch window");
     }
+}
+
+/// Whether a buffer's measured dispatch turned slow or fast again, `None` for
+/// no change. The programs linked to a buffer take 0.03 to 0.14 ms and, over a
+/// buffer gone slow, 0.5 to 6 (test 62). Between the two bounds nothing changes.
+fn slow_change(was: bool, ms: f64) -> Option<bool> {
+    let now = if was { ms > 0.2 } else { ms > 0.4 };
+    (now != was).then_some(now)
+}
+
+#[test]
+fn a_buffer_changes_speed_once_and_not_between_the_bounds() {
+    assert_eq!(slow_change(false, 0.14), None);
+    assert_eq!(slow_change(false, 0.3), None);
+    assert_eq!(slow_change(false, 0.51), Some(true));
+    assert_eq!(slow_change(true, 0.51), None);
+    assert_eq!(slow_change(true, 0.3), None);
+    assert_eq!(slow_change(true, 0.08), Some(false));
 }
 
 #[test]

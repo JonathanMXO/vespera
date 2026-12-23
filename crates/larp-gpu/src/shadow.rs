@@ -141,6 +141,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Over memory of its own (`crate::ownedhot`).
+    hot: Option<crate::ownedhot::Hot>,
     /// Set ONLY by the committed, non-window path in owned_copy.
     pub(crate) dedicated_uav: bool,
     /// Placed in a heap of the alias pool: counted as one of its holders
@@ -2121,6 +2123,7 @@ impl Shadow {
         else if self.dedicated_uav { "dedicated" }
         else if self.pool.is_some() { "pool_buffer" }
         else if self.slab.is_some() { "slab" }
+        else if self.hot.is_some() { "own_memory" }
         else if self.fed { "fed" }
         else if self.mapped { "mapped" }
         else if self.card.is_some() { "card" }
@@ -2307,6 +2310,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            hot: None,
             dedicated_uav: false,
             pool: None,
         }
@@ -2356,6 +2360,14 @@ impl Shadow {
             }
             buffer
         });
+        // Else, for the lighting programs' working buffers, over memory of
+        // its own (`crate::ownedhot`), zeroed too.
+        let mut hot = None;
+        let pooled = pooled.or_else(|| {
+            let (buffer, own) = if window { None } else { crate::ownedhot::make(len) }?;
+            hot = Some(own);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2380,6 +2392,10 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        if let Some(hot) = &hot {
+            hot.named(shadow.id);
+        }
+        shadow.hot = hot;
         shadow.dedicated_uav = dedicated_uav;
         shadow.pool = crate::poolheap::holder(&shadow.buffer, 1, || format!("buffer {start:#x}+{len:#x}"));
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
