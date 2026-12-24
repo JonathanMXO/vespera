@@ -31,6 +31,8 @@ El perfil editable es `controls.ini` en la raíz del ZIP. En el árbol fuente es
 
 ## Actualizaciones
 
+**La v1.3.2 es la última actualización prevista.** Es lo mejor que hemos logrado con 6 GB de VRAM. El código sigue aquí, con licencia GPL-3.0-or-later, para quien quiera continuarlo. Lo que sigue vale para pasar a ella desde una versión anterior.
+
 Al abrirse, el launcher busca en los releases de GitHub del proyecto una versión nueva de Vespera (**Avanzado → Buscar actualizaciones** lo desactiva). **Buscar actualización**, en la ventana principal junto a **Abrir capturas**, busca en cualquier momento; si hay una versión nueva, pasa a ser **Actualizar a …**. No se instala nada hasta que lo aceptas. El launcher solo instala un release si su descripción lleva la firma digital del proyecto. El ZIP también tiene que coincidir con el tamaño y el SHA-256 que indica la descripción. Se descomprime en `.update/` (ningún archivo puede salir de esa carpeta) y el launcher se cierra y se abre de nuevo con la versión nueva. Nunca se tocan `launcher.ini`, `cache/`, `data/`, `logs/` ni `screenshots/`; si editaste `controls.ini`, se conserva el tuyo y el nuevo se guarda al lado como `controls.ini.new`. Cierra antes el juego: el launcher no actualiza mientras se ejecuta. Lo que se reemplazó queda en `logs/update.log`.
 
 ## Verifica tu descarga
@@ -54,7 +56,10 @@ No hay código de contraseñas, navegadores, cookies ni carteras.
 
 ## Problemas conocidos
 
-- **Texturas que tardan en aparecer en los montajes de cortes rápidos con tarjetas de 6 GB** (por ejemplo, la cinemática anterior a la lancha del capítulo 1). Cada corte salta a un lugar distinto y el juego tiene que cargar texturas y modelos nuevos de golpe. Con 6 GB, la memoria para cargarlos ya está llena con la toma anterior, así que durante unos segundos se ven personas sin textura o con el modelo de menor detalle. En el juego normal, la cámara se mueve de forma continua y da tiempo a liberar y cargar, por eso solo ocurre en esas escenas. Las tarjetas con 8 GB o más tienen margen para evitarlo.
+- **Texturas que tardan en aparecer en los montajes de cortes rápidos con tarjetas de 6 GB** (por ejemplo, la cinemática anterior a la lancha del capítulo 1). Cada corte salta a un lugar distinto y el juego tiene que cargar texturas y modelos nuevos de golpe. Con 6 GB, la memoria para cargarlos ya está llena con la toma anterior, así que durante unos segundos se ven personas sin textura o con el modelo de menor detalle. En el juego normal, la cámara se mueve de forma continua y suele dar tiempo a liberar y cargar, aunque también puede pasar en la ciudad y dejar alguna escena incompleta. Las tarjetas con 8 GB o más tienen margen para evitarlo.
+- **Tatuajes que no se ven al elegirlos.** Los de brazo, espalda y pecho pueden no mostrarse en la tienda. La compra cuenta, y el del brazo apareció bastante después.
+- **Tirones largos y bajadas de FPS por la iluminación.** Quedan tirones de más de 0,2 s y, en algunas partidas, una bajada pequeña de FPS que puede durar el resto de la partida.
+- **«No se pudo guardar automáticamente».** Salió en dos partidas de prueba y no conocemos la causa. Guarda desde el menú de pausa antes de cerrar el juego.
 
 
 Windows 10/11 x64, una GPU con **trazado de rayos DXR 1.1** (NVIDIA RTX 20 o más nueva, AMD RX 6000 o más nueva, Intel Arc) y 6 GB de VRAM o más, y **16 GB de RAM**. Sin DXR 1.1 (GeForce GTX, RX 5000 y anteriores) el juego arranca, pero los interiores se ven oscuros y faltan efectos: esas tarjetas no están soportadas. En NVIDIA, reserva una vez la memoria de shaders del controlador (primer inicio → *Reservar memoria NVIDIA*, o Avanzado → *Memoria NVIDIA*): con sus 512 MiB por defecto el juego puede cerrarse con el error `0x887A0005`. El perfil Series S le da al juego los 7.6 GB de memoria de título de la consola, y el juego los va llenando a medida que carga el mundo: que el proceso llegue a **7–8 GB de RAM** tras un rato de juego es lo esperado, no una fuga. En un PC de 16 GB cierra navegadores y otras apps pesadas, y deja que Windows administre el archivo de paginación (o dale al menos 16–20 GB).

@@ -48,6 +48,8 @@ The editable profile is `controls.ini` in the ZIP root. In the source tree it is
 
 ## Updates
 
+**v1.3.2 is the last planned update.** It is the best we have managed with 6 GB of VRAM. The code stays here, under GPL-3.0-or-later, for anyone who wants to carry it on. The rest of this section is for moving to it from an earlier version.
+
 When the launcher opens, it checks this project's GitHub releases for a newer Vespera (**Advanced → Check for updates** turns this off). **Check for update**, in the main window beside **Open screenshots**, checks at any time; when a newer version is out, it becomes **Update to …**. Nothing is installed until you accept it. The launcher installs a release only when its description carries the project's digital signature. The ZIP must also match the size and SHA-256 that the description gives. It is unpacked into `.update/` (no file may leave that folder), and the launcher closes and opens again on the new version. `launcher.ini`, `cache/`, `data/`, `logs/` and `screenshots/` are never touched; if you edited `controls.ini`, yours stays and the new one is saved beside it as `controls.ini.new`. Close the game first: the launcher refuses to update while it runs. What was replaced is listed in `logs/update.log`.
 
 ## Verify your download
@@ -71,7 +73,10 @@ There is no code for passwords, browsers, cookies or wallets.
 
 ## Known issues
 
-- **Textures that take a moment to appear in fast-cut montages on 6 GB cards** (for example, the cinematic before the boat in chapter 1). Each cut jumps to a different place and the game must load new textures and models at once. With 6 GB, the memory for loading them is still full with the previous shot, so for a few seconds people show untextured or with their lowest-detail model. In normal play the camera moves continuously, which leaves time to free and load, so it only happens in those scenes. Cards with 8 GB or more have room to avoid it.
+- **Textures that take a moment to appear in fast-cut montages on 6 GB cards** (for example, the cinematic before the boat in chapter 1). Each cut jumps to a different place and the game must load new textures and models at once. With 6 GB, the memory for loading them is still full with the previous shot, so for a few seconds people show untextured or with their lowest-detail model. In normal play the camera moves continuously, which usually leaves time to free and load, though it can also happen in the city and leave a scene incomplete. Cards with 8 GB or more have room to avoid it.
+- **Tattoos that do not show when you pick them.** The ones for the arm, back and chest may not show in the shop. The purchase counts, and the arm one appeared well after it.
+- **Long stalls and FPS drops caused by the lighting.** Stalls over 0.2 s still happen and, in some sessions, so does a small FPS drop that can last for the rest of the session.
+- **"Could not autosave".** It came up in two test sessions and we do not know the cause. Save from the pause menu before closing the game.
 
 
 Windows 10/11 x64, a GPU with **DXR 1.1 ray tracing** (NVIDIA RTX 20 or newer, AMD RX 6000 or newer, Intel Arc) and 6 GB VRAM or more, and **16 GB RAM**. Without DXR 1.1 (GeForce GTX, RX 5000 and older) the game runs, but indoor places look dark and effects are missing: those cards are not supported. On NVIDIA, reserve the driver's shader memory once (first start → *Reserve NVIDIA memory*, or Advanced → *NVIDIA memory*): with its default 512 MiB the game can close with error `0x887A0005`. The Series S profile gives the game the console's 7.6 GB of title memory, and it fills it as the world streams in: the process reaching **7–8 GB of RAM** after a while of play is expected, not a leak. On a 16 GB PC close browsers and other heavy apps, and let Windows manage the page file (or give it at least 16–20 GB).
