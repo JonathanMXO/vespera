@@ -16,9 +16,10 @@
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
-//! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
+//! `D3DCompile` (`crate::host::compile`, cs_5_1; NIS's HLSL 5 path takes
+//! both compilers it may be, Microsoft's and Wine's vkd3d-shader) while the
+//! title loads ([`prepare`]), or at the first pass where nothing asked for
+//! it before. NIS reads one texture and writes another; DLSS wrote the
 //! title's output, so the output's first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
@@ -212,6 +213,40 @@ struct Pass {
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+/// Makes the pipeline of the mode `hdr` ahead of its first pass, on a thread
+/// of its own, where a strength is asked for DLSS's picture. The compiler
+/// takes some 0.7 s, which the frame that enters play waited for (749 ms of
+/// its 2.5 s in Test 70); the title makes its upscaler's context, which calls
+/// this (`crate::dlss::create_context`), two minutes before. A pass recorded
+/// before the thread is done waits for the rest of it alone.
+pub(crate) fn prepare(hdr: bool) {
+    static BEGUN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    if strength() <= 0.0 || GIVEN_UP.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    if BEGUN[usize::from(hdr)].swap(true, Relaxed) {
+        return;
+    }
+    let make = move || {
+        let started = std::time::Instant::now();
+        if made(&host.device, hdr) {
+            let ms = started.elapsed().as_millis() as u64;
+            tracing::info!(ms, hdr, "sharpening: NVIDIA Image Scaling's shader made ahead of its first pass");
+        }
+    };
+    // Without the thread the first pass makes it, as with nothing asked before.
+    if let Err(e) = std::thread::Builder::new().name("vespera-sharpen".into()).spawn(make) {
+        tracing::warn!(error = %e, "sharpening: no thread to make the shader ahead of its first pass");
+    }
+}
+
+/// Makes the pass and its pipeline for the mode `hdr`, if they are not made:
+/// whether they are there.
+fn made(device: &ID3D12Device, hdr: bool) -> bool {
+    pass(device).is_some_and(|pass| pass.pipeline(device, hdr).is_some())
+}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -502,4 +537,38 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// [`prepare`] does not hold up the title's call, and what its thread
+    /// makes is what [`record`] uses: the first pass compiles nothing. With
+    /// no strength asked, nothing is made.
+    #[test]
+    #[ignore = "requires a D3D12 device, run alone"]
+    fn a_pass_made_ahead_leaves_nothing_to_compile() {
+        let host = crate::host::host().expect("a D3D12 device");
+        ask(0.0);
+        prepare(false);
+        ask(0.4);
+        let started = Instant::now();
+        prepare(true);
+        let held = started.elapsed();
+        assert!(held < Duration::from_millis(50), "{held:?}");
+        let pass = pass(&host.device).expect("the pass");
+        while pass.pipelines[1].get().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{:?}", GIVEN_UP.get());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ahead = started.elapsed();
+        let first = Instant::now();
+        assert!(pass.pipeline(&host.device, true).is_some(), "{:?}", GIVEN_UP.get());
+        let left = first.elapsed();
+        println!("sharpening: {held:?} of the title's call, {ahead:?} ahead, {left:?} left to the first pass");
+        assert!(left < Duration::from_millis(5), "{left:?}");
+        assert!(pass.pipelines[0].get().is_none(), "made with no strength asked");
+    }
 }
