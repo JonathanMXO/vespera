@@ -11,8 +11,8 @@
 //!
 //! **Apart.** A copy of one of [`SIZES`] is a reserved buffer (as
 //! `crate::sparse`'s) mapped whole over a heap of just its size, asked for
-//! at the highest priority before it is first made resident. A run has six
-//! or so of them, made once. Below tiled resources tier 2 (or where Wine
+//! at the highest priority before it is first made resident. A run has
+//! thirteen or so of them, made once. Below tiled resources tier 2 (or where Wine
 //! leaves them out), or past [`MOST`] alive, the caller places the copy as
 //! before: an upload still queued for a copy let go before its first mapping
 //! writes to no memory, which only tier 2 discards.
@@ -45,11 +45,15 @@ use crate::sparse::{Op, TILE};
 
 /// The exact lengths of the copies kept apart: what the slowed programs
 /// (`14264103296aa43a`, `2f03a2df10503cef`, `cb6adcc6da2613ff`) read and
-/// write by turns. Their buffers of 88, 192 and 16 bytes stay with the
-/// others: test 63 had the one of 88 in the slow heap in the fast turns too.
-const SIZES: [u64; 3] = [33_600, 163_840, 655_360];
-/// Buffers alive at most: past it a copy is placed as any other.
-const MOST: usize = 16;
+/// write by turns, and the ones `cb6adcc6da2613ff` (192 bytes) and
+/// `ffdb43445541c981` (32,772, two of them) write in the shared heap: in
+/// test 67 those two went 14 to 50 times slower while the programs whose
+/// buffers were here already did not. The ones of 88 and 16 bytes stay with
+/// the others: tests 63 and 67 had the one of 88 there in the fast turns too.
+const SIZES: [u64; 5] = [192, 32_772, 33_600, 163_840, 655_360];
+/// Buffers alive at most: past it a copy is placed as any other. (A run has
+/// 13 or so, twice that for a moment as the title makes them anew.)
+const MOST: usize = 32;
 
 /// A buffer alive. `T` is its objects (a stand-in in the tests).
 struct Entry<T> {
@@ -369,7 +373,7 @@ mod tests {
     #[test]
     fn only_the_lighting_buffers_lengths_are_kept_apart() {
         // (No device is asked for before the length is.)
-        for len in [0, 16, 88, 192, 65_536, 163_839, 196_608, 1 << 20] {
+        for len in [0, 16, 88, 191, 300, 32_768, 65_536, 163_839, 196_608, 1 << 20] {
             assert!(!SIZES.contains(&len));
             assert!(make(len).is_none());
         }
