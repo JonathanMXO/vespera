@@ -459,7 +459,19 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
+/// `hr`, with a line in the log: a save refused before any file is touched
+/// leaves no other trace (Test 68: the title said it could not autosave).
+fn refused(dir: &Path, hr: HRESULT, written: u64, why: &str) -> HRESULT {
+    tracing::warn!(dir = %dir.display(), hr = format_args!("{hr:#010x}"), written, "game save: refused, {why}");
+    hr
+}
+
 impl Update {
+    /// The container's name, the blobs the update changes and their bytes.
+    fn asked(&self) -> (&str, usize, usize) {
+        (&self.name, self.changes.len(), self.changes.iter().filter_map(|(_, d)| d.as_ref()).map(Vec::len).sum())
+    }
+
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
@@ -470,7 +482,7 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return refused(&self.dir, NO_ACCESS, 0, "the folder is another container's");
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -495,7 +507,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return refused(&self.dir, UPDATE_TOO_BIG, written as u64, "the update is too big");
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -505,11 +517,13 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+            return refused(&self.dir, hr, written as u64, "no room for it");
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return refused(&self.dir, NO_ACCESS, written as u64, "no version number left");
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -987,10 +1001,10 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     };
     if name.is_empty() || (data.is_null() && size > 0) {
-        return E_INVALIDARG;
+        return refused(&update.dir, E_INVALIDARG, size as u64, "a blob without a name or data");
     }
     if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
+        return refused(&update.dir, UPDATE_TOO_BIG, size as u64, "a blob is too big");
     }
     let data = if size == 0 {
         Vec::new()
@@ -1014,7 +1028,15 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    let started = std::time::Instant::now();
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    // Every save the title asks for, so that one it says failed with no line
+    // here is known never to have been asked for (Test 69, 22:07:52).
+    let (container, blobs, bytes) = get(update).map_or(("", 0, 0), Update::asked);
+    tracing::info!(
+        container, blobs, bytes, ms = started.elapsed().as_millis() as u64, hr = format_args!("{hr:#010x}"),
+        "game save: update submitted"
+    );
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
