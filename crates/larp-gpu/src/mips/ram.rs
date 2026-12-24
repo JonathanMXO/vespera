@@ -56,12 +56,13 @@ const DEFAULT_MB: u64 = 512;
 /// PC with the title running never had that in test 63 (half the time 1.8 GB
 /// or less), so no slab was made, 1.8 million textures were dropped and half
 /// of them asked for again within a second. 1.5 GB was free at 71 % of the
-/// looks.
-const KEEP_FREE: u64 = 1536 << 20;
+/// looks then, but at 5 % of those of test 68, where the ring stood at one
+/// slab or none for 86 % of the run.
+const KEEP_FREE: u64 = 1 << 30;
 /// Under this much free a slab goes back to the PC, one every
 /// [`EASE_FRAMES`]. Far enough under [`KEEP_FREE`] that a slab given back is
 /// not made again at once.
-const GIVE_BACK: u64 = 1 << 30;
+const GIVE_BACK: u64 = 640 << 20;
 const _: () = assert!(GIVE_BACK + 4 * SLAB <= KEEP_FREE);
 /// Frames between two looks at the PC's free memory for [`Ram::ease`]: about
 /// a second.
@@ -70,7 +71,25 @@ const EASE_FRAMES: u64 = 20;
 const ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 /// What a frame parks at most: bytes, and subresource copies.
 pub(super) const PARK_BYTES_A_FRAME: u64 = 32 << 20;
-pub(super) const PARK_COPIES_A_FRAME: usize = 96;
+/// (96 copies to test 65: half of what was dropped there was past the frame's
+/// bounds, 1.1 million textures. Those parked had some 140 KB each.)
+pub(super) const PARK_COPIES_A_FRAME: usize = 256;
+
+/// Whether `len` bytes in `subs` copies more fit a frame that parked `bytes`
+/// in `copies`.
+fn fits_frame(bytes: u64, copies: usize, len: u64, subs: usize) -> bool {
+    bytes + len <= PARK_BYTES_A_FRAME && copies + subs <= PARK_COPIES_A_FRAME
+}
+
+#[test]
+fn a_frame_parks_up_to_either_bound() {
+    assert!(fits_frame(0, 96, 4096, 8), "past the bound to test 65");
+    assert!(fits_frame(0, PARK_COPIES_A_FRAME - 1, 4096, 1));
+    assert!(!fits_frame(0, PARK_COPIES_A_FRAME, 4096, 1));
+    assert!(!fits_frame(0, PARK_COPIES_A_FRAME - 1, 4096, 2));
+    assert!(fits_frame(PARK_BYTES_A_FRAME - 4096, 0, 4096, 1));
+    assert!(!fits_frame(PARK_BYTES_A_FRAME - 4095, 0, 4096, 1));
+}
 
 /// The ceiling in bytes: `LARP_KEPT_RAM_MB` (`0` parks nothing), else
 /// [`DEFAULT_MB`]; whole slabs.
@@ -362,7 +381,7 @@ impl Ram {
         }
         let (mut copies, len) = footprints(hosted.desc())?;
         let subs = copies.len();
-        if self.frame.1 + len > PARK_BYTES_A_FRAME || self.frame.2 + subs > PARK_COPIES_A_FRAME {
+        if !fits_frame(self.frame.1, self.frame.2, len, subs) {
             SKIPPED.fetch_add(1, Relaxed);
             return None;
         }
